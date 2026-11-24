@@ -700,6 +700,82 @@ pub trait McLeaves {
         width: usize,
         height: usize,
     );
+    /// `McHorVer12/21/32/23` — the centre filter averaged with a vertical (`MODE == 1`
+    /// for `ver(0,0)`, `MODE == 3` for `ver(1,0)`) or horizontal (`MODE == 2` for
+    /// `hor(0,0)`, `MODE == 4` for `hor(0,1)`) 6-tap filter.
+    ///
+    /// Instantiated only at the luma partition widths (`W` in `{4, 8, 16}`, `SW == W + 5`,
+    /// `SH == H + 5`, `H >= 1`).
+    #[inline(always)]
+    fn cen_qpel<
+        S: RefSamples + Copy,
+        const W: usize,
+        const SW: usize,
+        const H: usize,
+        const SH: usize,
+        const MODE: usize,
+    >(
+        src: &S,
+        dst: &mut PlaneCursorMut<'_>,
+    ) where
+        Self: Sized,
+    {
+        const {
+            assert!(
+                (W == 16 || W == 8 || W == 4)
+                    && SW == W + 5
+                    && SH == H + 5
+                    && H >= 1
+                    && MODE >= 1
+                    && MODE <= 4,
+                "cen_qpel only supports luma partition widths 4, 8, and 16"
+            );
+        };
+        match MODE {
+            1 => mc_hor_ver12_with::<Self, S, W, SW, H, SH>(src, dst),
+            2 => mc_hor_ver21_with::<Self, S, W, SW, H, SH>(src, dst),
+            3 => mc_hor_ver32_with::<Self, S, W, SW, H, SH>(src, dst),
+            _ => mc_hor_ver23_with::<Self, S, W, SW, H, SH>(src, dst),
+        }
+    }
+    /// `McHorVer11/13/31/33` — the horizontal filter at `dy = HY` averaged with the
+    /// vertical filter at `dx = VX`.
+    ///
+    /// Instantiated only at the luma partition widths (`W` in `{4, 8, 16}`, `SW == W + 5`,
+    /// `SH == H + 5`, `H >= 1`).
+    #[inline(always)]
+    fn diag_qpel<
+        S: RefSamples + Copy,
+        const W: usize,
+        const SW: usize,
+        const H: usize,
+        const SH: usize,
+        const VX: isize,
+        const HY: isize,
+    >(
+        src: &S,
+        dst: &mut PlaneCursorMut<'_>,
+    ) where
+        Self: Sized,
+    {
+        const {
+            assert!(
+                (W == 16 || W == 8 || W == 4)
+                    && SW == W + 5
+                    && SH == H + 5
+                    && H >= 1
+                    && (VX == 0 || VX == 1)
+                    && (HY == 0 || HY == 1),
+                "diag_qpel only supports luma partition widths 4, 8, and 16"
+            );
+        };
+        match (VX, HY) {
+            (0, 0) => mc_hor_ver11_with::<Self, S, W, SW, H, SH>(src, dst),
+            (0, 1) => mc_hor_ver13_with::<Self, S, W, SW, H, SH>(src, dst),
+            (1, 0) => mc_hor_ver31_with::<Self, S, W, SW, H, SH>(src, dst),
+            _ => mc_hor_ver33_with::<Self, S, W, SW, H, SH>(src, dst),
+        }
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -1391,17 +1467,17 @@ fn luma_shaped<
         (0, 2) => L::ver::<_, W, H, SH, 0>(src, dst),
         (0, 3) => mc_hor_ver03_with::<L, S, W, SW, H, SH>(src, dst),
         (1, 0) => mc_hor_ver10_with::<L, S, W, SW, H, SH>(src, dst),
-        (1, 1) => mc_hor_ver11_with::<L, S, W, SW, H, SH>(src, dst),
-        (1, 2) => mc_hor_ver12_with::<L, S, W, SW, H, SH>(src, dst),
-        (1, 3) => mc_hor_ver13_with::<L, S, W, SW, H, SH>(src, dst),
+        (1, 1) => L::diag_qpel::<S, W, SW, H, SH, 0, 0>(src, dst),
+        (1, 2) => L::cen_qpel::<S, W, SW, H, SH, 1>(src, dst),
+        (1, 3) => L::diag_qpel::<S, W, SW, H, SH, 0, 1>(src, dst),
         (2, 0) => L::hor::<_, W, SW, H, 0>(src, dst),
-        (2, 1) => mc_hor_ver21_with::<L, S, W, SW, H, SH>(src, dst),
+        (2, 1) => L::cen_qpel::<S, W, SW, H, SH, 2>(src, dst),
         (2, 2) => L::cen::<_, W, SW, H, SH>(src, dst),
-        (2, 3) => mc_hor_ver23_with::<L, S, W, SW, H, SH>(src, dst),
+        (2, 3) => L::cen_qpel::<S, W, SW, H, SH, 4>(src, dst),
         (3, 0) => mc_hor_ver30_with::<L, S, W, SW, H, SH>(src, dst),
-        (3, 1) => mc_hor_ver31_with::<L, S, W, SW, H, SH>(src, dst),
-        (3, 2) => mc_hor_ver32_with::<L, S, W, SW, H, SH>(src, dst),
-        _ => mc_hor_ver33_with::<L, S, W, SW, H, SH>(src, dst),
+        (3, 1) => L::diag_qpel::<S, W, SW, H, SH, 1, 0>(src, dst),
+        (3, 2) => L::cen_qpel::<S, W, SW, H, SH, 3>(src, dst),
+        _ => L::diag_qpel::<S, W, SW, H, SH, 1, 1>(src, dst),
     }
 }
 
@@ -1510,6 +1586,7 @@ fn luma_any<L: McLeaves, S: RefSamples + Copy>(
 /// C++: `McLuma_c`'s `switch` on `(mv_x & 3, mv_y & 3)`, with the block shape
 /// resolved to consts once — see the shape tables above. Every arm below is a luma
 /// partition, which is also what bounds the composites' 16-stride scratch.
+#[inline(always)]
 pub fn mc_luma_with<L: McLeaves, S: RefSamples + Copy>(
     src: &S,
     dst: &mut PlaneCursorMut<'_>,

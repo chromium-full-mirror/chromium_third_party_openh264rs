@@ -178,7 +178,7 @@ pub static g_kuiTableBIdx: [[u8; 8]; 2] =
 // `[-26, 281]`) with a plain `as u8`, which wraps. `WelsClip1` is applied to
 // `p0'`/`q0'` only.
 
-use crate::safe::plane::PlaneSamples;
+use crate::safe::plane::PlaneCursorMut;
 
 /// The kernel set the dispatch sites below call: `simd::x86_64` or `simd::aarch64` by
 /// default, `simd::scalar` under `--features scalar` or on a target with neither. Stays
@@ -193,7 +193,7 @@ use crate::simd::kernels;
 /// `tc[i >> 2]` gates each line: negative means the line's 4-sample group is not
 /// filtered at all.
 pub fn deblock_luma_lt4(
-    pix: &mut impl PlaneSamples,
+    pix: &mut PlaneCursorMut<'_>,
     step_x: isize,
     step_y: isize,
     alpha: i32,
@@ -204,7 +204,7 @@ pub fn deblock_luma_lt4(
 }
 
 pub fn deblock_luma_lt4_scalar(
-    pix: &mut impl PlaneSamples,
+    pix: &mut PlaneCursorMut<'_>,
     step_x: isize,
     step_y: isize,
     alpha: i32,
@@ -254,7 +254,7 @@ pub fn deblock_luma_lt4_scalar(
 /// be read at `j * step_x` (`p3`/`q3` only on the strong-filter branch); `p2..q2`
 /// may be written; lines advance by `step_y`.
 pub fn deblock_luma_eq4(
-    pix: &mut impl PlaneSamples,
+    pix: &mut PlaneCursorMut<'_>,
     step_x: isize,
     step_y: isize,
     alpha: i32,
@@ -264,7 +264,7 @@ pub fn deblock_luma_eq4(
 }
 
 pub fn deblock_luma_eq4_scalar(
-    pix: &mut impl PlaneSamples,
+    pix: &mut PlaneCursorMut<'_>,
     step_x: isize,
     step_y: isize,
     alpha: i32,
@@ -331,7 +331,7 @@ pub fn deblock_luma_eq4_scalar(
 /// (`*2_c`) variants.
 #[inline(always)]
 fn chroma_lt4_line(
-    pix: &mut impl PlaneSamples,
+    pix: &mut PlaneCursorMut<'_>,
     b: isize,
     step_x: isize,
     alpha: i32,
@@ -355,7 +355,7 @@ fn chroma_lt4_line(
 
 /// One line of the strong chroma filter, shared the same way.
 #[inline(always)]
-fn chroma_eq4_line(pix: &mut impl PlaneSamples, b: isize, step_x: isize, alpha: i32, beta: i32) {
+fn chroma_eq4_line(pix: &mut PlaneCursorMut<'_>, b: isize, step_x: isize, alpha: i32, beta: i32) {
     let p0 = pix.at(b - step_x, 0) as i32;
     let p1 = pix.at(b - 2 * step_x, 0) as i32;
     let q0 = pix.at(b, 0) as i32;
@@ -377,8 +377,8 @@ fn chroma_eq4_line(pix: &mut impl PlaneSamples, b: isize, step_x: isize, alpha: 
 /// advance by `step_y`. `tc[i >> 1]` gates each line: `> 0` here, where the luma
 /// gate is `>= 0`.
 pub fn deblock_chroma_lt4(
-    cb: &mut impl PlaneSamples,
-    cr: &mut impl PlaneSamples,
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
     step_x: isize,
     step_y: isize,
     alpha: i32,
@@ -389,8 +389,8 @@ pub fn deblock_chroma_lt4(
 }
 
 pub fn deblock_chroma_lt4_scalar(
-    cb: &mut impl PlaneSamples,
-    cr: &mut impl PlaneSamples,
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
     step_x: isize,
     step_y: isize,
     alpha: i32,
@@ -410,8 +410,8 @@ pub fn deblock_chroma_lt4_scalar(
 /// C++: `DeblockChromaEq4_c` — the strong (bS == 4) chroma filter across 8 lines, on
 /// separate Cb and Cr planes. Reach as [`deblock_chroma_lt4`].
 pub fn deblock_chroma_eq4(
-    cb: &mut impl PlaneSamples,
-    cr: &mut impl PlaneSamples,
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
     step_x: isize,
     step_y: isize,
     alpha: i32,
@@ -421,8 +421,8 @@ pub fn deblock_chroma_eq4(
 }
 
 pub fn deblock_chroma_eq4_scalar(
-    cb: &mut impl PlaneSamples,
-    cr: &mut impl PlaneSamples,
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
     step_x: isize,
     step_y: isize,
     alpha: i32,
@@ -444,7 +444,7 @@ pub fn deblock_chroma_eq4_scalar(
 /// Cb in the low eight lanes, Cr in the high eight, `tc[i >> 1]` repeating over each
 /// half — so one plane's eight lines run through the same vector kernel.
 pub fn deblock_chroma_lt42(
-    cbcr: &mut impl PlaneSamples,
+    cbcr: &mut PlaneCursorMut<'_>,
     step_x: isize,
     step_y: isize,
     alpha: i32,
@@ -455,7 +455,7 @@ pub fn deblock_chroma_lt42(
 }
 
 pub fn deblock_chroma_lt42_scalar(
-    cbcr: &mut impl PlaneSamples,
+    cbcr: &mut PlaneCursorMut<'_>,
     step_x: isize,
     step_y: isize,
     alpha: i32,
@@ -474,7 +474,7 @@ pub fn deblock_chroma_lt42_scalar(
 /// C++: `DeblockChromaEq42_c` — the strong chroma filter on a single plane (8 lines).
 /// Reached under the same split-QP condition as [`deblock_chroma_lt42`].
 pub fn deblock_chroma_eq42(
-    cbcr: &mut impl PlaneSamples,
+    cbcr: &mut PlaneCursorMut<'_>,
     step_x: isize,
     step_y: isize,
     alpha: i32,
@@ -484,7 +484,7 @@ pub fn deblock_chroma_eq42(
 }
 
 pub fn deblock_chroma_eq42_scalar(
-    cbcr: &mut impl PlaneSamples,
+    cbcr: &mut PlaneCursorMut<'_>,
     step_x: isize,
     step_y: isize,
     alpha: i32,

@@ -1141,15 +1141,14 @@ fn ref_for_other<'s>(
 /// Matches `BaseMC` in `rec_mb.cpp` (single-thread path).
 ///
 /// `geom` is `sMCRefMember`'s `(iPicWidth, iPicHeight)` — the MV clamp's bounds.
-fn BaseMC(
+#[inline]
+fn BaseMC<const W: usize, const H: usize>(
     geom: (i32, i32),
     src: &McSrc<'_>,
     dst: &mut SPicture,
     at: McDst,
     iXOffset: i32,
     iYOffset: i32,
-    iBlkWidth: i32,
-    iBlkHeight: i32,
     iMVs: [i16; 2],
 ) {
     const PADDING_LENGTH: i32 = 32;
@@ -1172,8 +1171,8 @@ fn BaseMC(
     let (sy_luma, sx_luma) = ((iFullMVy >> 2) as isize, (iFullMVx >> 2) as isize);
     let (sy_chroma, sx_chroma) = ((iFullMVy >> 3) as isize, (iFullMVx >> 3) as isize);
 
-    let (bw, bh) = (iBlkWidth as usize, iBlkHeight as usize);
-    let (bwc, bhc) = (bw >> 1, bh >> 1);
+    let (bw, bh) = (W, H);
+    let (bwc, bhc) = (W >> 1, H >> 1);
     let (mvx, mvy) = (iFullMVx as i16, iFullMVy as i16);
 
     match *src {
@@ -1224,53 +1223,116 @@ fn BaseMC(
     }
 }
 
+use crate::safe::plane::{BlockRows, PlaneCursor, PlaneCursorMut, RefSamples};
+
+#[inline(always)]
+fn avg_span<const W: usize, const H: usize>(dst: &mut PlaneCursorMut<'_>, src: &PlaneCursor<'_>) {
+    let s = src.span::<W, H>(0, 0);
+    let mut d = dst.span_mut::<W, H>(0, 0);
+    for y in 0..H {
+        let out = d.row_mut::<W>(y, 0);
+        let t = s.row::<W>(y, 0);
+        for i in 0..W {
+            out[i] = ((out[i] as u16 + t[i] as u16 + 1) >> 1) as u8;
+        }
+    }
+}
+
+#[inline(always)]
+fn weight_span<const W: usize, const H: usize>(
+    dst: &mut PlaneCursorMut<'_>,
+    iLog2denom: i32,
+    iWoc: i32,
+    iOoc: i32,
+) {
+    if iWoc == (1 << iLog2denom) && iOoc == 0 {
+        return;
+    }
+    let mut d = dst.span_mut::<W, H>(0, 0);
+    if iLog2denom >= 1 {
+        let round = 1i32 << (iLog2denom - 1);
+        for y in 0..H {
+            let out = d.row_mut::<W>(y, 0);
+            for i in 0..W {
+                let iPredTemp = ((out[i] as i32 * iWoc + round) >> iLog2denom) + iOoc;
+                out[i] = WELS_CLIP3(iPredTemp, 0, 255) as u8;
+            }
+        }
+    } else {
+        for y in 0..H {
+            let out = d.row_mut::<W>(y, 0);
+            for i in 0..W {
+                let iPredTemp = out[i] as i32 * iWoc + iOoc;
+                out[i] = WELS_CLIP3(iPredTemp, 0, 255) as u8;
+            }
+        }
+    }
+}
+
 /// Matches `WeightPrediction` in `rec_mb.cpp`.
-fn WeightPrediction(
+#[inline]
+fn WeightPrediction<const W: usize, const H: usize, const CW: usize, const CH: usize>(
     pwt: Option<&SPredWeightTable>,
     dst: &mut SPicture,
     at: McDst,
     listIdx: usize,
     iRefIdx: i32,
-    iBlkWidth: i32,
-    iBlkHeight: i32,
 ) {
     let Some(pwt) = pwt.filter(|_| iRefIdx >= 0) else {
         return;
     };
+    let ref_idx = iRefIdx as usize;
     // luma
     let iLog2denom = pwt.uiLumaLog2WeightDenom as i32;
-    let iWoc = pwt.sPredList[listIdx].iLumaWeight[iRefIdx as usize];
-    let iOoc = pwt.sPredList[listIdx].iLumaOffset[iRefIdx as usize];
-    let mut cur = dst.plane_mut(0).cursor_mut(at.luma.0, at.luma.1);
-    for i in 0..iBlkHeight as isize {
-        let out = cur.row_mut(i, 0, iBlkWidth as usize);
-        for p in out.iter_mut() {
-            let iPredTemp = if iLog2denom >= 1 {
-                ((*p as i32 * iWoc + (1 << (iLog2denom - 1))) >> iLog2denom) + iOoc
-            } else {
-                *p as i32 * iWoc + iOoc
-            };
-            *p = WELS_CLIP3(iPredTemp, 0, 255) as u8;
-        }
-    }
+    let iWoc = pwt.sPredList[listIdx].iLumaWeight[ref_idx];
+    let iOoc = pwt.sPredList[listIdx].iLumaOffset[ref_idx];
+    weight_span::<W, H>(
+        &mut dst.plane_mut(0).cursor_mut(at.luma.0, at.luma.1),
+        iLog2denom,
+        iWoc,
+        iOoc,
+    );
     // chroma
     let iLog2denom = pwt.uiChromaLog2WeightDenom as i32;
     for plane in 0..2usize {
-        let iWoc = pwt.sPredList[listIdx].iChromaWeight[iRefIdx as usize][plane];
-        let iOoc = pwt.sPredList[listIdx].iChromaOffset[iRefIdx as usize][plane];
-        let mut cur = dst
-            .plane_mut(plane + 1)
-            .cursor_mut(at.chroma.0, at.chroma.1);
-        for i in 0..(iBlkHeight >> 1) as isize {
-            let out = cur.row_mut(i, 0, (iBlkWidth >> 1) as usize);
-            for p in out.iter_mut() {
-                let iPredTemp = if iLog2denom >= 1 {
-                    ((*p as i32 * iWoc + (1 << (iLog2denom - 1))) >> iLog2denom) + iOoc
-                } else {
-                    *p as i32 * iWoc + iOoc
-                };
-                *p = WELS_CLIP3(iPredTemp, 0, 255) as u8;
-            }
+        let iWoc = pwt.sPredList[listIdx].iChromaWeight[ref_idx][plane];
+        let iOoc = pwt.sPredList[listIdx].iChromaOffset[ref_idx][plane];
+        weight_span::<CW, CH>(
+            &mut dst
+                .plane_mut(plane + 1)
+                .cursor_mut(at.chroma.0, at.chroma.1),
+            iLog2denom,
+            iWoc,
+            iOoc,
+        );
+    }
+}
+
+#[inline(always)]
+fn bi_weight_span<const W: usize, const H: usize>(
+    dst: &mut PlaneCursorMut<'_>,
+    src: &PlaneCursor<'_>,
+    iLog2denom: i32,
+    iWoc1: i32,
+    iOoc1: i32,
+    iWoc2: i32,
+    iOoc2: i32,
+) {
+    let offset = (iOoc1 + iOoc2 + 1) >> 1;
+    let one = 1i32 << iLog2denom;
+    if iWoc1 == one && iWoc2 == one && offset == 0 {
+        avg_span::<W, H>(dst, src);
+        return;
+    }
+    let shift = iLog2denom + 1;
+    let s = src.span::<W, H>(0, 0);
+    let mut d = dst.span_mut::<W, H>(0, 0);
+    for y in 0..H {
+        let out = d.row_mut::<W>(y, 0);
+        let t = s.row::<W>(y, 0);
+        for i in 0..W {
+            let iPredTemp = ((out[i] as i32 * iWoc1 + t[i] as i32 * iWoc2 + one) >> shift) + offset;
+            out[i] = WELS_CLIP3(iPredTemp, 0, 255) as u8;
         }
     }
 }
@@ -1278,7 +1340,8 @@ fn WeightPrediction(
 /// Matches `BiWeightPrediction` in `rec_mb.cpp`.
 ///
 /// `tmp` is `pCtx->pTempDec` — a different picture from `dst` at every call site.
-fn BiWeightPrediction(
+#[inline]
+fn BiWeightPrediction<const W: usize, const H: usize, const CW: usize, const CH: usize>(
     pwt: Option<&SPredWeightTable>,
     dst: &mut SPicture,
     at: McDst,
@@ -1287,155 +1350,77 @@ fn BiWeightPrediction(
     iRefIdx1: i32,
     iRefIdx2: i32,
     bWeightedBipredIdcIs1: bool,
-    iBlkWidth: i32,
-    iBlkHeight: i32,
 ) {
     let Some(pwt) = pwt else {
         return;
     };
     let (mut iWoc1, mut iOoc1, mut iWoc2, mut iOoc2);
+    let r1 = iRefIdx1 as usize;
+    let r2 = iRefIdx2 as usize;
 
     // luma
     let mut iLog2denom = pwt.uiLumaLog2WeightDenom as i32;
     if bWeightedBipredIdcIs1 {
-        iWoc1 = pwt.sPredList[LIST_0].iLumaWeight[iRefIdx1 as usize];
-        iOoc1 = pwt.sPredList[LIST_0].iLumaOffset[iRefIdx1 as usize];
-        iWoc2 = pwt.sPredList[LIST_1].iLumaWeight[iRefIdx2 as usize];
-        iOoc2 = pwt.sPredList[LIST_1].iLumaOffset[iRefIdx2 as usize];
+        iWoc1 = pwt.sPredList[LIST_0].iLumaWeight[r1];
+        iOoc1 = pwt.sPredList[LIST_0].iLumaOffset[r1];
+        iWoc2 = pwt.sPredList[LIST_1].iLumaWeight[r2];
+        iOoc2 = pwt.sPredList[LIST_1].iLumaOffset[r2];
     } else {
-        iWoc1 = pwt.iImplicitWeight[iRefIdx1 as usize][iRefIdx2 as usize];
+        iWoc1 = pwt.iImplicitWeight[r1][r2];
         iOoc1 = 0;
         iWoc2 = 64 - iWoc1;
         iOoc2 = 0;
     }
 
-    {
-        let src = tmp.plane(0).cursor(tmp_at.luma.0, tmp_at.luma.1);
-        let mut cur = dst.plane_mut(0).cursor_mut(at.luma.0, at.luma.1);
-        for i in 0..iBlkHeight as isize {
-            let t = src.row(i, 0, iBlkWidth as usize);
-            let out = cur.row_mut(i, 0, iBlkWidth as usize);
-            for (p, &t) in out.iter_mut().zip(t) {
-                let iPredTemp = ((*p as i32 * iWoc1 + t as i32 * iWoc2 + (1 << iLog2denom))
-                    >> (iLog2denom + 1))
-                    + ((iOoc1 + iOoc2 + 1) >> 1);
-                *p = WELS_CLIP3(iPredTemp, 0, 255) as u8;
-            }
-        }
-    }
+    bi_weight_span::<W, H>(
+        &mut dst.plane_mut(0).cursor_mut(at.luma.0, at.luma.1),
+        &tmp.plane(0).cursor(tmp_at.luma.0, tmp_at.luma.1),
+        iLog2denom,
+        iWoc1,
+        iOoc1,
+        iWoc2,
+        iOoc2,
+    );
 
     // UV
-    let iBlkWidth = iBlkWidth >> 1;
-    let iBlkHeight = iBlkHeight >> 1;
     iLog2denom = pwt.uiChromaLog2WeightDenom as i32;
 
     for k in 0..2usize {
         if bWeightedBipredIdcIs1 {
-            iWoc1 = pwt.sPredList[LIST_0].iChromaWeight[iRefIdx1 as usize][k];
-            iOoc1 = pwt.sPredList[LIST_0].iChromaOffset[iRefIdx1 as usize][k];
-            iWoc2 = pwt.sPredList[LIST_1].iChromaWeight[iRefIdx2 as usize][k];
-            iOoc2 = pwt.sPredList[LIST_1].iChromaOffset[iRefIdx2 as usize][k];
+            iWoc1 = pwt.sPredList[LIST_0].iChromaWeight[r1][k];
+            iOoc1 = pwt.sPredList[LIST_0].iChromaOffset[r1][k];
+            iWoc2 = pwt.sPredList[LIST_1].iChromaWeight[r2][k];
+            iOoc2 = pwt.sPredList[LIST_1].iChromaOffset[r2][k];
         }
-        let src = tmp.plane(k + 1).cursor(tmp_at.chroma.0, tmp_at.chroma.1);
-        let mut cur = dst.plane_mut(k + 1).cursor_mut(at.chroma.0, at.chroma.1);
-        for i in 0..iBlkHeight as isize {
-            let t = src.row(i, 0, iBlkWidth as usize);
-            let out = cur.row_mut(i, 0, iBlkWidth as usize);
-            for (p, &t) in out.iter_mut().zip(t) {
-                let iPredTemp = ((*p as i32 * iWoc1 + t as i32 * iWoc2 + (1 << iLog2denom))
-                    >> (iLog2denom + 1))
-                    + ((iOoc1 + iOoc2 + 1) >> 1);
-                *p = WELS_CLIP3(iPredTemp, 0, 255) as u8;
-            }
-        }
-    }
-}
-
-#[inline(always)]
-fn avg_row<const W: usize>(out: &mut [u8], t: &[u8]) {
-    let out = &mut out[..W];
-    let t = &t[..W];
-    for i in 0..W {
-        out[i] = ((out[i] as u16 + t[i] as u16 + 1) >> 1) as u8;
+        bi_weight_span::<CW, CH>(
+            &mut dst.plane_mut(k + 1).cursor_mut(at.chroma.0, at.chroma.1),
+            &tmp.plane(k + 1).cursor(tmp_at.chroma.0, tmp_at.chroma.1),
+            iLog2denom,
+            iWoc1,
+            iOoc1,
+            iWoc2,
+            iOoc2,
+        );
     }
 }
 
 /// Matches `BiPrediction` in `rec_mb.cpp`.
-#[inline]
-fn BiPrediction(
+#[inline(always)]
+fn BiPrediction<const W: usize, const H: usize, const CW: usize, const CH: usize>(
     dst: &mut SPicture,
     at: McDst,
     tmp: &SPicture,
     tmp_at: McDst,
-    iBlkWidth: i32,
-    iBlkHeight: i32,
 ) {
-    {
-        let src = tmp.plane(0).cursor(tmp_at.luma.0, tmp_at.luma.1);
-        let mut cur = dst.plane_mut(0).cursor_mut(at.luma.0, at.luma.1);
-        let h = iBlkHeight as isize;
-        match iBlkWidth {
-            16 => {
-                for i in 0..h {
-                    avg_row::<16>(cur.row_mut(i, 0, 16), src.row(i, 0, 16));
-                }
-            }
-            8 => {
-                for i in 0..h {
-                    avg_row::<8>(cur.row_mut(i, 0, 8), src.row(i, 0, 8));
-                }
-            }
-            4 => {
-                for i in 0..h {
-                    avg_row::<4>(cur.row_mut(i, 0, 4), src.row(i, 0, 4));
-                }
-            }
-            w => {
-                let w = w as usize;
-                for i in 0..h {
-                    let t = src.row(i, 0, w);
-                    let out = cur.row_mut(i, 0, w);
-                    for (p, &t) in out.iter_mut().zip(t) {
-                        *p = ((*p as u16 + t as u16 + 1) >> 1) as u8;
-                    }
-                }
-            }
-        }
-    }
-
-    // UV
-    let iBlkWidth = iBlkWidth >> 1;
-    let h = (iBlkHeight >> 1) as isize;
-    for k in 0..2usize {
-        let src = tmp.plane(k + 1).cursor(tmp_at.chroma.0, tmp_at.chroma.1);
-        let mut cur = dst.plane_mut(k + 1).cursor_mut(at.chroma.0, at.chroma.1);
-        match iBlkWidth {
-            8 => {
-                for i in 0..h {
-                    avg_row::<8>(cur.row_mut(i, 0, 8), src.row(i, 0, 8));
-                }
-            }
-            4 => {
-                for i in 0..h {
-                    avg_row::<4>(cur.row_mut(i, 0, 4), src.row(i, 0, 4));
-                }
-            }
-            2 => {
-                for i in 0..h {
-                    avg_row::<2>(cur.row_mut(i, 0, 2), src.row(i, 0, 2));
-                }
-            }
-            w => {
-                let w = w as usize;
-                for i in 0..h {
-                    let t = src.row(i, 0, w);
-                    let out = cur.row_mut(i, 0, w);
-                    for (p, &t) in out.iter_mut().zip(t) {
-                        *p = ((*p as u16 + t as u16 + 1) >> 1) as u8;
-                    }
-                }
-            }
-        }
+    avg_span::<W, H>(
+        &mut dst.plane_mut(0).cursor_mut(at.luma.0, at.luma.1),
+        &tmp.plane(0).cursor(tmp_at.luma.0, tmp_at.luma.1),
+    );
+    for k in 1..3usize {
+        avg_span::<CW, CH>(
+            &mut dst.plane_mut(k).cursor_mut(at.chroma.0, at.chroma.1),
+            &tmp.plane(k).cursor(tmp_at.chroma.0, tmp_at.chroma.1),
+        );
     }
 }
 
@@ -1473,9 +1458,15 @@ pub fn GetInterPred(
                 Err(ret) => return ret,
             };
             let at = $at;
-            BaseMC(geom, &src, pDec, at, $x, $y, $w, $h, $mvs);
+            BaseMC::<$w, $h>(geom, &src, pDec, at, $x, $y, $mvs);
             if bWeight {
-                WeightPrediction(pwt, pDec, at, LIST_0, $iref as i32, $w, $h);
+                WeightPrediction::<$w, $h, { $w >> 1 }, { $h >> 1 }>(
+                    pwt,
+                    pDec,
+                    at,
+                    LIST_0,
+                    $iref as i32,
+                );
             }
         }};
     }
@@ -1626,7 +1617,7 @@ pub fn GetInterBPred(
                 Ok(src) => src,
                 Err(ret) => return ret,
             };
-            BaseMC(geom, &src, pDec, $at, $x, $y, $w, $h, $mvs);
+            BaseMC::<$w, $h>(geom, &src, pDec, $at, $x, $y, $mvs);
         }};
     }
     /// LIST_1's hypothesis, into `pTempDec` at `(0, 0)` so the scratchpad stays in L1 cache.
@@ -1636,13 +1627,13 @@ pub fn GetInterBPred(
                 Ok(src) => src,
                 Err(ret) => return ret,
             };
-            BaseMC(geom, &src, pTempDec, tmp_origin, $x, $y, $w, $h, $mvs);
+            BaseMC::<$w, $h>(geom, &src, pTempDec, tmp_origin, $x, $y, $mvs);
         }};
     }
     macro_rules! blend {
         ($at:expr, $r0:expr, $r1:expr, $w:expr, $h:expr) => {{
             if bUseWeightedBiPredIdc {
-                BiWeightPrediction(
+                BiWeightPrediction::<$w, $h, { $w >> 1 }, { $h >> 1 }>(
                     pwt,
                     pDec,
                     $at,
@@ -1651,11 +1642,9 @@ pub fn GetInterBPred(
                     $r0 as i32,
                     $r1 as i32,
                     bWeightedBipredIdcIs1,
-                    $w,
-                    $h,
                 );
             } else {
-                BiPrediction(pDec, $at, pTempDec, tmp_origin, $w, $h);
+                BiPrediction::<$w, $h, { $w >> 1 }, { $h >> 1 }>(pDec, $at, pTempDec, tmp_origin);
             }
         }};
     }
@@ -1680,7 +1669,7 @@ pub fn GetInterBPred(
             iRefIndex = pRef(listIdx, 0);
             mc0!(mb, listIdx, iRefIndex, iMBOffsetX, iMBOffsetY, 16, 16, iMVs);
             if bWeightedBipredIdcIs1 {
-                WeightPrediction(pwt, pDec, mb, listIdx, iRefIndex as i32, 16, 16);
+                WeightPrediction::<16, 16, 8, 8>(pwt, pDec, mb, listIdx, iRefIndex as i32);
             }
         }
     } else if IS_INTER_16x8(iMBType) {
@@ -1714,7 +1703,7 @@ pub fn GetInterBPred(
             } else if (bL0 || bL1) && bWeightedBipredIdcIs1 {
                 let listIdx = if bL0 { LIST_0 } else { LIST_1 };
                 iRefIndex = pRef(listIdx, iPartIdx);
-                WeightPrediction(pwt, pDec, at, listIdx, iRefIndex as i32, 16, 8);
+                WeightPrediction::<16, 8, 8, 4>(pwt, pDec, at, listIdx, iRefIndex as i32);
             }
         }
     } else if IS_INTER_8x16(iMBType) {
@@ -1744,7 +1733,7 @@ pub fn GetInterBPred(
             } else if (bL0 || bL1) && bWeightedBipredIdcIs1 {
                 let listIdx = if bL0 { LIST_0 } else { LIST_1 };
                 iRefIndex = pRef(listIdx, iPartIdx);
-                WeightPrediction(pwt, pDec, at, listIdx, iRefIndex as i32, 8, 16);
+                WeightPrediction::<8, 16, 4, 8>(pwt, pDec, at, listIdx, iRefIndex as i32);
             }
         }
     } else if IS_Inter_8x8(iMBType) {
@@ -1783,7 +1772,7 @@ pub fn GetInterBPred(
                     iRefIndex = pRef(listIdx, iIIdx);
                     mc0!(blk8, listIdx, iRefIndex, iXOffset, iYOffset, 8, 8, iMVs);
                     if bWeightedBipredIdcIs1 {
-                        WeightPrediction(pwt, pDec, blk8, listIdx, iRefIndex as i32, 8, 8);
+                        WeightPrediction::<8, 8, 4, 4>(pwt, pDec, blk8, listIdx, iRefIndex as i32);
                     }
                 }
             } else if IS_SUB_8x4(iSubMBType) {
@@ -1824,7 +1813,7 @@ pub fn GetInterBPred(
                     // (sub-)macroblock partition, so the top 8x4 is weighted before the
                     // destination advances (`rec_mb.cpp:940-944`).
                     if bWeightedBipredIdcIs1 {
-                        WeightPrediction(pwt, pDec, blk8, listIdx, iRefIndex as i32, 8, 4);
+                        WeightPrediction::<8, 4, 4, 2>(pwt, pDec, blk8, listIdx, iRefIndex as i32);
                     }
                     let lower = blk8.blk(0, 4);
                     iMVs = pMv(listIdx, iIIdx + 4);
@@ -1839,7 +1828,7 @@ pub fn GetInterBPred(
                         iMVs
                     );
                     if bWeightedBipredIdcIs1 {
-                        WeightPrediction(pwt, pDec, lower, listIdx, iRefIndex as i32, 8, 4);
+                        WeightPrediction::<8, 4, 4, 2>(pwt, pDec, lower, listIdx, iRefIndex as i32);
                     }
                 }
             } else if IS_SUB_4x8(iSubMBType) {
@@ -1879,7 +1868,7 @@ pub fn GetInterBPred(
                     // The left 4x8 is weighted before the destination advances —
                     // 8.4.2.3, as for B_L0_8x4 above (`rec_mb.cpp:994-998`).
                     if bWeightedBipredIdcIs1 {
-                        WeightPrediction(pwt, pDec, blk8, listIdx, iRefIndex as i32, 4, 8);
+                        WeightPrediction::<4, 8, 2, 4>(pwt, pDec, blk8, listIdx, iRefIndex as i32);
                     }
                     let right = blk8.blk(4, 0);
                     iMVs = pMv(listIdx, iIIdx + 1);
@@ -1894,7 +1883,7 @@ pub fn GetInterBPred(
                         iMVs
                     );
                     if bWeightedBipredIdcIs1 {
-                        WeightPrediction(pwt, pDec, right, listIdx, iRefIndex as i32, 4, 8);
+                        WeightPrediction::<4, 8, 2, 4>(pwt, pDec, right, listIdx, iRefIndex as i32);
                     }
                 }
             } else if IS_SUB_4x4(iSubMBType) {
@@ -1953,7 +1942,13 @@ pub fn GetInterBPred(
                             iMVs
                         );
                         if bWeightedBipredIdcIs1 {
-                            WeightPrediction(pwt, pDec, at, listIdx, iRefIndex as i32, 4, 4);
+                            WeightPrediction::<4, 4, 2, 2>(
+                                pwt,
+                                pDec,
+                                at,
+                                listIdx,
+                                iRefIndex as i32,
+                            );
                         }
                     }
                 }

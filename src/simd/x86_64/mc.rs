@@ -302,6 +302,39 @@ simd_entry! {
             let shifted = _mm_srli_epi16(_mm_add_epi16(sum, round_32), 6);
             let packed = _mm_packus_epi16(shifted, shifted);
             st4(dt, packed);
+        } else if W == 2 {
+            let coeff_ab = _mm_set1_epi16(((w[1] as i16) << 8) | (w[0] as i16));
+            let coeff_cd = _mm_set1_epi16(((w[3] as i16) << 8) | (w[2] as i16));
+            let round_32 = _mm_set1_epi16(32);
+
+            let interleave2 = |row: <S::Span<'_> as BlockRows>::View<'_, SW>| -> __m128i {
+                let r0 = _mm_cvtsi32_si128(u16::from_ne_bytes(row.sub::<2>(0)) as i32);
+                let r1 = _mm_cvtsi32_si128(u16::from_ne_bytes(row.sub::<2>(1)) as i32);
+                _mm_unpacklo_epi8(r0, r1)
+            };
+
+            let mut curr = interleave2(sh.next().expect("chroma row 0"));
+            for out in dh {
+                let next = interleave2(sh.next().expect("chroma head row"));
+                let sum = _mm_add_epi16(
+                    _mm_maddubs_epi16(curr, coeff_ab),
+                    _mm_maddubs_epi16(next, coeff_cd),
+                );
+                let shifted = _mm_srli_epi16(_mm_add_epi16(sum, round_32), 6);
+                let packed = _mm_packus_epi16(shifted, shifted);
+                *out.first_chunk_mut::<2>().expect("2 bytes") =
+                    (_mm_cvtsi128_si32(packed) as u16).to_ne_bytes();
+                curr = next;
+            }
+            let next = interleave2(st);
+            let sum = _mm_add_epi16(
+                _mm_maddubs_epi16(curr, coeff_ab),
+                _mm_maddubs_epi16(next, coeff_cd),
+            );
+            let shifted = _mm_srli_epi16(_mm_add_epi16(sum, round_32), 6);
+            let packed = _mm_packus_epi16(shifted, shifted);
+            *dt.first_chunk_mut::<2>().expect("2 bytes") =
+                (_mm_cvtsi128_si32(packed) as u16).to_ne_bytes();
         } else {
             let (iA, iB, iC, iD) = (w[0] as i32, w[1] as i32, w[2] as i32, w[3] as i32);
             let mut r0 = sh.next().expect("chroma row 0");
@@ -401,6 +434,8 @@ pub fn mc_chroma<S: RefSamples + Copy>(
             (8, 4) => copy_block_simd::<8, 4, S>(src, dst),
             (4, 8) => copy_block_simd::<4, 8, S>(src, dst),
             (4, 4) => copy_block_simd::<4, 4, S>(src, dst),
+            (4, 2) => copy_block_simd::<4, 2, S>(src, dst),
+            (2, 4) => copy_block_simd::<2, 4, S>(src, dst),
             (2, 2) => copy_block_simd::<2, 2, S>(src, dst),
             _ => mc_copy(src, dst, width, height),
         }
@@ -1120,39 +1155,45 @@ fn hor_filter_8px_from_regs(v0: __m128i, v1: __m128i, v2: __m128i) -> __m128i {
     _mm_packs_epi32(s0, s1)
 }
 
-/// Loads one row of `SW` bytes (`SW <= 22`) into three 8-word `i16` vectors (`[__m128i; 3]`)
-/// using only 16-byte and 8-byte register loads directly from the block span.
+/// Loads one row view of `SW` bytes (`SW <= 22`) into three 8-word `i16` vectors
+/// (`[__m128i; 3]`) using only 16-byte and 8-byte register loads.
 #[target_feature(enable = "ssse3")]
 #[inline]
-fn cen_load_row<R: BlockRows, const SW: usize>(r: &R, y: usize) -> [__m128i; 3] {
+fn cen_load_row_view<const SW: usize, V: RowSampleView<SW>>(sr: V) -> [__m128i; 3] {
     let zero = _mm_setzero_si128();
     if SW >= 16 {
-        let v01 = ld16(&r.row::<16>(y, 0));
-        let v2 = ld8(&r.row::<8>(y, SW - 8));
+        let v01 = ld16(&sr.sub::<16>(0));
+        let v2 = ld8(&sr.sub::<8>(SW - 8));
         [
             _mm_unpacklo_epi8(v01, zero),
             _mm_unpackhi_epi8(v01, zero),
             _mm_unpacklo_epi8(v2, zero),
         ]
     } else if SW >= 8 {
-        let v0 = ld8(&r.row::<8>(y, 0));
-        let v1 = ld8(&r.row::<8>(y, SW - 8));
+        let v0 = ld8(&sr.sub::<8>(0));
+        let v1 = ld8(&sr.sub::<8>(SW - 8));
         [
             _mm_unpacklo_epi8(v0, zero),
             _mm_unpacklo_epi8(v1, zero),
             zero,
         ]
     } else {
-        let row = r.row::<SW>(y, 0);
         let mut buf = [0u8; 8];
-        buf[..SW].copy_from_slice(&row);
+        buf[..SW].copy_from_slice(&sr.sub::<SW>(0));
         let v0 = ld8(&buf);
         [_mm_unpacklo_epi8(v0, zero), zero, zero]
     }
 }
 
+#[target_feature(enable = "ssse3")]
+#[inline]
+fn cen_load_row<R: BlockRows, const SW: usize>(r: &R, y: usize) -> [__m128i; 3] {
+    let row = r.row::<SW>(y, 0);
+    cen_load_row_view::<SW, &[u8; SW]>(&row)
+}
+
 macro_rules! cen_filter_row {
-    ($out:expr, $W:expr, $SW:expr, $w0:expr, $w1:expr, $w2:expr, $w3:expr, $w4:expr, $w5:expr) => {{
+    ($out:expr, $W:expr, $SW:expr, $MODE:expr, $w0:expr, $w1:expr, $w2:expr, $w3:expr, $w4:expr, $w5:expr) => {{
         let out = $out;
         let t0 = filter_6tap_intermediate_8_samples($w0[0], $w1[0], $w2[0], $w3[0], $w4[0], $w5[0]);
         if $W >= 16 {
@@ -1167,7 +1208,31 @@ macro_rules! cen_filter_row {
             };
             let w_lo = hor_filter_8px_from_regs(t0, t1, t2);
             let w_hi = hor_filter_8px_from_regs(t1, t2, _mm_setzero_si128());
-            st16(out, _mm_packus_epi16(w_lo, w_hi));
+            let mut res16 = _mm_packus_epi16(w_lo, w_hi);
+            if $MODE == 1 || $MODE == 3 {
+                let (v_lo, v_hi) = if $MODE == 1 {
+                    (_mm_alignr_epi8(t1, t0, 4), _mm_alignr_epi8(t2, t1, 4))
+                } else {
+                    (_mm_alignr_epi8(t1, t0, 6), _mm_alignr_epi8(t2, t1, 6))
+                };
+                let round16 = _mm_set1_epi16(16);
+                let s_lo = _mm_srai_epi16(_mm_add_epi16(v_lo, round16), 5);
+                let s_hi = _mm_srai_epi16(_mm_add_epi16(v_hi, round16), 5);
+                res16 = _mm_avg_epu8(res16, _mm_packus_epi16(s_lo, s_hi));
+            } else if $MODE == 2 || $MODE == 4 {
+                let wh = if $MODE == 2 { &$w2 } else { &$w3 };
+                let r0 = _mm_packus_epi16(wh[0], wh[1]);
+                let rt = _mm_packus_epi16(wh[2], wh[2]);
+                let r1 = _mm_srli_si128::<3>(rt);
+                let r_hi = _mm_alignr_epi8(r1, r0, 8);
+                let sum_lo = filter_6tap_8px(r0);
+                let sum_hi = filter_6tap_8px(r_hi);
+                let round16 = _mm_set1_epi16(16);
+                let s_lo = _mm_srai_epi16(_mm_add_epi16(sum_lo, round16), 5);
+                let s_hi = _mm_srai_epi16(_mm_add_epi16(sum_hi, round16), 5);
+                res16 = _mm_avg_epu8(res16, _mm_packus_epi16(s_lo, s_hi));
+            }
+            st16(out, res16);
             if $W > 16 {
                 let v0 = _mm_alignr_epi8(t2, t1, 10);
                 let v1 = _mm_srli_si128::<10>(t2);
@@ -1184,7 +1249,26 @@ macro_rules! cen_filter_row {
                 _mm_srli_si128::<6>(t1_overlap)
             };
             let w_lo = hor_filter_8px_from_regs(t0, t1, _mm_setzero_si128());
-            st8(out, _mm_packus_epi16(w_lo, w_lo));
+            let mut res8 = _mm_packus_epi16(w_lo, w_lo);
+            if $MODE == 1 || $MODE == 3 {
+                let v_lo = if $MODE == 1 {
+                    _mm_alignr_epi8(t1, t0, 4)
+                } else {
+                    _mm_alignr_epi8(t1, t0, 6)
+                };
+                let s_lo = _mm_srai_epi16(_mm_add_epi16(v_lo, _mm_set1_epi16(16)), 5);
+                res8 = _mm_avg_epu8(res8, _mm_packus_epi16(s_lo, s_lo));
+            } else if $MODE == 2 || $MODE == 4 {
+                let wh = if $MODE == 2 { &$w2 } else { &$w3 };
+                let r0 = _mm_packus_epi16(wh[0], wh[0]);
+                let rt = _mm_packus_epi16(wh[1], wh[1]);
+                let r1 = _mm_srli_si128::<3>(rt);
+                let raw0 = _mm_unpacklo_epi64(r0, r1);
+                let sum0 = filter_6tap_8px(raw0);
+                let s_lo = _mm_srai_epi16(_mm_add_epi16(sum0, _mm_set1_epi16(16)), 5);
+                res8 = _mm_avg_epu8(res8, _mm_packus_epi16(s_lo, s_lo));
+            }
+            st8(out, res8);
             if $W > 8 {
                 let v0 = _mm_alignr_epi8(t1, t0, 10);
                 let v1 = _mm_srli_si128::<10>(t1);
@@ -1202,7 +1286,26 @@ macro_rules! cen_filter_row {
             };
             let s0 = hor_filter_4px_16bit(t0, t1);
             let w4 = _mm_packs_epi32(s0, s0);
-            st4(out, _mm_packus_epi16(w4, w4));
+            let mut res4 = _mm_packus_epi16(w4, w4);
+            if $MODE == 1 || $MODE == 3 {
+                let v_lo = if $MODE == 1 {
+                    _mm_srli_si128::<4>(t0)
+                } else {
+                    _mm_srli_si128::<6>(t0)
+                };
+                let s_lo = _mm_srai_epi16(_mm_add_epi16(v_lo, _mm_set1_epi16(16)), 5);
+                res4 = _mm_avg_epu8(res4, _mm_packus_epi16(s_lo, s_lo));
+            } else if $MODE == 2 || $MODE == 4 {
+                let wh = if $MODE == 2 { &$w2 } else { &$w3 };
+                let r0 = _mm_packus_epi16(wh[0], wh[0]);
+                let rt = _mm_packus_epi16(wh[1], wh[1]);
+                let r1 = _mm_srli_si128::<7>(rt);
+                let raw0 = _mm_unpacklo_epi64(r0, r1);
+                let sum0 = filter_6tap_8px(raw0);
+                let s_lo = _mm_srai_epi16(_mm_add_epi16(sum0, _mm_set1_epi16(16)), 5);
+                res4 = _mm_avg_epu8(res4, _mm_packus_epi16(s_lo, s_lo));
+            }
+            st4(out, res4);
             if $W > 4 {
                 let v0 = _mm_alignr_epi8(t1, t0, 2);
                 let v1 = _mm_srli_si128::<2>(t1);
@@ -1221,9 +1324,167 @@ macro_rules! cen_filter_row {
     }};
 }
 
+macro_rules! diag_filter_row {
+    ($out:expr, $W:expr, $SW:expr, $r0:expr, $r1:expr, $r2:expr, $r3:expr, $r4:expr, $r5:expr, $sh_row:expr, $round16:expr) => {{
+        let out: &mut [u8; $W] = $out;
+        let sh_row = $sh_row;
+        if $W == 16 {
+            let v_lo = filter_6tap_vertical_words($r0.0, $r1.0, $r2.0, $r3.0, $r4.0, $r5.0);
+            let v_hi = filter_6tap_vertical_words($r0.1, $r1.1, $r2.1, $r3.1, $r4.1, $r5.1);
+            let ver16 = _mm_packus_epi16(v_lo, v_hi);
+
+            let h0 = ld16(&sh_row.sub::<16>(0));
+            let ht = ld8(&sh_row.sub::<8>($SW - 8));
+            let h1 = _mm_srli_si128::<3>(ht);
+            let h_hi = _mm_alignr_epi8(h1, h0, 8);
+            let sum_lo = filter_6tap_8px(h0);
+            let sum_hi = filter_6tap_8px(h_hi);
+            let s_lo = _mm_srai_epi16(_mm_add_epi16(sum_lo, $round16), 5);
+            let s_hi = _mm_srai_epi16(_mm_add_epi16(sum_hi, $round16), 5);
+            let hor16 = _mm_packus_epi16(s_lo, s_hi);
+
+            st16(out, _mm_avg_epu8(hor16, ver16));
+        } else if $W == 8 {
+            let v_lo = filter_6tap_vertical_words($r0.0, $r1.0, $r2.0, $r3.0, $r4.0, $r5.0);
+            let ver8 = _mm_packus_epi16(v_lo, v_lo);
+
+            let h0 = ld8(&sh_row.sub::<8>(0));
+            let ht = ld8(&sh_row.sub::<8>($SW - 8));
+            let h1 = _mm_srli_si128::<3>(ht);
+            let raw0 = _mm_unpacklo_epi64(h0, h1);
+            let sum0 = filter_6tap_8px(raw0);
+            let s_lo = _mm_srai_epi16(_mm_add_epi16(sum0, $round16), 5);
+            let hor8 = _mm_packus_epi16(s_lo, s_lo);
+
+            st8(out, _mm_avg_epu8(hor8, ver8));
+        } else {
+            let v_lo = filter_6tap_vertical_words($r0.0, $r1.0, $r2.0, $r3.0, $r4.0, $r5.0);
+            let ver4 = _mm_packus_epi16(v_lo, v_lo);
+
+            let h0 = ld8(&sh_row.sub::<8>(0));
+            let ht = ld4(&sh_row.sub::<4>($SW - 4));
+            let h1 = _mm_srli_si128::<3>(ht);
+            let raw0 = _mm_unpacklo_epi64(h0, h1);
+            let sum0 = filter_6tap_8px(raw0);
+            let s_lo = _mm_srai_epi16(_mm_add_epi16(sum0, $round16), 5);
+            let hor4 = _mm_packus_epi16(s_lo, s_lo);
+
+            st4(out, _mm_avg_epu8(hor4, ver4));
+        }
+    }};
+}
+
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "ssse3")]
+fn cen_narrow<
+    S: RefSamples + Copy,
+    const W: usize,
+    const SW: usize,
+    const H: usize,
+    const SH: usize,
+    const MODE: usize,
+>(
+    src: &S,
+    dst: &mut PlaneCursorMut<'_>,
+) {
+    const {
+        assert!(
+            SW == W + 5
+                && SH == H + 5
+                && H >= 1
+                && (W == 17 || W == 16 || W == 9 || W == 8 || W == 5 || W <= 4),
+            "mc_hor_ver22 shape invariant violated"
+        );
+        assert!(
+            MODE == 0 || (MODE <= 4 && (W == 16 || W == 8 || W == 4)),
+            "cen_qpel only supports luma partition widths 4, 8, and 16"
+        );
+    };
+    let s = src.span::<SW, SH>(-2, -2);
+    let mut d = dst.span_mut::<W, H>(0, 0);
+    let (mut w0, mut w1, mut w2, mut w3, mut w4) = (
+        cen_load_row::<_, SW>(&s, 0),
+        cen_load_row::<_, SW>(&s, 1),
+        cen_load_row::<_, SW>(&s, 2),
+        cen_load_row::<_, SW>(&s, 3),
+        cen_load_row::<_, SW>(&s, 4),
+    );
+    for y in 0..H {
+        let w5 = cen_load_row::<_, SW>(&s, y + 5);
+        let out = d.row_mut::<W>(y, 0);
+        cen_filter_row!(out, W, SW, MODE, w0, w1, w2, w3, w4, w5);
+        (w0, w1, w2, w3, w4) = (w1, w2, w3, w4, w5);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "ssse3")]
+fn diag_narrow<
+    S: RefSamples + Copy,
+    const W: usize,
+    const SW: usize,
+    const H: usize,
+    const SH: usize,
+    const VX: isize,
+    const HY: isize,
+>(
+    src: &S,
+    dst: &mut PlaneCursorMut<'_>,
+) {
+    const {
+        assert!(
+            (W == 16 || W == 8 || W == 4)
+                && SW == W + 5
+                && SH == H + 5
+                && H >= 1
+                && (VX == 0 || VX == 1)
+                && (HY == 0 || HY == 1),
+            "diag_block only supports luma partition widths 4, 8, and 16"
+        );
+    };
+    let sh = src.span::<SW, H>(HY, -2);
+    let sv = src.span::<W, SH>(-2, VX);
+    let mut d = dst.span_mut::<W, H>(0, 0);
+    let zero = _mm_setzero_si128();
+    let round16 = _mm_set1_epi16(16);
+
+    let load_ver = |y: usize| -> (__m128i, __m128i) {
+        if W == 16 {
+            let raw = ld16(&sv.row::<16>(y, 0));
+            (_mm_unpacklo_epi8(raw, zero), _mm_unpackhi_epi8(raw, zero))
+        } else if W == 8 {
+            let raw = ld8(&sv.row::<8>(y, 0));
+            (_mm_unpacklo_epi8(raw, zero), zero)
+        } else {
+            let raw = ld4(&sv.row::<4>(y, 0));
+            (_mm_unpacklo_epi8(raw, zero), zero)
+        }
+    };
+
+    let (mut r0, mut r1, mut r2, mut r3, mut r4) = (
+        load_ver(0),
+        load_ver(1),
+        load_ver(2),
+        load_ver(3),
+        load_ver(4),
+    );
+
+    for y in 0..H {
+        let r5 = load_ver(y + 5);
+        let out = d.row_mut::<W>(y, 0);
+        let sh_row = sh.row::<SW>(y, 0);
+        let sh_view: &[u8; SW] = &sh_row;
+        diag_filter_row!(out, W, SW, r0, r1, r2, r3, r4, r5, sh_view, round16);
+        (r0, r1, r2, r3, r4) = (r1, r2, r3, r4, r5);
+    }
+}
+
 simd_entry! {
-    /// `McHorVer22` over one const-shape block: the vertical 6-tap and horizontal 6-tap
-    /// executed entirely in XMM registers over a sliding 6-row window.
+    /// `McHorVer22` (and fused `McHorVer12/21/32/23` when `MODE != 0`) over one const-shape
+    /// block: the vertical 6-tap and horizontal 6-tap executed entirely in XMM registers
+    /// over a sliding 6-row window.
     #[target_feature(enable = "ssse3")]
     fn cen_block<
         S: RefSamples + Copy,
@@ -1231,6 +1492,7 @@ simd_entry! {
         const SW: usize,
         const H: usize,
         const SH: usize,
+        const MODE: usize,
     >(
         src: &S,
         dst: &mut PlaneCursorMut<'_>,
@@ -1238,27 +1500,107 @@ simd_entry! {
     ) {
         const {
             assert!(
-                SW <= 17 + 5,
-                "mc_hor_ver22 width exceeds the 17 iTmp is sized for"
-            )
+                SW == W + 5
+                    && SH == H + 5
+                    && H >= 1
+                    && (W == 17 || W == 16 || W == 9 || W == 8 || W == 5 || W <= 4),
+                "mc_hor_ver22 shape invariant violated"
+            );
+            assert!(
+                MODE == 0 || (MODE <= 4 && (W == 16 || W == 8 || W == 4)),
+                "cen_qpel only supports luma partition widths 4, 8, and 16"
+            );
         };
         let s = src.span::<SW, SH>(-2, -2);
         let mut d = dst.span_mut::<W, H>(0, 0);
+        let (Some((mut sh, st)), Some((dh, dt))) =
+            (s.split_views::<SW, SH>(), d.split_rows_mut::<W, H>())
+        else {
+            cen_narrow::<S, W, SW, H, SH, MODE>(src, dst);
+            return;
+        };
 
-        let (mut w0, mut w1, mut w2, mut w3, mut w4) = (
-            cen_load_row::<_, SW>(&s, 0),
-            cen_load_row::<_, SW>(&s, 1),
-            cen_load_row::<_, SW>(&s, 2),
-            cen_load_row::<_, SW>(&s, 3),
-            cen_load_row::<_, SW>(&s, 4),
-        );
+        let mut next_w = || cen_load_row_view::<SW, _>(sh.next().expect("cen_block row"));
+        let (mut w0, mut w1, mut w2, mut w3, mut w4) =
+            (next_w(), next_w(), next_w(), next_w(), next_w());
 
-        for y in 0..H {
-            let w5 = cen_load_row::<_, SW>(&s, y + 5);
-            let out = d.row_mut::<W>(y, 0);
-            cen_filter_row!(out, W, SW, w0, w1, w2, w3, w4, w5);
+        for out in dh {
+            let w5 = next_w();
+            cen_filter_row!(out, W, SW, MODE, w0, w1, w2, w3, w4, w5);
             (w0, w1, w2, w3, w4) = (w1, w2, w3, w4, w5);
         }
+        let w5 = cen_load_row_view::<SW, _>(st);
+        cen_filter_row!(dt, W, SW, MODE, w0, w1, w2, w3, w4, w5);
+    }
+
+    /// Fused `McHorVer11/13/31/33` over one const-shape block: slides the 6-row vertical
+    /// window down `sv` while filtering each row of `sh` horizontally and averaging in XMM
+    /// registers with no intermediate scratch surface.
+    #[target_feature(enable = "ssse3")]
+    fn diag_block<
+        S: RefSamples + Copy,
+        const W: usize,
+        const SW: usize,
+        const H: usize,
+        const SH: usize,
+        const VX: isize,
+        const HY: isize,
+    >(
+        src: &S,
+        dst: &mut PlaneCursorMut<'_>,
+        _token: Ssse3Token,
+    ) {
+        const {
+            assert!(
+                (W == 16 || W == 8 || W == 4)
+                    && SW == W + 5
+                    && SH == H + 5
+                    && H >= 1
+                    && (VX == 0 || VX == 1)
+                    && (HY == 0 || HY == 1),
+                "diag_block only supports luma partition widths 4, 8, and 16"
+            );
+        };
+        let sh = src.span::<SW, H>(HY, -2);
+        let sv = src.span::<W, SH>(-2, VX);
+        let mut d = dst.span_mut::<W, H>(0, 0);
+        let (Some((mut sh_h, sh_t)), Some((mut sv_h, sv_t)), Some((dh, dt))) = (
+            sh.split_views::<SW, H>(),
+            sv.split_views::<W, SH>(),
+            d.split_rows_mut::<W, H>(),
+        ) else {
+            diag_narrow::<S, W, SW, H, SH, VX, HY>(src, dst);
+            return;
+        };
+
+        let zero = _mm_setzero_si128();
+        let round16 = _mm_set1_epi16(16);
+
+        let load_ver_view = |row: <S::Span<'_> as BlockRows>::View<'_, W>| -> (__m128i, __m128i) {
+            if W == 16 {
+                let raw = ld16(&row.sub::<16>(0));
+                (_mm_unpacklo_epi8(raw, zero), _mm_unpackhi_epi8(raw, zero))
+            } else if W == 8 {
+                let raw = ld8(&row.sub::<8>(0));
+                (_mm_unpacklo_epi8(raw, zero), zero)
+            } else {
+                let raw = ld4(&row.sub::<4>(0));
+                (_mm_unpacklo_epi8(raw, zero), zero)
+            }
+        };
+
+        let mut next_ver = || load_ver_view(sv_h.next().expect("diag_block ver row"));
+        let (mut r0, mut r1, mut r2, mut r3, mut r4) =
+            (next_ver(), next_ver(), next_ver(), next_ver(), next_ver());
+
+        for out in dh {
+            let r5 = next_ver();
+            let sh_row = sh_h.next().expect("diag_block hor row");
+            diag_filter_row!(out, W, SW, r0, r1, r2, r3, r4, r5, sh_row, round16);
+            (r0, r1, r2, r3, r4) = (r1, r2, r3, r4, r5);
+        }
+        let r5 = load_ver_view(sv_t);
+        diag_filter_row!(dt, W, SW, r0, r1, r2, r3, r4, r5, sh_t, round16);
     }
 }
 
@@ -1364,7 +1706,7 @@ impl McLeaves for Sse2Leaves {
         src: &S,
         dst: &mut PlaneCursorMut<'_>,
     ) {
-        cen_block::<S, W, SW, H, SH>(src, dst, ssse3_token())
+        cen_block::<S, W, SW, H, SH, 0>(src, dst, ssse3_token())
     }
     #[inline(always)]
     fn cen_any<S: RefSamples + Copy>(
@@ -1374,6 +1716,35 @@ impl McLeaves for Sse2Leaves {
         height: usize,
     ) {
         cen_any::<S>(src, dst, width, height)
+    }
+    #[inline(always)]
+    fn cen_qpel<
+        S: RefSamples + Copy,
+        const W: usize,
+        const SW: usize,
+        const H: usize,
+        const SH: usize,
+        const MODE: usize,
+    >(
+        src: &S,
+        dst: &mut PlaneCursorMut<'_>,
+    ) {
+        cen_block::<S, W, SW, H, SH, MODE>(src, dst, ssse3_token())
+    }
+    #[inline(always)]
+    fn diag_qpel<
+        S: RefSamples + Copy,
+        const W: usize,
+        const SW: usize,
+        const H: usize,
+        const SH: usize,
+        const VX: isize,
+        const HY: isize,
+    >(
+        src: &S,
+        dst: &mut PlaneCursorMut<'_>,
+    ) {
+        diag_block::<S, W, SW, H, SH, VX, HY>(src, dst, ssse3_token())
     }
     #[inline(always)]
     fn avg<A: RefSamples, B: RefSamples, const W: usize, const H: usize>(
@@ -1848,6 +2219,203 @@ mod tests {
                 want, got,
                 "fused quarter-pel ({qx}, {qy}) differs from the composite"
             );
+        }
+    }
+
+    simd_entry! {
+        #[target_feature(enable = "ssse3")]
+        fn call_cen_narrow<
+            S: RefSamples + Copy,
+            const W: usize,
+            const SW: usize,
+            const H: usize,
+            const SH: usize,
+            const MODE: usize,
+        >(
+            src: &S,
+            dst: &mut PlaneCursorMut<'_>,
+            _token: Ssse3Token,
+        ) {
+            cen_narrow::<S, W, SW, H, SH, MODE>(src, dst);
+        }
+
+        #[target_feature(enable = "ssse3")]
+        fn call_diag_narrow<
+            S: RefSamples + Copy,
+            const W: usize,
+            const SW: usize,
+            const H: usize,
+            const SH: usize,
+            const VX: isize,
+            const HY: isize,
+        >(
+            src: &S,
+            dst: &mut PlaneCursorMut<'_>,
+            _token: Ssse3Token,
+        ) {
+            diag_narrow::<S, W, SW, H, SH, VX, HY>(src, dst);
+        }
+    }
+
+    /// Exercises `cen_narrow` and `diag_narrow` both directly (at normal destination
+    /// stride so no output row overlaps another) and through the `split_views == None`
+    /// fallback arms when the source cursor stride is narrower than `SW`.
+    #[test]
+    fn test_cen_and_diag_narrow_parity() {
+        let base = filled_plane();
+        let src_c = 10 * STRIDE + 10;
+        let dst_c = 20 * STRIDE + 10;
+        let tok = ssse3_token();
+
+        macro_rules! check_cen0 {
+            ($W:literal, $SW:literal, $H:literal, $SH:literal) => {{
+                let src = PlaneCursor::new(&base, src_c, STRIDE);
+                let mut want = vec![0u8; STRIDE * ROWS];
+                let mut got = vec![0u8; STRIDE * ROWS];
+                scalar_hor_ver22(
+                    &src,
+                    &mut PlaneCursorMut::new(&mut want, dst_c, STRIDE),
+                    $W,
+                    $H,
+                );
+                call_cen_narrow::<_, $W, $SW, $H, $SH, 0>(
+                    &src,
+                    &mut PlaneCursorMut::new(&mut got, dst_c, STRIDE),
+                    tok,
+                );
+                assert_eq!(want, got, "cen_narrow MODE=0 mismatch at {}x{}", $W, $H);
+            }};
+        }
+        check_cen0!(16, 21, 16, 21);
+        check_cen0!(17, 22, 9, 14);
+        check_cen0!(9, 14, 17, 22);
+        check_cen0!(8, 13, 8, 13);
+        check_cen0!(5, 10, 4, 9);
+        check_cen0!(4, 9, 4, 9);
+        check_cen0!(2, 7, 4, 9);
+
+        macro_rules! check_cen_qpel {
+            ($W:literal, $SW:literal, $H:literal, $SH:literal, $MODE:literal, $qx:expr, $qy:expr) => {{
+                let src = PlaneCursor::new(&base, src_c, STRIDE);
+                let mut want = vec![0u8; STRIDE * ROWS];
+                let mut got = vec![0u8; STRIDE * ROWS];
+                scalar_luma(
+                    &src,
+                    &mut PlaneCursorMut::new(&mut want, dst_c, STRIDE),
+                    $qx,
+                    $qy,
+                    $W,
+                    $H,
+                );
+                call_cen_narrow::<_, $W, $SW, $H, $SH, $MODE>(
+                    &src,
+                    &mut PlaneCursorMut::new(&mut got, dst_c, STRIDE),
+                    tok,
+                );
+                assert_eq!(
+                    want, got,
+                    "cen_narrow MODE={} mismatch at {}x{}",
+                    $MODE, $W, $H
+                );
+            }};
+        }
+        macro_rules! check_diag_qpel {
+            ($W:literal, $SW:literal, $H:literal, $SH:literal, $VX:literal, $HY:literal, $qx:expr, $qy:expr) => {{
+                let src = PlaneCursor::new(&base, src_c, STRIDE);
+                let mut want = vec![0u8; STRIDE * ROWS];
+                let mut got = vec![0u8; STRIDE * ROWS];
+                scalar_luma(
+                    &src,
+                    &mut PlaneCursorMut::new(&mut want, dst_c, STRIDE),
+                    $qx,
+                    $qy,
+                    $W,
+                    $H,
+                );
+                call_diag_narrow::<_, $W, $SW, $H, $SH, $VX, $HY>(
+                    &src,
+                    &mut PlaneCursorMut::new(&mut got, dst_c, STRIDE),
+                    tok,
+                );
+                assert_eq!(
+                    want, got,
+                    "diag_narrow VX={} HY={} mismatch at {}x{}",
+                    $VX, $HY, $W, $H
+                );
+            }};
+        }
+        macro_rules! check_all_qpel_modes {
+            ($W:literal, $SW:literal, $H:literal, $SH:literal) => {{
+                check_cen_qpel!($W, $SW, $H, $SH, 1, 1, 2);
+                check_cen_qpel!($W, $SW, $H, $SH, 2, 2, 1);
+                check_cen_qpel!($W, $SW, $H, $SH, 3, 3, 2);
+                check_cen_qpel!($W, $SW, $H, $SH, 4, 2, 3);
+                check_diag_qpel!($W, $SW, $H, $SH, 0, 0, 1, 1);
+                check_diag_qpel!($W, $SW, $H, $SH, 0, 1, 1, 3);
+                check_diag_qpel!($W, $SW, $H, $SH, 1, 0, 3, 1);
+                check_diag_qpel!($W, $SW, $H, $SH, 1, 1, 3, 3);
+            }};
+        }
+        check_all_qpel_modes!(16, 21, 8, 13);
+        check_all_qpel_modes!(8, 13, 8, 13);
+        check_all_qpel_modes!(4, 9, 8, 13);
+
+        // Drive the `split_views == None` branches through the public entry points:
+        // `src_stride = 3` forces every `split_views` (`W >= 4`, `SW >= 9`) to `None`;
+        // `src_stride = 16` splits `sv` (`W = 16`) as `Some` while `sh` (`SW = 21`) is `None`.
+        for src_stride in [3usize, 16] {
+            for &(w, h) in &[(16, 16), (16, 8), (8, 8), (4, 4)] {
+                for qy in 0..4i16 {
+                    for qx in 0..4i16 {
+                        let mut want = vec![0u8; STRIDE * ROWS];
+                        let mut got_plane = vec![0u8; STRIDE * ROWS];
+                        {
+                            let src = PlaneCursor::new(&base, src_c, src_stride);
+                            scalar_luma(
+                                &src,
+                                &mut PlaneCursorMut::new(&mut want, dst_c, STRIDE),
+                                qx,
+                                qy,
+                                w,
+                                h,
+                            );
+                            mc_luma(
+                                &src,
+                                &mut PlaneCursorMut::new(&mut got_plane, dst_c, STRIDE),
+                                qx,
+                                qy,
+                                w,
+                                h,
+                            );
+                        }
+                        assert_eq!(
+                            want, got_plane,
+                            "narrow-stride mc_luma mismatch at {w}x{h} q=({qx},{qy}) stride={src_stride}"
+                        );
+                    }
+                }
+            }
+            for &(w, h) in &[(17, 17), (17, 9), (9, 17), (9, 9)] {
+                let src = PlaneCursor::new(&base, src_c, src_stride);
+                let mut want = vec![0u8; STRIDE * ROWS];
+                let mut got = vec![0u8; STRIDE * ROWS];
+                scalar_hor_ver22(
+                    &src,
+                    &mut PlaneCursorMut::new(&mut want, dst_c, STRIDE),
+                    w,
+                    h,
+                );
+                mc_hor_ver22(
+                    &src,
+                    &mut PlaneCursorMut::new(&mut got, dst_c, STRIDE),
+                    w,
+                    h,
+                );
+                assert_eq!(
+                    want, got,
+                    "narrow-stride mc_hor_ver22 mismatch at {w}x{h} stride={src_stride}"
+                );
+            }
         }
     }
 }

@@ -959,55 +959,6 @@ impl RefSamples for PlaneCursor<'_> {
     }
 }
 
-/// A plane cursor that can be read *and* written — [`RefSamples`] plus `set`.
-///
-/// The deblocking filters are the one kernel family that reads and writes the same
-/// samples through [`PlaneCursorMut`].
-pub trait PlaneSamples: RefSamples {
-    /// Writes the sample at `(dx, dy)` from the anchor.
-    fn set(&mut self, dx: isize, dy: isize, v: u8);
-
-    /// Bytes per row of the plane this view is anchored in.
-    ///
-    /// The scalar deblocking kernels never need this — they address in flat byte offsets
-    /// and are stride-agnostic. Their SSE2 twins address in 2D
-    /// through the cursor, which requires the caller's cross-line step to be this stride;
-    /// exposing it lets them check that rather than assume it.
-    fn stride(&self) -> usize;
-
-    /// Writes `N` contiguous samples starting at `(dx0, dy)`.
-    #[inline]
-    fn set_row_n<const N: usize>(&mut self, dy: isize, dx0: isize, val: &[u8; N]) {
-        for (i, &v) in val.iter().enumerate() {
-            self.set(dx0 + i as isize, dy, v);
-        }
-    }
-
-    /// Writes a `W`-wide, `H`-tall block of rows at `(dx0, dy0)` — the write side's twin
-    /// of [`RefSamples::span`].
-    ///
-    /// The default below is `H` calls to [`set_row_n`](Self::set_row_n), i.e. `H` bounds
-    /// checks over `H` separately-derived addresses. Both cursor implementations override
-    /// it to cut one span and walk it, so a block costs one check however tall it is; see
-    /// [`RefSamples::span`] for why the rows inside a cut span fold, and `PlaneSpan::cut`
-    /// for the narrowed stride that makes them. The deblocking filters are the caller: a
-    /// vertical edge writes sixteen lines four or six samples wide.
-    ///
-    /// # Panics
-    /// If the block leaves the buffer.
-    #[inline]
-    fn set_block<const W: usize, const H: usize>(
-        &mut self,
-        dy0: isize,
-        dx0: isize,
-        rows: &[[u8; W]; H],
-    ) {
-        for (y, r) in rows.iter().enumerate() {
-            self.set_row_n::<W>(dy0 + y as isize, dx0, r);
-        }
-    }
-}
-
 /// A read-write view of a plane anchored at some sample — the safe form of the
 /// `pDstY`/`pEncMb`/`pDecMb` cursors (C++ `decode_slice.cpp:1944`,
 /// `svc_base_layer_md.cpp:327-358`).
@@ -1285,6 +1236,18 @@ impl<'a> PlaneSpanMut<'a> {
         }
     }
 
+    /// A read-only view of this span, borrowing `self` so a caller can read rows via
+    /// [`BlockRows::split_rows`] without keeping per-row mutable slices live across an
+    /// in-register filter, and only call [`split_rows_mut`](Self::split_rows_mut) when
+    /// the filter modifies the block.
+    #[inline(always)]
+    pub fn as_ref(&self) -> PlaneSpan<'_> {
+        PlaneSpan {
+            buf: self.buf,
+            stride: self.stride,
+        }
+    }
+
     /// Splits a writable span cut for width `>= W` and height `>= H` into the first
     /// `H - 1` writable rows and the `H - 1`-th writable row when `W > 0`, `H > 0`,
     /// and `stride >= W`, folding away all per-row bounds checks and integer divisions.
@@ -1464,9 +1427,6 @@ impl<'a> PlaneCursorMut<'a> {
     /// destination twin of [`RefSamples::span`], and the reason a block copy pays no
     /// per-row check on either side.
     ///
-    /// Not a trait method: [`RefSamples`] is read-only by construction, and the one write
-    /// path that is not a `&mut [u8]` — the reconstruction seam — writes rows by value.
-    ///
     /// # Panics
     /// If the block leaves the buffer, at the slicing — same contract as
     /// [`row_mut`](Self::row_mut).
@@ -1478,6 +1438,48 @@ impl<'a> PlaneCursorMut<'a> {
     ) -> PlaneSpanMut<'_> {
         let start = idx(self.center, dx0, dy0, self.stride);
         PlaneSpanMut::cut(self.buf, start, self.stride, W, H)
+    }
+
+    /// Writes `N` contiguous samples starting at `(dx0, dy)`.
+    #[inline]
+    pub fn set_row_n<const N: usize>(&mut self, dy: isize, dx0: isize, val: &[u8; N]) {
+        let r = self.row_mut(dy, dx0, N);
+        r.copy_from_slice(val);
+    }
+
+    /// Writes a `W`-wide, `H`-tall block of rows at `(dx0, dy0)` — the write side's twin
+    /// of [`RefSamples::span`].
+    ///
+    /// Cuts one [`span_mut`](Self::span_mut) and writes all `H` rows with folded bounds
+    /// checks.
+    ///
+    /// # Panics
+    /// If the block leaves the buffer, or if `H > 1` and `stride < W`.
+    #[inline]
+    pub fn set_block<const W: usize, const H: usize>(
+        &mut self,
+        dy0: isize,
+        dx0: isize,
+        rows: &[[u8; W]; H],
+    ) {
+        if W == 0 || H == 0 {
+            return;
+        }
+        if H == 1 {
+            self.set_row_n::<W>(dy0, dx0, &rows[0]);
+            return;
+        }
+        let Some((last_row, head_rows)) = rows.split_last() else {
+            return;
+        };
+        let mut span = self.span_mut::<W, H>(dy0, dx0);
+        let (head, tail) = span
+            .split_rows_mut::<W, H>()
+            .expect("multi-row block write requires stride >= width");
+        for (dst_row, r) in head.zip(head_rows) {
+            *dst_row = *r;
+        }
+        *tail = *last_row;
     }
 
     /// `len` samples of relative row `sy` starting at relative column `sx0`, copied
@@ -1621,53 +1623,6 @@ impl RefSamples for PlaneCursorMut<'_> {
             center,
             stride: self.stride,
         }
-    }
-}
-
-impl PlaneSamples for PlaneCursorMut<'_> {
-    #[inline]
-    fn stride(&self) -> usize {
-        PlaneCursorMut::stride(self)
-    }
-
-    #[inline]
-    fn set(&mut self, dx: isize, dy: isize, v: u8) {
-        PlaneCursorMut::set(self, dx, dy, v)
-    }
-
-    #[inline]
-    fn set_row_n<const N: usize>(&mut self, dy: isize, dx0: isize, val: &[u8; N]) {
-        let r = self.row_mut(dy, dx0, N);
-        r.copy_from_slice(val);
-    }
-
-    /// One [`span_mut`](PlaneCursorMut::span_mut) and `H` folded row writes; see
-    /// [`PlaneSamples::set_block`].
-    #[inline]
-    fn set_block<const W: usize, const H: usize>(
-        &mut self,
-        dy0: isize,
-        dx0: isize,
-        rows: &[[u8; W]; H],
-    ) {
-        if W == 0 || H == 0 {
-            return;
-        }
-        if H == 1 {
-            self.set_row_n::<W>(dy0, dx0, &rows[0]);
-            return;
-        }
-        let Some((last_row, head_rows)) = rows.split_last() else {
-            return;
-        };
-        let mut span = self.span_mut::<W, H>(dy0, dx0);
-        let (head, tail) = span
-            .split_rows_mut::<W, H>()
-            .expect("multi-row block write requires stride >= width");
-        for (dst_row, r) in head.zip(head_rows) {
-            *dst_row = *r;
-        }
-        *tail = *last_row;
     }
 }
 

@@ -713,6 +713,7 @@ pub fn GetMbResProperty(pMBproperty: &mut i32, pResidualProperty: &mut i32, bCav
 // Cache Update & Spatial Availability Helpers
 // ============================================================================
 
+#[inline]
 pub fn DecodeCabacIntraMbType(
     pCtx: &mut SliceCtx<'_>,
     _pNeighAvail: &SWelsNeighAvail,
@@ -949,6 +950,7 @@ pub fn UpdateP8x8RefCacheIdxCabac(
 // Macroblock Header & Syntax Parsing Functions
 // ============================================================================
 
+#[inline]
 pub fn ParseEndOfSliceCabac(pCtx: &mut SliceCtx<'_>, uiBinVal: &mut u32) -> i32 {
     let cabac_win = pCtx.rbsp;
     *uiBinVal = 0;
@@ -959,6 +961,7 @@ pub fn ParseEndOfSliceCabac(pCtx: &mut SliceCtx<'_>, uiBinVal: &mut u32) -> i32 
     ERR_NONE
 }
 
+#[inline]
 pub fn ParseSkipFlagCabac(
     pCtx: &mut SliceCtx<'_>,
     pNeighAvail: &SWelsNeighAvail,
@@ -985,6 +988,7 @@ pub fn ParseSkipFlagCabac(
     ERR_NONE
 }
 
+#[inline]
 pub fn ParseMBTypeISliceCabac(
     pCtx: &mut SliceCtx<'_>,
     pNeighAvail: &SWelsNeighAvail,
@@ -1084,6 +1088,7 @@ pub fn ParseMBTypeISliceCabac(
     ERR_NONE
 }
 
+#[inline]
 pub fn ParseMBTypePSliceCabac(
     pCtx: &mut SliceCtx<'_>,
     _pNeighAvail: &SWelsNeighAvail,
@@ -1229,6 +1234,7 @@ pub fn ParseMBTypePSliceCabac(
     ERR_NONE
 }
 
+#[inline]
 pub fn ParseMBTypeBSliceCabac(
     pCtx: &mut SliceCtx<'_>,
     pNeighAvail: &SWelsNeighAvail,
@@ -1349,6 +1355,7 @@ pub fn ParseMBTypeBSliceCabac(
     ERR_NONE
 }
 
+#[inline]
 pub fn ParseTransformSize8x8FlagCabac(
     pCtx: &mut SliceCtx<'_>,
     pCurDqLayer: &mut DqLayerState,
@@ -1389,6 +1396,7 @@ pub fn ParseTransformSize8x8FlagCabac(
     ERR_NONE
 }
 
+#[inline(always)]
 pub fn ParseSubMBTypeCabac(
     pCtx: &mut SliceCtx<'_>,
     _pNeighAvail: &SWelsNeighAvail,
@@ -1437,6 +1445,7 @@ pub fn ParseSubMBTypeCabac(
     ERR_NONE
 }
 
+#[inline(always)]
 pub fn ParseBSubMBTypeCabac(
     pCtx: &mut SliceCtx<'_>,
     _pNeighAvail: &SWelsNeighAvail,
@@ -1543,6 +1552,7 @@ pub fn ParseBSubMBTypeCabac(
     ERR_NONE
 }
 
+#[inline(always)]
 pub fn ParseIntraPredModeLumaCabac(pCtx: &mut SliceCtx<'_>, iBinVal: &mut i32) -> i32 {
     let cabac_win = pCtx.rbsp;
     let mut uiCode: u32 = 0;
@@ -1596,6 +1606,7 @@ pub fn ParseIntraPredModeLumaCabac(pCtx: &mut SliceCtx<'_>, iBinVal: &mut i32) -
     ERR_NONE
 }
 
+#[inline]
 pub fn ParseIntraPredModeChromaCabac(
     pCtx: &mut SliceCtx<'_>,
     pCurDqLayer: &mut DqLayerState,
@@ -1682,6 +1693,7 @@ pub fn ParseIntraPredModeChromaCabac(
 // Inter Motion Vector & Reference Index Parsing
 // ============================================================================
 
+#[inline]
 pub fn ParseRefIdxCabac(
     pCtx: &mut SliceCtx<'_>,
     pCurDqLayer: &mut DqLayerState,
@@ -1797,6 +1809,7 @@ pub fn ParseRefIdxCabac(
     ERR_NONE
 }
 
+#[inline(always)]
 pub fn ParseMvdInfoCabac(
     pCtx: &mut SliceCtx<'_>,
     _pNeighAvail: &SWelsNeighAvail,
@@ -3058,6 +3071,7 @@ pub fn ParseInterBMotionInfoCabac(
 // Coded Block Pattern & Delta QP Parsing
 // ============================================================================
 
+#[inline]
 pub fn ParseCbpInfoCabac(
     pCtx: &mut SliceCtx<'_>,
     pNeighAvail: &SWelsNeighAvail,
@@ -3198,6 +3212,7 @@ pub fn ParseCbpInfoCabac(
     ERR_NONE
 }
 
+#[inline]
 pub fn ParseDeltaQpCabac(
     pCtx: &mut SliceCtx<'_>,
     pCurDqLayer: &mut DqLayerState,
@@ -3242,6 +3257,7 @@ pub fn ParseDeltaQpCabac(
 
 /// `mb_type` is `(*pDec).pMbType`, the picture's family, not `grid.mb_type`: the
 /// residual chain reads the picture's.
+#[inline(always)]
 pub fn ParseCbfInfoCabac(
     pNeighAvail: &SWelsNeighAvail,
     pNzcCache: &[u8; 48],
@@ -3320,157 +3336,7 @@ pub fn ParseCbfInfoCabac(
     ERR_NONE
 }
 
-pub fn ParseSignificantMapCabac(
-    pSignificantMap: &mut [i32],
-    iResProperty: i32,
-    pCtx: &mut SliceCtx<'_>,
-    uiCoeffNum: &mut u32,
-) -> i32 {
-    let mut w = 0usize;
-    let cabac_win = pCtx.rbsp;
-    let mut uiCode: u32 = 0;
-    let map_base = if iResProperty == LUMA_DC_AC_8 {
-        NEW_CTX_OFFSET_MAP_8x8
-    } else {
-        NEW_CTX_OFFSET_MAP
-    };
-    let last_base = if iResProperty == LUMA_DC_AC_8 {
-        NEW_CTX_OFFSET_LAST_8x8
-    } else {
-        NEW_CTX_OFFSET_LAST
-    };
-
-    let pMapCtx = (map_base + g_kBlockCat2CtxOffsetMap[iResProperty as usize] as i32) as usize;
-    let pLastCtx = (last_base + g_kBlockCat2CtxOffsetLast[iResProperty as usize] as i32) as usize;
-
-    *uiCoeffNum = 0;
-    let i1 = g_kMaxPos[iResProperty as usize] as i32;
-
-    for i in 0..i1 {
-        let iCtx = if iResProperty == LUMA_DC_AC_8 {
-            g_kuiIdx2CtxSignificantCoeffFlag8x8[i as usize] as i32
-        } else {
-            i
-        };
-
-        let mut err = DecodeBinCabac(
-            cabac_win,
-            &mut *pCtx.sCabacDecEngine,
-            &mut pCtx.pCabacCtx[pMapCtx + iCtx as usize],
-            &mut uiCode,
-        );
-        if err != ERR_NONE {
-            return err;
-        }
-        if uiCode != 0 {
-            pSignificantMap[w] = 1;
-            w += 1;
-            *uiCoeffNum += 1;
-
-            let iLastCtx = if iResProperty == LUMA_DC_AC_8 {
-                g_kuiIdx2CtxLastSignificantCoeffFlag8x8[i as usize] as i32
-            } else {
-                i
-            };
-            err = DecodeBinCabac(
-                cabac_win,
-                &mut *pCtx.sCabacDecEngine,
-                &mut pCtx.pCabacCtx[pLastCtx + iLastCtx as usize],
-                &mut uiCode,
-            );
-            if err != ERR_NONE {
-                return err;
-            }
-            if uiCode != 0 {
-                pSignificantMap[w..w + (i1 - i) as usize].fill(0);
-                return ERR_NONE;
-            }
-        } else {
-            pSignificantMap[w] = 0;
-            w += 1;
-        }
-    }
-
-    pSignificantMap[w] = 1;
-    *uiCoeffNum += 1;
-
-    ERR_NONE
-}
-
-pub fn ParseSignificantCoeffCabac(
-    pSignificant: &mut [i32],
-    iResProperty: i32,
-    pCtx: &mut SliceCtx<'_>,
-) -> i32 {
-    let cabac_win = pCtx.rbsp;
-    let mut uiCode: u32 = 0;
-    let one_base = if iResProperty == LUMA_DC_AC_8 {
-        NEW_CTX_OFFSET_ONE_8x8
-    } else {
-        NEW_CTX_OFFSET_ONE
-    };
-    let abs_base = if iResProperty == LUMA_DC_AC_8 {
-        NEW_CTX_OFFSET_ABS_8x8
-    } else {
-        NEW_CTX_OFFSET_ABS
-    };
-
-    let pOneCtx = (one_base + g_kBlockCat2CtxOffsetOne[iResProperty as usize] as i32) as usize;
-    let pAbsCtx = (abs_base + g_kBlockCat2CtxOffsetAbs[iResProperty as usize] as i32) as usize;
-
-    let iMaxType = g_kMaxC2[iResProperty as usize] as i32;
-    let mut i = g_kMaxPos[iResProperty as usize] as i32;
-    let mut c1: i32 = 1;
-    let mut c2: i32 = 0;
-
-    while i >= 0 {
-        let pCoff = &mut pSignificant[i as usize];
-        if *pCoff != 0 {
-            let mut err = DecodeBinCabac(
-                cabac_win,
-                &mut *pCtx.sCabacDecEngine,
-                &mut pCtx.pCabacCtx[pOneCtx + c1 as usize],
-                &mut uiCode,
-            );
-            if err != ERR_NONE {
-                return err;
-            }
-            *pCoff += uiCode as i32;
-            if *pCoff == 2 {
-                let err = DecodeUEGLevelCabac(
-                    cabac_win,
-                    &mut *pCtx.sCabacDecEngine,
-                    &mut pCtx.pCabacCtx[pAbsCtx + c2 as usize],
-                    &mut uiCode,
-                );
-                if err != (ERR_NONE as u32) {
-                    return err as i32;
-                }
-                *pCoff += uiCode as i32;
-                c2 += 1;
-                if c2 > iMaxType {
-                    c2 = iMaxType;
-                }
-                c1 = 0;
-            } else if c1 != 0 {
-                c1 += 1;
-                if c1 > 4 {
-                    c1 = 4;
-                }
-            }
-            err = DecodeBypassCabac(cabac_win, &mut *pCtx.sCabacDecEngine, &mut uiCode);
-            if err != ERR_NONE {
-                return err;
-            }
-            if uiCode != 0 {
-                *pCoff = -*pCoff;
-            }
-        }
-        i -= 1;
-    }
-    ERR_NONE
-}
-
+#[inline]
 pub fn ParseResidualBlockCabac8x8(
     _pNeighAvail: &SWelsNeighAvail,
     pNonZeroCountCache: &mut [u8; 48],
@@ -3482,62 +3348,188 @@ pub fn ParseResidualBlockCabac8x8(
     uiQp: u8,
     pCtx: &mut SliceCtx<'_>,
 ) -> i32 {
-    let mut uiTotalCoeffNum: u32 = 0;
-    let mut pSignificantMap = [0i32; 64];
-
     let mut iMbResProperty: i32 = 0;
     let mut iResProp = iResProperty;
     GetMbResProperty(&mut iMbResProperty, &mut iResProp, false);
 
-    let pDeQuantMul: &[u16] = if pCtx.bUseScalingList {
-        &pCtx.pDequant_coeff_buffer8x8[(iMbResProperty - 6) as usize][uiQp as usize][..]
+    let pDeQuantMul: &[u16; 64] = if pCtx.bUseScalingList {
+        &pCtx.pDequant_coeff_buffer8x8[(iMbResProperty - 6) as usize][uiQp as usize]
     } else {
-        &g_kuiDequantCoeff8x8[uiQp as usize][..]
+        &g_kuiDequantCoeff8x8[uiQp as usize]
     };
 
-    let mut err =
-        ParseSignificantMapCabac(&mut pSignificantMap, iResProp, pCtx, &mut uiTotalCoeffNum);
-    if err != ERR_NONE {
-        return err;
-    }
-    err = ParseSignificantCoeffCabac(&mut pSignificantMap, iResProp, pCtx);
-    if err != ERR_NONE {
-        return err;
-    }
+    let cabac_win = pCtx.rbsp;
+    let mut uiCode: u32 = 0;
+    let mut nz_pos = [0u8; 64];
+    let mut count = 0usize;
 
-    pNonZeroCountCache[g_kCacheNzcScanIdx[iIndex as usize] as usize] = uiTotalCoeffNum as u8;
-    pNonZeroCountCache[g_kCacheNzcScanIdx[(iIndex + 1) as usize] as usize] = uiTotalCoeffNum as u8;
-    pNonZeroCountCache[g_kCacheNzcScanIdx[(iIndex + 2) as usize] as usize] = uiTotalCoeffNum as u8;
-    pNonZeroCountCache[g_kCacheNzcScanIdx[(iIndex + 3) as usize] as usize] = uiTotalCoeffNum as u8;
+    let map_base = if iResProp == LUMA_DC_AC_8 {
+        NEW_CTX_OFFSET_MAP_8x8
+    } else {
+        NEW_CTX_OFFSET_MAP
+    };
+    let last_base = if iResProp == LUMA_DC_AC_8 {
+        NEW_CTX_OFFSET_LAST_8x8
+    } else {
+        NEW_CTX_OFFSET_LAST
+    };
+    let pMapCtx = (map_base + g_kBlockCat2CtxOffsetMap[iResProp as usize] as i32) as usize;
+    let pLastCtx = (last_base + g_kBlockCat2CtxOffsetLast[iResProp as usize] as i32) as usize;
+    let i1 = g_kMaxPos[iResProp as usize] as usize;
 
-    if uiTotalCoeffNum == 0 {
-        return ERR_NONE;
-    }
-
+    let mut reached_end = true;
     if iResProp == LUMA_DC_AC_8 {
-        let qp_shift = uiQp / 6;
-        for j in 0..64 {
-            if pSignificantMap[j] != 0 {
-                let i = pScanTable[j] as usize;
-                let dequant_val = pDeQuantMul[i] as i32;
-                let sig_val = pSignificantMap[j];
-                sTCoeff[i] = if uiQp >= 36 {
-                    sig_val
-                        .wrapping_mul(dequant_val)
-                        .wrapping_mul(1 << (qp_shift - 6)) as i16
-                } else {
-                    (sig_val
-                        .wrapping_mul(dequant_val)
-                        .wrapping_add(1 << (5 - qp_shift))
-                        >> (6 - qp_shift)) as i16
-                };
+        for i in 0..63usize {
+            let iCtx = g_kuiIdx2CtxSignificantCoeffFlag8x8[i] as usize;
+            let err = DecodeBinCabac(
+                cabac_win,
+                &mut *pCtx.sCabacDecEngine,
+                &mut pCtx.pCabacCtx[pMapCtx + iCtx],
+                &mut uiCode,
+            );
+            if err != ERR_NONE {
+                return err;
+            }
+            if uiCode != 0 {
+                nz_pos[count] = i as u8;
+                count += 1;
+                let iLastCtx = g_kuiIdx2CtxLastSignificantCoeffFlag8x8[i] as usize;
+                let err = DecodeBinCabac(
+                    cabac_win,
+                    &mut *pCtx.sCabacDecEngine,
+                    &mut pCtx.pCabacCtx[pLastCtx + iLastCtx],
+                    &mut uiCode,
+                );
+                if err != ERR_NONE {
+                    return err;
+                }
+                if uiCode != 0 {
+                    reached_end = false;
+                    break;
+                }
+            }
+        }
+    } else {
+        for i in 0..i1 {
+            let err = DecodeBinCabac(
+                cabac_win,
+                &mut *pCtx.sCabacDecEngine,
+                &mut pCtx.pCabacCtx[pMapCtx + i],
+                &mut uiCode,
+            );
+            if err != ERR_NONE {
+                return err;
+            }
+            if uiCode != 0 {
+                nz_pos[count] = i as u8;
+                count += 1;
+                let err = DecodeBinCabac(
+                    cabac_win,
+                    &mut *pCtx.sCabacDecEngine,
+                    &mut pCtx.pCabacCtx[pLastCtx + i],
+                    &mut uiCode,
+                );
+                if err != ERR_NONE {
+                    return err;
+                }
+                if uiCode != 0 {
+                    reached_end = false;
+                    break;
+                }
             }
         }
     }
+    if reached_end {
+        nz_pos[count] = i1 as u8;
+        count += 1;
+    }
+
+    let one_base = if iResProp == LUMA_DC_AC_8 {
+        NEW_CTX_OFFSET_ONE_8x8
+    } else {
+        NEW_CTX_OFFSET_ONE
+    };
+    let abs_base = if iResProp == LUMA_DC_AC_8 {
+        NEW_CTX_OFFSET_ABS_8x8
+    } else {
+        NEW_CTX_OFFSET_ABS
+    };
+    let pOneCtx = (one_base + g_kBlockCat2CtxOffsetOne[iResProp as usize] as i32) as usize;
+    let pAbsCtx = (abs_base + g_kBlockCat2CtxOffsetAbs[iResProp as usize] as i32) as usize;
+    let iMaxType = g_kMaxC2[iResProp as usize] as i32;
+    let mut c1: i32 = 1;
+    let mut c2: i32 = 0;
+
+    let qp_shift = uiQp / 6;
+    let is_luma_8x8 = iResProp == LUMA_DC_AC_8;
+    for idx in (0..count).rev() {
+        let mut err = DecodeBinCabac(
+            cabac_win,
+            &mut *pCtx.sCabacDecEngine,
+            &mut pCtx.pCabacCtx[pOneCtx + c1 as usize],
+            &mut uiCode,
+        );
+        if err != ERR_NONE {
+            return err;
+        }
+        let mut sig_val: i32 = 1 + uiCode as i32;
+        if sig_val == 2 {
+            let err = DecodeUEGLevelCabac(
+                cabac_win,
+                &mut *pCtx.sCabacDecEngine,
+                &mut pCtx.pCabacCtx[pAbsCtx + c2 as usize],
+                &mut uiCode,
+            );
+            if err != ERR_NONE as u32 {
+                return err as i32;
+            }
+            sig_val += uiCode as i32;
+            c2 += 1;
+            if c2 > iMaxType {
+                c2 = iMaxType;
+            }
+            c1 = 0;
+        } else if c1 != 0 {
+            c1 += 1;
+            if c1 > 4 {
+                c1 = 4;
+            }
+        }
+        err = DecodeBypassCabac(cabac_win, &mut *pCtx.sCabacDecEngine, &mut uiCode);
+        if err != ERR_NONE {
+            return err;
+        }
+        if uiCode != 0 {
+            sig_val = -sig_val;
+        }
+
+        if is_luma_8x8 {
+            let j = nz_pos[idx] as usize;
+            let i = pScanTable[j] as usize;
+            let dequant_val = pDeQuantMul[i] as i32;
+            sTCoeff[i] = if uiQp >= 36 {
+                sig_val
+                    .wrapping_mul(dequant_val)
+                    .wrapping_mul(1 << (qp_shift - 6)) as i16
+            } else {
+                (sig_val
+                    .wrapping_mul(dequant_val)
+                    .wrapping_add(1 << (5 - qp_shift))
+                    >> (6 - qp_shift)) as i16
+            };
+        }
+    }
+
+    let total_u8 = count as u8;
+    pNonZeroCountCache[g_kCacheNzcScanIdx[iIndex as usize] as usize] = total_u8;
+    pNonZeroCountCache[g_kCacheNzcScanIdx[(iIndex + 1) as usize] as usize] = total_u8;
+    pNonZeroCountCache[g_kCacheNzcScanIdx[(iIndex + 2) as usize] as usize] = total_u8;
+    pNonZeroCountCache[g_kCacheNzcScanIdx[(iIndex + 3) as usize] as usize] = total_u8;
 
     ERR_NONE
 }
 
+#[inline]
 pub fn ParseResidualBlockCabac(
     pNeighAvail: &SWelsNeighAvail,
     pNonZeroCountCache: &mut [u8; 48],
@@ -3553,18 +3545,13 @@ pub fn ParseResidualBlockCabac(
     cbf_dc: &mut MbArray<u16>,
     mb_type: &MbArray<u32>,
 ) -> i32 {
-    let mut uiTotalCoeffNum: u32 = 0;
     let mut uiCbpBit: u32 = 0;
-    let mut pSignificantMap = [0i32; 16];
 
     let mut iMbResProperty: i32 = 0;
     let mut iResProp = iResProperty;
     GetMbResProperty(&mut iMbResProperty, &mut iResProp, false);
 
-    let custom_dequant = &pCtx.pDequant_coeff_buffer4x4[iMbResProperty as usize][uiQp as usize];
-    let default_dequant = &g_kuiDequantCoeff[uiQp as usize];
-
-    let mut err = ParseCbfInfoCabac(
+    let err = ParseCbfInfoCabac(
         pNeighAvail,
         pNonZeroCountCache,
         pCtx,
@@ -3579,58 +3566,142 @@ pub fn ParseResidualBlockCabac(
     if err != ERR_NONE {
         return err;
     }
-    if uiCbpBit != 0 {
-        err = ParseSignificantMapCabac(&mut pSignificantMap, iResProp, pCtx, &mut uiTotalCoeffNum);
-        if err != ERR_NONE {
-            return err;
-        }
-        err = ParseSignificantCoeffCabac(&mut pSignificantMap, iResProp, pCtx);
-        if err != ERR_NONE {
-            return err;
-        }
-    }
 
     let iCurNzCacheIdx = g_kCacheNzcScanIdx[iIndex as usize] as usize;
-    pNonZeroCountCache[iCurNzCacheIdx] = uiTotalCoeffNum as u8;
-    if uiTotalCoeffNum == 0 {
+    if uiCbpBit == 0 {
+        pNonZeroCountCache[iCurNzCacheIdx] = 0;
         return ERR_NONE;
     }
 
-    if iResProp == I16_LUMA_DC {
-        let mut dc = [0i32; 16];
-        for j in 0..16 {
-            let scan_idx = pScanTable[j] as usize;
-            dc[scan_idx >> 4] = pSignificantMap[j];
+    let cabac_win = pCtx.rbsp;
+    let mut uiCode: u32 = 0;
+    let mut nz_pos = [0u8; 16];
+    let mut count = 0usize;
+
+    let pMapCtx =
+        (NEW_CTX_OFFSET_MAP + g_kBlockCat2CtxOffsetMap[iResProp as usize] as i32) as usize;
+    let pLastCtx =
+        (NEW_CTX_OFFSET_LAST + g_kBlockCat2CtxOffsetLast[iResProp as usize] as i32) as usize;
+    let i1 = g_kMaxPos[iResProp as usize] as usize;
+
+    let mut reached_end = true;
+    for i in 0..i1 {
+        let err = DecodeBinCabac(
+            cabac_win,
+            &mut *pCtx.sCabacDecEngine,
+            &mut pCtx.pCabacCtx[pMapCtx + i],
+            &mut uiCode,
+        );
+        if err != ERR_NONE {
+            return err;
         }
-        super::parse_mb_syn_cavlc::WelsLumaDcDequantIdct(&dc, sTCoeff, uiQp, pCtx);
-    } else if iResProp == CHROMA_DC_U || iResProp == CHROMA_DC_V {
-        let mut dc = [0i32; 4];
-        for j in 0..4 {
-            let scan_idx = pScanTable[j] as usize;
-            dc[scan_idx >> 4] = pSignificantMap[j];
+        if uiCode != 0 {
+            nz_pos[count] = i as u8;
+            count += 1;
+            let err = DecodeBinCabac(
+                cabac_win,
+                &mut *pCtx.sCabacDecEngine,
+                &mut pCtx.pCabacCtx[pLastCtx + i],
+                &mut uiCode,
+            );
+            if err != ERR_NONE {
+                return err;
+            }
+            if uiCode != 0 {
+                reached_end = false;
+                break;
+            }
         }
-        let h = super::parse_mb_syn_cavlc::WelsChromaDcIdct(&dc);
-        let (dequant_mul0, shift) = if !pCtx.bUseScalingList {
-            (default_dequant[0] as i64, 1)
+    }
+    if reached_end {
+        nz_pos[count] = i1 as u8;
+        count += 1;
+    }
+
+    let pOneCtx =
+        (NEW_CTX_OFFSET_ONE + g_kBlockCat2CtxOffsetOne[iResProp as usize] as i32) as usize;
+    let pAbsCtx =
+        (NEW_CTX_OFFSET_ABS + g_kBlockCat2CtxOffsetAbs[iResProp as usize] as i32) as usize;
+    let iMaxType = g_kMaxC2[iResProp as usize] as i32;
+    let mut c1: i32 = 1;
+    let mut c2: i32 = 0;
+
+    let use_scaling_list = pCtx.bUseScalingList;
+    let custom_dequant = &pCtx.pDequant_coeff_buffer4x4[iMbResProperty as usize][uiQp as usize];
+    let default_dequant = &g_kuiDequantCoeff[uiQp as usize];
+
+    let is_dc = iResProp == I16_LUMA_DC || iResProp == CHROMA_DC_U || iResProp == CHROMA_DC_V;
+    let mut dc = [0i32; 16];
+
+    for idx in (0..count).rev() {
+        let mut err = DecodeBinCabac(
+            cabac_win,
+            &mut *pCtx.sCabacDecEngine,
+            &mut pCtx.pCabacCtx[pOneCtx + c1 as usize],
+            &mut uiCode,
+        );
+        if err != ERR_NONE {
+            return err;
+        }
+        let mut sig_val: i32 = 1 + uiCode as i32;
+        if sig_val == 2 {
+            let err = DecodeUEGLevelCabac(
+                cabac_win,
+                &mut *pCtx.sCabacDecEngine,
+                &mut pCtx.pCabacCtx[pAbsCtx + c2 as usize],
+                &mut uiCode,
+            );
+            if err != ERR_NONE as u32 {
+                return err as i32;
+            }
+            sig_val += uiCode as i32;
+            c2 += 1;
+            if c2 > iMaxType {
+                c2 = iMaxType;
+            }
+            c1 = 0;
+        } else if c1 != 0 {
+            c1 += 1;
+            if c1 > 4 {
+                c1 = 4;
+            }
+        }
+        err = DecodeBypassCabac(cabac_win, &mut *pCtx.sCabacDecEngine, &mut uiCode);
+        if err != ERR_NONE {
+            return err;
+        }
+        if uiCode != 0 {
+            sig_val = -sig_val;
+        }
+
+        let j = nz_pos[idx] as usize;
+        let scan_idx = pScanTable[j] as usize;
+        if is_dc {
+            dc[scan_idx >> 4] = sig_val;
+        } else if !use_scaling_list {
+            let mul = default_dequant[scan_idx & 0x07] as i64;
+            sTCoeff[scan_idx] = (sig_val as i64 * mul) as i16;
         } else {
-            (custom_dequant[0] as i64, 5)
-        };
-        for j in 0..4 {
-            let scan_idx = pScanTable[j] as usize;
-            sTCoeff[scan_idx] = (h[scan_idx >> 4].wrapping_mul(dequant_mul0) >> shift) as i16;
+            let mul = custom_dequant[scan_idx] as i64;
+            sTCoeff[scan_idx] = (((sig_val as i64 * mul) + 8) >> 4) as i16;
         }
-    } else {
-        for j in 0..16 {
-            if pSignificantMap[j] != 0 {
+    }
+
+    pNonZeroCountCache[iCurNzCacheIdx] = count as u8;
+
+    if is_dc {
+        if iResProp == I16_LUMA_DC {
+            super::parse_mb_syn_cavlc::WelsLumaDcDequantIdct(&dc, sTCoeff, uiQp, pCtx);
+        } else {
+            let h = super::parse_mb_syn_cavlc::WelsChromaDcIdct(&[dc[0], dc[1], dc[2], dc[3]]);
+            let (dequant_mul0, shift) = if !use_scaling_list {
+                (default_dequant[0] as i64, 1)
+            } else {
+                (custom_dequant[0] as i64, 5)
+            };
+            for j in 0..4 {
                 let scan_idx = pScanTable[j] as usize;
-                let sig_val = pSignificantMap[j] as i64;
-                if !pCtx.bUseScalingList {
-                    let mul = default_dequant[scan_idx & 0x07] as i64;
-                    sTCoeff[scan_idx] = (sig_val * mul) as i16;
-                } else {
-                    let mul = custom_dequant[scan_idx] as i64;
-                    sTCoeff[scan_idx] = (((sig_val * mul) + 8) >> 4) as i16;
-                }
+                sTCoeff[scan_idx] = (h[scan_idx >> 4].wrapping_mul(dequant_mul0) >> shift) as i16;
             }
         }
     }

@@ -10,11 +10,11 @@ use crate::common::deblocking_common::{
     deblock_chroma_lt42_scalar, deblock_luma_eq4_scalar, deblock_luma_lt4_scalar,
 };
 use crate::encoder::encoder_context::SMVUnitXY;
-use crate::safe::plane::PlaneSamples;
+use crate::safe::plane::PlaneCursorMut;
 
 #[inline(always)]
 pub fn deblock_luma_lt4(
-    pix: &mut impl PlaneSamples,
+    pix: &mut PlaneCursorMut<'_>,
     step_x: isize,
     step_y: isize,
     alpha: i32,
@@ -26,7 +26,7 @@ pub fn deblock_luma_lt4(
 
 #[inline(always)]
 pub fn deblock_luma_eq4(
-    pix: &mut impl PlaneSamples,
+    pix: &mut PlaneCursorMut<'_>,
     step_x: isize,
     step_y: isize,
     alpha: i32,
@@ -37,8 +37,8 @@ pub fn deblock_luma_eq4(
 
 #[inline(always)]
 pub fn deblock_chroma_lt4(
-    cb: &mut impl PlaneSamples,
-    cr: &mut impl PlaneSamples,
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
     step_x: isize,
     step_y: isize,
     alpha: i32,
@@ -50,8 +50,8 @@ pub fn deblock_chroma_lt4(
 
 #[inline(always)]
 pub fn deblock_chroma_eq4(
-    cb: &mut impl PlaneSamples,
-    cr: &mut impl PlaneSamples,
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
     step_x: isize,
     step_y: isize,
     alpha: i32,
@@ -62,7 +62,7 @@ pub fn deblock_chroma_eq4(
 
 #[inline(always)]
 pub fn deblock_chroma_lt42(
-    cbcr: &mut impl PlaneSamples,
+    cbcr: &mut PlaneCursorMut<'_>,
     step_x: isize,
     step_y: isize,
     alpha: i32,
@@ -74,7 +74,7 @@ pub fn deblock_chroma_lt42(
 
 #[inline(always)]
 pub fn deblock_chroma_eq42(
-    cbcr: &mut impl PlaneSamples,
+    cbcr: &mut PlaneCursorMut<'_>,
     step_x: isize,
     step_y: isize,
     alpha: i32,
