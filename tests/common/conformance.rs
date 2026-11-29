@@ -3,8 +3,6 @@
 // found in the LICENSE_CHROMIUM file.
 
 //! Shared decoder conformance drivers and Annex B access-unit splitter.
-// `c_long` is i64 on 64-bit Unix and i32 on Windows; keep the explicit cast.
-#![allow(clippy::useless_conversion)]
 
 use super::Sha1Hasher;
 use openh264rs::api::codec_api::*;
@@ -85,7 +83,7 @@ fn init_conformance_decoder(label: &str) -> Decoder {
 
     let init_ret = decoder.initialize(&dec_param);
     assert_eq!(
-        init_ret, CM_RESULT_SUCCESS as std::ffi::c_long,
+        init_ret, CM_RESULT_SUCCESS,
         "Failed to initialize decoder for {label}"
     );
     decoder

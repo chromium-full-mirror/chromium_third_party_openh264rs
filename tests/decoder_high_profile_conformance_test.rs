@@ -505,7 +505,7 @@ pub(crate) fn test_full_base_mr3_mr4_mr5_tandberg() {
         param.sVideoProperty.eVideoBsType = openh264rs::api::codec_api::VIDEO_BITSTREAM_DEFAULT;
         assert_eq!(
             dec.initialize(&param),
-            openh264rs::api::codec_api::CM_RESULT_SUCCESS as std::ffi::c_long
+            openh264rs::api::codec_api::CM_RESULT_SUCCESS
         );
 
         let mut frame_hashes = Vec::new();
@@ -646,7 +646,7 @@ fn assert_rejected_cleanly(data: &[u8], label: &str, expected_mask: i32) {
     param.sVideoProperty.eVideoBsType = openh264rs::api::codec_api::VIDEO_BITSTREAM_DEFAULT;
     assert_eq!(
         dec.initialize(&param),
-        openh264rs::api::codec_api::CM_RESULT_SUCCESS as std::ffi::c_long
+        openh264rs::api::codec_api::CM_RESULT_SUCCESS
     );
     let mut info = openh264rs::api::codec_api::SBufferInfo::default();
     let st = dec.decode(Some(data), &mut info);

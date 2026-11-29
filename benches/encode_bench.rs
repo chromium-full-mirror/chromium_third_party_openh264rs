@@ -5,10 +5,10 @@
 //! Side-by-side timing and bitstream SHA-1 comparison, in one process: the dlopen'd
 //! C++ `libopenh264` against this crate's encoder.
 //!
-//! Both encoders are driven through the same call sequence — `GetDefaultParams`,
-//! `InitializeExt`, then `EncodeFrame` per frame — over the same `SSourcePicture`
-//! array, so the only variable is the implementation. Every row reports the SHA-1
-//! of the whole bitstream alongside the timing.
+//! Both encoders are driven through the same [`run_encoder`] sequence — default params,
+//! `InitializeExt`, warmup + re-init, then per-frame encode — over the same YUV frame
+//! buffer, so the only variable is the implementation. Every row reports the SHA-1 of
+//! the whole bitstream alongside the timing.
 //!
 //! Environment knobs:
 //!
@@ -40,7 +40,6 @@ use openh264rs::api::codec_api::*;
 use std::fs;
 use std::hint::black_box;
 use std::process::Command;
-use std::ptr;
 use std::time::Instant;
 
 #[path = "../tests/common/mod.rs"]
@@ -206,20 +205,17 @@ struct RunResult {
     sha1: String,
 }
 
-/// The parameter set both encoders are initialized with, kept in one place so the
-/// two sides cannot drift.
-unsafe fn fill_params(
-    enc: *mut ISVCEncoder,
+/// Configures `param` after `default_params` / `GetDefaultParams`, kept in one place so
+/// the Rust and C++ sides cannot drift.
+fn configure_params(
+    param: &mut SEncParamExt,
     width: i32,
     height: i32,
     threads: u16,
     slice: SliceSpec,
     load_balancing: Option<bool>,
     usage: EUsageType,
-) -> SEncParamExt {
-    let mut param: SEncParamExt = unsafe { std::mem::zeroed() };
-    let vtbl = unsafe { &*(*enc).lpVtbl };
-    unsafe { (vtbl.GetDefaultParams)(enc, &mut param) };
+) {
     // `GetDefaultParams` writes `CAMERA_VIDEO_REAL_TIME`. Under screen usage
     // `ParamValidation` (`encoder_ext.cpp:274-290`) then forces `bEnableSceneChangeDetect`
     // on and `bEnableAdaptiveQuant`/`bEnableBackgroundDetection` off on both sides.
@@ -260,32 +256,173 @@ unsafe fn fill_params(
             }
         }
     }
-    param
 }
 
-/// Initialize `enc`, encode `pics`, and return timing plus the bitstream hash.
-///
-/// Both implementations run through the same `ISVCEncoderVtbl`. For the dlopen'd C++
-/// library that is the real Itanium-ABI vtable of `ISVCEncoder`: nine pure-virtual
-/// methods in slots 0..8 in declaration order, the virtual destructor declared last so
-/// its slots land after them. `ForceIntraFrame` is not call-compatible — the C++
-/// declaration has a defaulted second parameter — and nothing here calls it.
-unsafe fn run_encoder(
-    enc: *mut ISVCEncoder,
+/// Common interface so Rust [`Encoder`] and dlopen'd C++ [`CppEncoder`] execute the exact
+/// same warmup, re-init, timed loop, and skip-filtering logic inside [`run_encoder`].
+trait BenchEncoder {
+    type Pic<'a>;
+
+    fn build_pics<'a>(
+        raw_yuv: &'a [u8],
+        width: i32,
+        height: i32,
+        frames: usize,
+    ) -> Vec<Self::Pic<'a>>;
+    fn default_params(&mut self, param: &mut SEncParamExt) -> i32;
+    fn initialize_ext(&mut self, param: &SEncParamExt) -> i32;
+    fn uninitialize(&mut self) -> i32;
+    fn encode_frame(&mut self, pic: &Self::Pic<'_>, bs_info: &mut SFrameBSInfo) -> i32;
+    fn append_bitstream(&self, bs_info: &SFrameBSInfo, out: &mut Vec<u8>);
+}
+
+impl BenchEncoder for Encoder {
+    type Pic<'a> = SourcePicture<'a>;
+
+    fn build_pics<'a>(
+        raw_yuv: &'a [u8],
+        width: i32,
+        height: i32,
+        frames: usize,
+    ) -> Vec<Self::Pic<'a>> {
+        let frame_size = (width * height * 3 / 2) as usize;
+        (0..frames)
+            .map(|frame_idx| {
+                let offset = frame_idx * frame_size;
+                SourcePicture::from_i420(&raw_yuv[offset..offset + frame_size], width, height)
+            })
+            .collect()
+    }
+
+    #[inline]
+    fn default_params(&mut self, param: &mut SEncParamExt) -> i32 {
+        Encoder::default_params(self, param)
+    }
+
+    #[inline]
+    fn initialize_ext(&mut self, param: &SEncParamExt) -> i32 {
+        Encoder::initialize_ext(self, param)
+    }
+
+    #[inline]
+    fn uninitialize(&mut self) -> i32 {
+        Encoder::uninitialize(self)
+    }
+
+    #[inline]
+    fn encode_frame(&mut self, pic: &Self::Pic<'_>, bs_info: &mut SFrameBSInfo) -> i32 {
+        Encoder::encode_frame(self, pic, bs_info)
+    }
+
+    #[inline]
+    fn append_bitstream(&self, bs_info: &SFrameBSInfo, out: &mut Vec<u8>) {
+        for layer in bs_info.layers() {
+            out.extend_from_slice(layer.bs_buf(self));
+        }
+    }
+}
+
+#[cfg(unix)]
+impl BenchEncoder for common::cpp_dlopen::CppEncoder<'_> {
+    type Pic<'a> = SSourcePicture;
+
+    fn build_pics<'a>(
+        raw_yuv: &'a [u8],
+        width: i32,
+        height: i32,
+        frames: usize,
+    ) -> Vec<Self::Pic<'a>> {
+        let frame_size = (width * height * 3 / 2) as usize;
+        let y_len = (width * height) as usize;
+        let uv_len = (width * height / 4) as usize;
+        (0..frames)
+            .map(|frame_idx| {
+                let offset = frame_idx * frame_size;
+                let mut pic = SSourcePicture::default();
+                pic.iColorFormat = EVideoFormatType::videoFormatI420 as i32;
+                pic.iPicWidth = width;
+                pic.iPicHeight = height;
+                pic.iStride[0] = width;
+                pic.iStride[1] = width / 2;
+                pic.iStride[2] = width / 2;
+                pic.pData[0] = raw_yuv[offset..offset + y_len].as_ptr().cast_mut();
+                pic.pData[1] = raw_yuv[offset + y_len..offset + y_len + uv_len]
+                    .as_ptr()
+                    .cast_mut();
+                pic.pData[2] = raw_yuv[offset + y_len + uv_len..offset + frame_size]
+                    .as_ptr()
+                    .cast_mut();
+                pic
+            })
+            .collect()
+    }
+
+    #[inline]
+    fn default_params(&mut self, param: &mut SEncParamExt) -> i32 {
+        self.get_default_params(param)
+    }
+
+    #[inline]
+    fn initialize_ext(&mut self, param: &SEncParamExt) -> i32 {
+        common::cpp_dlopen::CppEncoder::initialize_ext(self, param)
+    }
+
+    #[inline]
+    fn uninitialize(&mut self) -> i32 {
+        common::cpp_dlopen::CppEncoder::uninitialize(self)
+    }
+
+    #[inline]
+    fn encode_frame(&mut self, pic: &Self::Pic<'_>, bs_info: &mut SFrameBSInfo) -> i32 {
+        unsafe { common::cpp_dlopen::CppEncoder::encode_frame(self, pic, bs_info) }
+    }
+
+    #[inline]
+    fn append_bitstream(&self, bs_info: &SFrameBSInfo, out: &mut Vec<u8>) {
+        for layer in bs_info.layers() {
+            if layer.iNalCount > 0
+                && !layer.nal_lengths_ptr().is_null()
+                && !layer.bs_buf_ptr().is_null()
+            {
+                let nal_lens = unsafe {
+                    std::slice::from_raw_parts(layer.nal_lengths_ptr(), layer.iNalCount as usize)
+                };
+                let len: usize = nal_lens.iter().map(|&n| n.max(0) as usize).sum();
+                out.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts(layer.bs_buf_ptr(), len)
+                });
+            }
+        }
+    }
+}
+
+/// Initialize `enc`, warm up, re-initialize, encode `pics`, and return timing plus
+/// bitstream SHA-1.
+fn run_encoder<E: BenchEncoder>(
+    enc: &mut E,
     width: i32,
     height: i32,
     threads: u16,
     slice: SliceSpec,
     load_balancing: Option<bool>,
     usage: EUsageType,
-    pics: &[SSourcePicture],
+    pics: &[E::Pic<'_>],
 ) -> RunResult {
-    let vtbl = unsafe { &*(*enc).lpVtbl };
-    let param = unsafe { fill_params(enc, width, height, threads, slice, load_balancing, usage) };
-    let init_ret = unsafe { (vtbl.InitializeExt)(enc, &param) };
+    let mut param = SEncParamExt::default();
+    assert_eq!(enc.default_params(&mut param), CM_RESULT_SUCCESS);
+    configure_params(
+        &mut param,
+        width,
+        height,
+        threads,
+        slice,
+        load_balancing,
+        usage,
+    );
+    let init_ret = enc.initialize_ext(&param);
     assert_eq!(
         init_ret,
-        0,
+        CM_RESULT_SUCCESS,
         "InitializeExt failed for {width}x{height} threads={threads} {}",
         slice.label(threads)
     );
@@ -296,13 +433,13 @@ unsafe fn run_encoder(
     // and re-initializes the encoder (recreating its session state and thread pool) so
     // the timed run starts from frame 0 with clean GOP/IDR phase and rate-control state.
     for pic in pics.iter().take(3) {
-        let _ = unsafe { (vtbl.EncodeFrame)(enc, black_box(pic), black_box(&mut bs_info)) };
+        let _ = enc.encode_frame(black_box(pic), black_box(&mut bs_info));
     }
-    unsafe { (vtbl.Uninitialize)(enc) };
-    let reinit_ret = unsafe { (vtbl.InitializeExt)(enc, &param) };
+    enc.uninitialize();
+    let reinit_ret = enc.initialize_ext(&param);
     assert_eq!(
         reinit_ret,
-        0,
+        CM_RESULT_SUCCESS,
         "re-InitializeExt after warmup failed for {width}x{height} threads={threads} {}",
         slice.label(threads)
     );
@@ -310,35 +447,18 @@ unsafe fn run_encoder(
     let mut full_bitstream = Vec::new();
     let start = Instant::now();
     for pic in pics.iter() {
-        let enc_ret = unsafe { (vtbl.EncodeFrame)(enc, black_box(pic), black_box(&mut bs_info)) };
+        let enc_ret = enc.encode_frame(black_box(pic), black_box(&mut bs_info));
         black_box(enc_ret);
 
         if bs_info.eFrameType != EVideoFrameType::videoFrameTypeSkip
             && bs_info.eFrameType != EVideoFrameType::videoFrameTypeInvalid
         {
-            let layer_count = (bs_info.iLayerNum.max(0) as usize).min(bs_info.sLayerInfo.len());
-            for layer in &bs_info.sLayerInfo[..layer_count] {
-                if layer.iNalCount > 0
-                    && !layer.nal_lengths_ptr().is_null()
-                    && !layer.bs_buf_ptr().is_null()
-                {
-                    let nal_lens = unsafe {
-                        std::slice::from_raw_parts(
-                            layer.nal_lengths_ptr(),
-                            layer.iNalCount as usize,
-                        )
-                    };
-                    let len: usize = nal_lens.iter().map(|&n| n.max(0) as usize).sum();
-                    full_bitstream.extend_from_slice(unsafe {
-                        std::slice::from_raw_parts(layer.bs_buf_ptr(), len)
-                    });
-                }
-            }
+            enc.append_bitstream(&bs_info, &mut full_bitstream);
         }
     }
     let elapsed = start.elapsed();
 
-    unsafe { (vtbl.Uninitialize)(enc) };
+    enc.uninitialize();
 
     let total_secs = elapsed.as_secs_f64();
     RunResult {
@@ -346,179 +466,6 @@ unsafe fn run_encoder(
         latency_ms: (total_secs * 1_000.0) / (pics.len() as f64),
         bytes: full_bitstream.len(),
         sha1: compute_sha1(&full_bitstream),
-    }
-}
-
-#[cfg(unix)]
-mod cpp_dlopen {
-    use super::*;
-    use std::ffi::{CStr, CString, c_char, c_int, c_void};
-
-    unsafe extern "C" {
-        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
-        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-        fn dlclose(handle: *mut c_void) -> c_int;
-        fn dlerror() -> *const c_char;
-    }
-
-    const RTLD_NOW: c_int = 2;
-    #[cfg(target_vendor = "apple")]
-    const RTLD_LOCAL: c_int = 4;
-    #[cfg(not(target_vendor = "apple"))]
-    const RTLD_LOCAL: c_int = 0;
-    #[cfg(target_os = "linux")]
-    const RTLD_DEEPBIND: c_int = 8;
-    #[cfg(not(target_os = "linux"))]
-    const RTLD_DEEPBIND: c_int = 0;
-
-    type CreateEncoderFn = unsafe extern "C" fn(*mut *mut ISVCEncoder) -> c_int;
-    type DestroyEncoderFn = unsafe extern "C" fn(*mut ISVCEncoder);
-    type GetCodecVersionExFn = unsafe extern "C" fn(*mut OpenH264Version);
-
-    pub struct CppEncoderLib {
-        handle: *mut c_void,
-        create: CreateEncoderFn,
-        destroy: DestroyEncoderFn,
-    }
-
-    impl CppEncoderLib {
-        pub fn load(path: &str) -> Self {
-            let c_path = CString::new(path).expect("C++ library path contains interior NUL");
-            let create_sym = CString::new("WelsCreateSVCEncoder").unwrap();
-            let destroy_sym = CString::new("WelsDestroySVCEncoder").unwrap();
-            let version_sym = CString::new("WelsGetCodecVersionEx").unwrap();
-
-            unsafe {
-                let last_dlerror = || -> String {
-                    let err = dlerror();
-                    if err.is_null() {
-                        "unknown dlerror".to_string()
-                    } else {
-                        CStr::from_ptr(err).to_string_lossy().into_owned()
-                    }
-                };
-
-                let _ = dlerror();
-                let handle = dlopen(c_path.as_ptr(), RTLD_NOW | RTLD_LOCAL | RTLD_DEEPBIND);
-                assert!(
-                    !handle.is_null(),
-                    "dlopen failed for {path}: {}",
-                    last_dlerror()
-                );
-
-                let _ = dlerror();
-                let create_ptr = dlsym(handle, create_sym.as_ptr());
-                assert!(
-                    !create_ptr.is_null(),
-                    "dlsym(WelsCreateSVCEncoder) failed for {path}: {}",
-                    last_dlerror()
-                );
-
-                let _ = dlerror();
-                let destroy_ptr = dlsym(handle, destroy_sym.as_ptr());
-                assert!(
-                    !destroy_ptr.is_null(),
-                    "dlsym(WelsDestroySVCEncoder) failed for {path}: {}",
-                    last_dlerror()
-                );
-
-                let _ = dlerror();
-                let version_ptr = dlsym(handle, version_sym.as_ptr());
-                assert!(
-                    !version_ptr.is_null(),
-                    "dlsym(WelsGetCodecVersionEx) failed for {path}: {}",
-                    last_dlerror()
-                );
-
-                assert_ne!(
-                    create_ptr as usize, WelsCreateSVCEncoder as *const () as usize,
-                    "dlsym resolved Rust WelsCreateSVCEncoder instead of C++ library {path}"
-                );
-
-                let get_version =
-                    std::mem::transmute::<*mut c_void, GetCodecVersionExFn>(version_ptr);
-                let mut ver = OpenH264Version::default();
-                get_version(&mut ver);
-                assert!(
-                    (ver.uMajor, ver.uMinor) >= (2, 6),
-                    "C++ OpenH264 library {path} is {}.{}.{}, but SFrameBSInfo/SLayerBSInfo ABI requires >= 2.6.0",
-                    ver.uMajor,
-                    ver.uMinor,
-                    ver.uRevision
-                );
-
-                Self {
-                    handle,
-                    create: std::mem::transmute::<*mut c_void, CreateEncoderFn>(create_ptr),
-                    destroy: std::mem::transmute::<*mut c_void, DestroyEncoderFn>(destroy_ptr),
-                }
-            }
-        }
-
-        pub fn run(
-            &self,
-            width: i32,
-            height: i32,
-            threads: u16,
-            slice: SliceSpec,
-            load_balancing: Option<bool>,
-            usage: EUsageType,
-            pics: &[SSourcePicture],
-        ) -> RunResult {
-            unsafe {
-                let mut enc: *mut ISVCEncoder = ptr::null_mut();
-                assert_eq!((self.create)(&mut enc), CM_RESULT_SUCCESS);
-                assert!(!enc.is_null());
-                let result = run_encoder(
-                    enc,
-                    width,
-                    height,
-                    threads,
-                    slice,
-                    load_balancing,
-                    usage,
-                    pics,
-                );
-                (self.destroy)(enc);
-                result
-            }
-        }
-    }
-
-    impl Drop for CppEncoderLib {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = dlclose(self.handle);
-            }
-        }
-    }
-}
-
-fn run_rust_library_encoder(
-    width: i32,
-    height: i32,
-    threads: u16,
-    slice: SliceSpec,
-    load_balancing: Option<bool>,
-    usage: EUsageType,
-    pics: &[SSourcePicture],
-) -> RunResult {
-    unsafe {
-        let mut enc: *mut ISVCEncoder = ptr::null_mut();
-        assert_eq!(WelsCreateSVCEncoder(&mut enc), CM_RESULT_SUCCESS);
-        assert!(!enc.is_null());
-        let result = run_encoder(
-            enc,
-            width,
-            height,
-            threads,
-            slice,
-            load_balancing,
-            usage,
-            pics,
-        );
-        WelsDestroySVCEncoder(enc);
-        result
     }
 }
 
@@ -623,7 +570,7 @@ fn main() {
         .filter(|p| !p.trim().is_empty())
         .map(|p| {
             println!(" C++ library: {p}");
-            cpp_dlopen::CppEncoderLib::load(&p)
+            common::cpp_dlopen::CppEncoderLib::load(std::path::Path::new(&p))
         });
     let cpp_first = std::env::var("BENCH_CPP_FIRST")
         .ok()
@@ -635,28 +582,14 @@ fn main() {
     for (pattern, label, w, h, nominal_frames) in test_inputs {
         let frames = frame_cap.map_or(nominal_frames, |c| c.min(nominal_frames));
         let frame_size = (w * h * 3 / 2) as usize;
-        let (mut raw_yuv, source) = generate_ffmpeg_pattern(pattern, w, h, frames);
+        let (raw_yuv, source) = generate_ffmpeg_pattern(pattern, w, h, frames);
         synthetic_used |= source == InputSource::Synthetic;
 
-        let y_len = (w * h) as usize;
-        let uv_len = (w * h / 4) as usize;
-
-        let mut src_pics = Vec::with_capacity(frames);
-
-        for frame_idx in 0..frames {
-            let offset = frame_idx * frame_size;
-            let mut pic = SSourcePicture::default();
-            pic.iColorFormat = EVideoFormatType::videoFormatI420 as i32;
-            pic.iPicWidth = w;
-            pic.iPicHeight = h;
-            pic.iStride[0] = w;
-            pic.iStride[1] = w / 2;
-            pic.iStride[2] = w / 2;
-            pic.pData[0] = raw_yuv[offset..offset + y_len].as_mut_ptr();
-            pic.pData[1] = raw_yuv[offset + y_len..offset + y_len + uv_len].as_mut_ptr();
-            pic.pData[2] = raw_yuv[offset + y_len + uv_len..offset + frame_size].as_mut_ptr();
-            src_pics.push(pic);
-        }
+        let rust_pics = Encoder::build_pics(&raw_yuv, w, h, frames);
+        #[cfg(unix)]
+        let cpp_pics = cpp_lib
+            .as_ref()
+            .map(|_| common::cpp_dlopen::CppEncoder::build_pics(&raw_yuv, w, h, frames));
 
         let source_tag = match source {
             InputSource::Ffmpeg => "lavfi",
@@ -688,30 +621,50 @@ fn main() {
                     format!("{threads:1} thread{usage_tag}")
                 };
                 #[cfg(unix)]
-                if let Some(ref cpp_lib) = cpp_lib {
+                if let (Some(cpp_lib), Some(cpp_pics)) = (cpp_lib.as_ref(), cpp_pics.as_deref()) {
                     let (cpp, rust) = if cpp_first {
-                        let c = cpp_lib.run(w, h, threads, spec, load_balancing, usage, &src_pics);
-                        let r = run_rust_library_encoder(
+                        let c = run_encoder(
+                            &mut cpp_lib.create_encoder(),
                             w,
                             h,
                             threads,
                             spec,
                             load_balancing,
                             usage,
-                            &src_pics,
+                            cpp_pics,
+                        );
+                        let r = run_encoder(
+                            &mut Encoder::new(),
+                            w,
+                            h,
+                            threads,
+                            spec,
+                            load_balancing,
+                            usage,
+                            &rust_pics,
                         );
                         (c, r)
                     } else {
-                        let r = run_rust_library_encoder(
+                        let r = run_encoder(
+                            &mut Encoder::new(),
                             w,
                             h,
                             threads,
                             spec,
                             load_balancing,
                             usage,
-                            &src_pics,
+                            &rust_pics,
                         );
-                        let c = cpp_lib.run(w, h, threads, spec, load_balancing, usage, &src_pics);
+                        let c = run_encoder(
+                            &mut cpp_lib.create_encoder(),
+                            w,
+                            h,
+                            threads,
+                            spec,
+                            load_balancing,
+                            usage,
+                            cpp_pics,
+                        );
                         (c, r)
                     };
                     let ratio = rust.fps / cpp.fps;
@@ -740,8 +693,16 @@ fn main() {
                     continue;
                 }
                 let _ = (cpp_first, &mut sha_mismatches);
-                let rust =
-                    run_rust_library_encoder(w, h, threads, spec, load_balancing, usage, &src_pics);
+                let rust = run_encoder(
+                    &mut Encoder::new(),
+                    w,
+                    h,
+                    threads,
+                    spec,
+                    load_balancing,
+                    usage,
+                    &rust_pics,
+                );
                 println!(
                     "  [{}] Rust: {:8.2} fps ({:6.3} ms) | {} bytes | SHA-1 {}",
                     row,

@@ -2485,11 +2485,10 @@ mod tests {
     /// single-threaded.
     ///
     /// Ignored under Miri: 192 macroblocks x 4 frames x 4 threads.
-    #[cfg(feature = "c-api")]
     #[test]
     #[cfg_attr(miri, ignore)]
     fn load_balancing_completes_frames_with_sane_slice_counts() {
-        use crate::api::codec_api::abi_test_driver::{EncoderProbeOptions, drive_encoder_over};
+        use crate::api::codec_api::test_driver::{EncoderProbeOptions, drive_encoder_over};
 
         let (frames, dims) = drive_encoder_over(
             256,

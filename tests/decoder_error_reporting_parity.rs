@@ -14,7 +14,6 @@ mod common;
 
 use openh264rs::api::codec_api::*;
 use openh264rs::split_annexb_units;
-use std::ffi::c_long;
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -30,7 +29,7 @@ struct Dec(Decoder);
 impl Dec {
     fn new(param: &SDecodingParam) -> Self {
         let mut dec = Decoder::new();
-        assert_eq!(dec.initialize(param), CM_RESULT_SUCCESS as c_long);
+        assert_eq!(dec.initialize(param), CM_RESULT_SUCCESS);
         Self(dec)
     }
 
@@ -38,7 +37,7 @@ impl Dec {
         self.0.error_concealment().unwrap() as i32
     }
 
-    fn set_ec_idc(&mut self, v: i32) -> c_long {
+    fn set_ec_idc(&mut self, v: i32) -> i32 {
         self.0.set_error_concealment(v)
     }
 }
@@ -80,9 +79,9 @@ pub(crate) fn test_error_con_idc_out_of_range_is_clamped_at_set_option() {
     param.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_DEFAULT;
     let mut dec = Dec::new(&param);
     assert_eq!(dec.get_ec_idc(), 2, "the initial mode did not survive");
-    assert_eq!(dec.set_ec_idc(99), CM_RESULT_SUCCESS as c_long);
+    assert_eq!(dec.set_ec_idc(99), CM_RESULT_SUCCESS);
     assert_eq!(dec.get_ec_idc(), 7, "SetOption(99) was not clamped to 7");
-    assert_eq!(dec.set_ec_idc(-5), CM_RESULT_SUCCESS as c_long);
+    assert_eq!(dec.set_ec_idc(-5), CM_RESULT_SUCCESS);
     assert_eq!(dec.get_ec_idc(), 0, "SetOption(-5) was not clamped to 0");
 }
 
@@ -102,7 +101,7 @@ pub(crate) fn test_parse_only_disables_error_concealment() {
         "bParseOnly did not disable concealment"
     );
     // Concealment may not be re-enabled under parse-only mode.
-    assert_eq!(dec.set_ec_idc(2), CM_INIT_PARA_ERROR as c_long);
+    assert_eq!(dec.set_ec_idc(2), CM_INIT_PARA_ERROR);
     assert_eq!(dec.get_ec_idc(), 0, "a rejected SetOption still stored");
 }
 
@@ -145,7 +144,7 @@ pub(crate) fn test_second_initialize_rebuilds_the_context() {
         "the asset never buffered a picture — this test no longer covers the rebuild"
     );
 
-    assert_eq!(dec.0.initialize(&param), CM_RESULT_SUCCESS as c_long);
+    assert_eq!(dec.0.initialize(&param), CM_RESULT_SUCCESS);
 
     assert_eq!(
         remaining_in_buffer(&dec),

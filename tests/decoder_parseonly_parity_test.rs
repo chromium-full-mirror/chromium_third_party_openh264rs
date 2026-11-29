@@ -70,10 +70,7 @@ fn run_parseonly(asset: &str, data: &[u8]) -> (usize, usize, String) {
     param.eEcActiveIdc = ERROR_CON_IDC::ERROR_CON_SLICE_COPY;
     param.bParseOnly = true;
     param.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_DEFAULT;
-    assert_eq!(
-        dec.initialize(&param),
-        CM_RESULT_SUCCESS as std::ffi::c_long
-    );
+    assert_eq!(dec.initialize(&param), CM_RESULT_SUCCESS);
 
     let mut info = SParserBsInfo::default();
     let mut all = Sha1Hasher::new();

@@ -29,7 +29,7 @@
 //! Shared codec types, constants, return codes, options, and enums (`codec_def.h`, `codec_app_def.h`).
 //!
 //! These types are used across the Rust core, the safe Rust API (`Encoder` / `Decoder`),
-//! the `cxx` C++ bridge (`cxx_api`), and the raw C ABI (`c_api`).
+//! and the `cxx` C++ bridge (`cxx_api`).
 
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 #![deny(unsafe_code)]
@@ -44,18 +44,12 @@ pub const MAX_QUALITY_LAYER_NUM: usize = 4;
 pub const MAX_LAYER_NUM_OF_FRAME: usize = 128;
 pub const MAX_NAL_UNITS_IN_LAYER: usize = 128;
 
-pub const MAX_RTP_PAYLOAD_LEN: usize = 1000;
-pub const AVERAGE_RTP_PAYLOAD_LEN: usize = 800;
-
 pub const SAVED_NALUNIT_NUM_TMP: usize =
     (MAX_SPATIAL_LAYER_NUM * MAX_QUALITY_LAYER_NUM) + 1 + MAX_SPATIAL_LAYER_NUM;
 pub const MAX_SLICES_NUM_TMP: usize = (MAX_NAL_UNITS_IN_LAYER - SAVED_NALUNIT_NUM_TMP) / 3;
 
 pub const AUTO_REF_PIC_COUNT: i32 = -1;
 pub const UNSPECIFIED_BIT_RATE: i32 = 0;
-
-pub const FRAME_NUM_PARAM_SET: i32 = -1;
-pub const FRAME_NUM_IDR: i32 = 0;
 
 // Error & Return Codes
 pub const CM_RESULT_SUCCESS: i32 = 0;
@@ -64,19 +58,6 @@ pub const CM_UNKNOWN_REASON: i32 = 2;
 pub const CM_MALLOC_MEM_ERROR: i32 = 3;
 pub const CM_INIT_EXPECTED: i32 = 4;
 pub const CM_UNSUPPORTED_DATA: i32 = 5;
-
-/// Return codes enumeration (`CM_RETURN`).
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
-pub enum CM_RETURN {
-    #[default]
-    cmResultSuccess = 0,
-    cmInitParaError = 1,
-    cmUnknownReason = 2,
-    cmMallocMemeError = 3,
-    cmInitExpected = 4,
-    cmUnsupportedData = 5,
-}
 
 /// Enumerate video format types (`EVideoFormatType`).
 #[repr(i32)]
@@ -128,33 +109,6 @@ impl EVideoFrameType {
             _ => Self::videoFrameTypeInvalid,
         }
     }
-}
-
-/// NAL unit types (`ENalUnitType`).
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
-pub enum ENalUnitType {
-    #[default]
-    NAL_UNKNOWN = 0,
-    NAL_SLICE = 1,
-    NAL_SLICE_DPA = 2,
-    NAL_SLICE_DPB = 3,
-    NAL_SLICE_DPC = 4,
-    NAL_SLICE_IDR = 5,
-    NAL_SEI = 6,
-    NAL_SPS = 7,
-    NAL_PPS = 8,
-}
-
-/// NAL reference priority (`ENalPriority`).
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
-pub enum ENalPriority {
-    #[default]
-    NAL_PRIORITY_DISPOSABLE = 0,
-    NAL_PRIORITY_LOW = 1,
-    NAL_PRIORITY_HIGH = 2,
-    NAL_PRIORITY_HIGHEST = 3,
 }
 
 /// Decoding status bitmask (`DECODING_STATE`).
@@ -334,8 +288,6 @@ pub enum DECODER_OPTION {
     DECODER_OPTION_NUM_OF_THREADS = 19,
 }
 
-pub type DecoderOption = DECODER_OPTION;
-
 impl DECODER_OPTION {
     #[inline]
     pub const fn from_raw(v: i32) -> Option<Self> {
@@ -434,19 +386,6 @@ pub enum VIDEO_BITSTREAM_TYPE {
 }
 
 pub const VIDEO_BITSTREAM_DEFAULT: VIDEO_BITSTREAM_TYPE = VIDEO_BITSTREAM_TYPE::VIDEO_BITSTREAM_SVC;
-
-/// Keyframe request type (`KEY_FRAME_REQUEST_TYPE`).
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
-pub enum KEY_FRAME_REQUEST_TYPE {
-    #[default]
-    NO_RECOVERY_REQUSET = 0,
-    LTR_RECOVERY_REQUEST = 1,
-    IDR_RECOVERY_REQUEST = 2,
-    NO_LTR_MARKING_FEEDBACK = 3,
-    LTR_MARKING_SUCCESS = 4,
-    LTR_MARKING_FAILED = 5,
-}
 
 /// Rate control modes (`RC_MODES`).
 #[repr(i32)]
@@ -1042,7 +981,7 @@ impl SSourcePicture {
     /// and `iStride[i]` is at least that plane's pixel width, `pData[i]` must point to a
     /// readable allocation of at least `(plane_height - 1) * iStride[i] + plane_width`
     /// initialized bytes valid for the lifetime `'_'` of `&self`.
-    #[cfg(any(feature = "c-api", feature = "cxx-api", test))]
+    #[cfg(any(feature = "cxx-api", test))]
     #[allow(unsafe_code, dead_code)]
     pub(crate) unsafe fn as_source_picture(&self) -> SourcePicture<'_> {
         #[allow(unsafe_code)]
@@ -1302,10 +1241,6 @@ impl SFrameBSInfo {
     }
 }
 
-pub type PEncParamBase = *mut SEncParamBase;
-pub type PLayerBSInfo = *mut SLayerBSInfo;
-pub type PFrameBSInfo = *mut SFrameBSInfo;
-
 /// Video bitstream property descriptor (`SVideoProperty`).
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default)]
@@ -1328,8 +1263,6 @@ pub struct SDecodingParam {
     pub bParseOnly: bool,
     pub sVideoProperty: SVideoProperty,
 }
-
-pub type PDecodingParam = *mut SDecodingParam;
 
 /// System memory buffer information (`SSysMEMBuffer`).
 #[repr(C)]
@@ -1388,18 +1321,6 @@ impl Default for SBufferInfo {
 }
 
 impl SBufferInfo {
-    /// Returns a reference to the system buffer metadata (`UsrData.sSystemBuffer`).
-    #[inline]
-    pub fn system_buffer(&self) -> &SSysMEMBuffer {
-        &self.UsrData.sSystemBuffer
-    }
-
-    /// Returns a mutable reference to the system buffer metadata (`UsrData.sSystemBuffer`).
-    #[inline]
-    pub fn system_buffer_mut(&mut self) -> &mut SSysMEMBuffer {
-        &mut self.UsrData.sSystemBuffer
-    }
-
     /// Returns the strided `(y, u, v)` plane byte slices when `iBufferStatus == 1`
     /// and plane pointers and dimensions match the most recent frame emitted by `dec`,
     /// or `None` otherwise, borrowing the owning [`Decoder`](crate::api::decoder::Decoder).
@@ -1587,8 +1508,6 @@ impl SParserBsInfo {
     }
 }
 
-pub type PParserBsInfo = *mut SParserBsInfo;
-
 /// Decoder capability descriptor (`SDecoderCapability`).
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
@@ -1622,9 +1541,9 @@ pub struct SEncoderStatistics {
     pub uiIDRSentNum: u32,
     pub uiLTRSentNum: u32,
     pub iStatisticsTs: i64,
-    pub iTotalEncodedBytes: std::ffi::c_ulong,
-    pub iLastStatisticsBytes: std::ffi::c_ulong,
-    pub iLastStatisticsFrameCount: std::ffi::c_ulong,
+    pub iTotalEncodedBytes: u64,
+    pub iLastStatisticsBytes: u64,
+    pub iLastStatisticsFrameCount: u64,
 }
 
 /// Video decoder runtime statistics (`SDecoderStatistics`).
@@ -1667,8 +1586,6 @@ pub struct SVuiSarInfo {
     pub uiSarHeight: u32,
     pub bOverscanAppropriateFlag: bool,
 }
-
-pub type PVuiSarInfo = *mut SVuiSarInfo;
 
 /// Bitrate info per layer (`SBitrateInfo`).
 #[repr(C)]
@@ -1728,10 +1645,10 @@ pub unsafe extern "C" fn welsStderrTrace(_ctx: *mut c_void, _level: i32, string:
 }
 
 // ===========================================================================
-// Raw C-ABI struct sanitizers
+// Raw FFI struct sanitizers
 // ===========================================================================
 
-#[cfg(any(feature = "c-api", feature = "cxx-api", test))]
+#[cfg(any(feature = "cxx-api", test))]
 #[inline]
 #[allow(unsafe_code, dead_code)]
 unsafe fn sanitize_bool_at(p: *mut bool) {
@@ -1739,7 +1656,7 @@ unsafe fn sanitize_bool_at(p: *mut bool) {
     unsafe { p.cast::<u8>().write(u8::from(raw != 0)) };
 }
 
-#[cfg(any(feature = "c-api", feature = "cxx-api", test))]
+#[cfg(any(feature = "cxx-api", test))]
 #[allow(unsafe_code, dead_code)]
 pub(crate) unsafe fn read_sanitized_enc_param_base(p: *const SEncParamBase) -> SEncParamBase {
     unsafe {
@@ -1758,7 +1675,7 @@ pub(crate) unsafe fn read_sanitized_enc_param_base(p: *const SEncParamBase) -> S
     }
 }
 
-#[cfg(any(feature = "c-api", feature = "cxx-api", test))]
+#[cfg(any(feature = "cxx-api", test))]
 #[allow(unsafe_code, dead_code)]
 pub(crate) unsafe fn read_sanitized_enc_param_ext(p: *const SEncParamExt) -> SEncParamExt {
     unsafe {
@@ -1817,7 +1734,7 @@ pub(crate) unsafe fn read_sanitized_enc_param_ext(p: *const SEncParamExt) -> SEn
     }
 }
 
-#[cfg(any(feature = "c-api", feature = "cxx-api"))]
+#[cfg(feature = "cxx-api")]
 #[allow(unsafe_code)]
 pub(crate) unsafe fn read_sanitized_source_picture(p: *const SSourcePicture) -> SSourcePicture {
     unsafe {
@@ -1835,7 +1752,7 @@ pub(crate) unsafe fn read_sanitized_source_picture(p: *const SSourcePicture) -> 
     }
 }
 
-#[cfg(any(feature = "c-api", feature = "cxx-api"))]
+#[cfg(feature = "cxx-api")]
 #[allow(unsafe_code)]
 pub(crate) unsafe fn sanitize_frame_bs_info_in_place(p: *mut SFrameBSInfo) {
     unsafe {
@@ -1849,7 +1766,7 @@ pub(crate) unsafe fn sanitize_frame_bs_info_in_place(p: *mut SFrameBSInfo) {
     }
 }
 
-#[cfg(any(feature = "c-api", feature = "cxx-api"))]
+#[cfg(feature = "cxx-api")]
 #[allow(unsafe_code)]
 pub(crate) unsafe fn read_sanitized_decoding_param(p: *const SDecodingParam) -> SDecodingParam {
     unsafe {
@@ -1874,7 +1791,7 @@ pub(crate) unsafe fn read_sanitized_decoding_param(p: *const SDecodingParam) -> 
 ///
 /// The message is included when the payload is `&'static str` or `String`; any other
 /// payload is named as such.
-#[cfg(any(feature = "c-api", feature = "cxx-api"))]
+#[cfg(feature = "cxx-api")]
 pub(crate) fn report_abi_panic(
     slot: &str,
     payload: Box<dyn std::any::Any + Send>,
@@ -1891,7 +1808,7 @@ pub(crate) fn report_abi_panic(
         log.unwrap_or_default(),
         crate::common::wels_trace::WELS_LOG_ERROR,
         &format!(
-            "{slot}: a panic was caught at the C-ABI boundary and reported as a failure code instead of aborting the process. Panic message: {what}"
+            "{slot}: a panic was caught at the FFI boundary and reported as a failure code instead of aborting the process. Panic message: {what}"
         ),
     );
 }
@@ -1904,7 +1821,7 @@ pub(crate) fn report_abi_panic(
 ///
 /// Every `return` inside `$body` returns from the closure, so it is the value of the
 /// whole expression.
-#[cfg(any(feature = "c-api", feature = "cxx-api"))]
+#[cfg(feature = "cxx-api")]
 macro_rules! abi_guard {
     ($slot:literal, $log:expr, $fail:expr, $body:block) => {{
         let __log = $log;
@@ -1917,5 +1834,5 @@ macro_rules! abi_guard {
         }
     }};
 }
-#[cfg(any(feature = "c-api", feature = "cxx-api"))]
+#[cfg(feature = "cxx-api")]
 pub(crate) use abi_guard;

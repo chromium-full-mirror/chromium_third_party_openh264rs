@@ -3,8 +3,6 @@
 // found in the LICENSE_CHROMIUM file.
 
 pub mod abi_guard;
-#[cfg(feature = "c-api")]
-pub mod c_api;
 pub mod codec_api;
 #[cfg(feature = "cxx-api")]
 pub mod cxx_api;

@@ -13,6 +13,8 @@
 #![allow(dead_code)]
 
 pub mod conformance;
+#[cfg(all(unix, not(is_gtest_unittests)))]
+pub mod cpp_dlopen;
 pub mod frame_gen;
 pub mod sha1;
 

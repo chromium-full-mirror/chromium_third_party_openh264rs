@@ -36,7 +36,6 @@
 #![deny(unsafe_code)]
 #![forbid(unsafe_code)]
 
-use std::ffi::c_char;
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -50,7 +49,7 @@ use crate::encoder::svc_enc_slice_segment::{
     SliceArgumentValidationFixedSliceMode,
 };
 
-#[cfg(any(feature = "c-api", feature = "cxx-api", test))]
+#[cfg(any(feature = "cxx-api", test))]
 use crate::RCMode;
 use crate::api::codec_api::ELevelIdc::LEVEL_UNKNOWN;
 use crate::api::codec_api::EParameterSetStrategy::*;
@@ -81,8 +80,6 @@ use crate::encoder::encoder_ext::{
 };
 use crate::encoder::param_svc::{GetLogFactor, SExistingParasetList};
 use crate::encoder::svc_motion_estimate::CheckInRangeCloseOpen;
-
-pub const VERSION_NUMBER: &str = "openh264 2.6.0";
 
 // codec/encoder/core/inc/wels_const.h
 pub const MAX_DEPENDENCY_LAYER: i32 = 4;
@@ -176,7 +173,7 @@ pub use crate::common::macros::{WELS_CLIP3, WELS_MAX, WELS_MIN};
 ///
 /// An unrecognised mode maps to `RC_QUALITY_MODE` (`RC_MODES`' `#[default]`, value 0),
 /// since the enum cannot hold a value outside its variants.
-#[cfg(any(feature = "c-api", feature = "cxx-api", test))]
+#[cfg(any(feature = "cxx-api", test))]
 #[inline]
 pub(crate) fn rc_mode_from_raw(iValue: i32) -> RCMode {
     match iValue {
@@ -240,13 +237,6 @@ pub struct SDeliveryStatus {
     pub iDropFrameType: i32,
     /// `iDropFrameSize` — the frame size that is dropped; reserved.
     pub iDropFrameSize: i32,
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct SDumpLayer {
-    pub iLayer: i32,
-    pub pFileName: *mut c_char,
 }
 
 // SWelsSvcCodingParam is declared once, in param_svc.rs (mirroring
@@ -1547,8 +1537,8 @@ impl Default for CWelsH264SVCEncoder {
 }
 
 impl CWelsH264SVCEncoder {
-    /// `VERSION_NUMBER` — the string `welsEncoderExt.cpp` puts in its trace lines,
-    /// built from the version this crate reports through `WelsGetCodecVersion`.
+    /// The version string `welsEncoderExt.cpp` puts in its trace lines,
+    /// formatted from [`G_ST_CODEC_VERSION`].
     fn version_number() -> String {
         format!(
             "{}.{}.{}",
@@ -2117,10 +2107,9 @@ uiResolutionChangeTimes={}, uIDRReqNum={}, uIDRSentNum={}, uLTRSentNum=NA, iTota
                     pStatistics.uiLTRSentNum += 1;
                 }
 
-                pStatistics.iTotalEncodedBytes +=
-                    std::ffi::c_ulong::try_from(kiCurrentFrameSize).unwrap_or(0);
+                pStatistics.iTotalEncodedBytes += u64::try_from(kiCurrentFrameSize).unwrap_or(0);
 
-                let input_frames = std::ffi::c_ulong::from(pStatistics.uiInputFrameCount);
+                let input_frames = u64::from(pStatistics.uiInputFrameCount);
                 let kiDeltaFrames = (input_frames - pStatistics.iLastStatisticsFrameCount) as i32;
                 if kiDeltaFrames as f32 > kfMaxFrameRate * 2.0 {
                     if kiTimeDiff >= kiStatisticsLogInterval as i64 {
@@ -2167,7 +2156,7 @@ impl Drop for CWelsH264SVCEncoder {
     }
 }
 
-pub use crate::api::version::G_ST_CODEC_VERSION;
+use crate::api::version::G_ST_CODEC_VERSION;
 use crate::encoder::encoder_ext::WelsEncoderEncodeExt;
 use crate::encoder::nal_encap::{EWelsNalUnitType, WelsEncodeNal, WelsLoadNal, WelsUnloadNal};
 use crate::encoder::paraset_strategy::{

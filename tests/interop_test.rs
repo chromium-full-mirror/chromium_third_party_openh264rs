@@ -2,22 +2,22 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE_CHROMIUM file.
 
-//! Standalone C (`c-api`) and C++ (`cxx-api`) interop tests.
+//! Standalone C++ (`cxx-api`) interop test.
 //!
-//! Compiles real C (`tests/interop/c_api_test.c`) and C++ (`tests/interop/cxx_api_test.cpp`)
-//! programs with the system C/C++ compiler, links them against the built `libopenh264rs`
-//! shared library (`cdylib`), and runs the resulting executables.
+//! Compiles a real C++ (`tests/interop/cxx_api_test.cpp`) program with the system C++
+//! compiler, links it against the built `libopenh264rs` shared library (`cdylib`), and
+//! runs the resulting executable.
 
 #![cfg(not(target_os = "windows"))]
 
 extern crate openh264rs;
 
-#[cfg(any(feature = "c-api", feature = "cxx-api"))]
+#[cfg(feature = "cxx-api")]
 use std::path::{Path, PathBuf};
-#[cfg(any(feature = "c-api", feature = "cxx-api"))]
+#[cfg(feature = "cxx-api")]
 use std::process::Command;
 
-#[cfg(any(feature = "c-api", feature = "cxx-api"))]
+#[cfg(feature = "cxx-api")]
 fn find_cdylib() -> PathBuf {
     let dylib_name = if cfg!(target_os = "macos") {
         "libopenh264rs.dylib"
@@ -45,7 +45,7 @@ fn find_cdylib() -> PathBuf {
     })
 }
 
-#[cfg(any(feature = "c-api", feature = "cxx-api"))]
+#[cfg(feature = "cxx-api")]
 fn run_checked(cmd: &mut Command, step: &str) {
     let output = cmd
         .output()
@@ -61,40 +61,6 @@ fn run_checked(cmd: &mut Command, step: &str) {
 }
 
 #[test]
-#[cfg(feature = "c-api")]
-fn test_c_api_interop() {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let out_dir = Path::new(env!("OUT_DIR")).join("interop_bin");
-    std::fs::create_dir_all(&out_dir).expect("failed to create interop_bin dir");
-
-    let c_src = manifest_dir.join("tests/interop/c_api_test.c");
-    let c_include = manifest_dir.join("tests/interop/include");
-    let dylib = find_cdylib();
-    let dylib_dir = dylib.parent().unwrap();
-    let bin_path = out_dir.join("c_api_test");
-
-    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
-    let mut compile = Command::new(&cc);
-    compile
-        .arg("-std=c11")
-        .arg("-Wall")
-        .arg("-Wextra")
-        .arg("-Werror")
-        .arg("-I")
-        .arg(&c_include)
-        .arg(&c_src)
-        .arg(&dylib)
-        .arg("-lm")
-        .arg(format!("-Wl,-rpath,{}", dylib_dir.display()))
-        .arg("-o")
-        .arg(&bin_path);
-    run_checked(&mut compile, "C API test compilation");
-
-    let mut run = Command::new(&bin_path);
-    run_checked(&mut run, "c_api_test execution");
-}
-
-#[test]
 #[cfg(feature = "cxx-api")]
 fn test_cxx_api_interop() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -103,7 +69,6 @@ fn test_cxx_api_interop() {
     std::fs::create_dir_all(&bin_dir).expect("failed to create interop_bin dir");
 
     let cpp_src = manifest_dir.join("tests/interop/cxx_api_test.cpp");
-    // Only pass the cxx-generated include directory — never the Cisco C headers.
     let cxx_include = out_dir.join("cxxbridge/include");
     let cxx_bridge_cc = out_dir.join("cxxbridge/sources/openh264rs/src/api/cxx_api.rs.cc");
     let dylib = find_cdylib();

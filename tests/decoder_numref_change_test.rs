@@ -115,10 +115,7 @@ pub(crate) fn num_ref_frame_change_resizes_the_pool_and_matches_the_reference() 
     param.uiTargetDqLayer = u8::MAX;
     param.eEcActiveIdc = ERROR_CON_IDC::ERROR_CON_SLICE_COPY;
     param.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_DEFAULT;
-    assert_eq!(
-        decoder.initialize(&param),
-        CM_RESULT_SUCCESS as std::ffi::c_long
-    );
+    assert_eq!(decoder.initialize(&param), CM_RESULT_SUCCESS);
 
     let mut feed = |decoder: &mut Decoder, unit: Option<&[u8]>| {
         let mut buf_info = SBufferInfo::default();
@@ -176,10 +173,7 @@ pub(crate) fn dropped_ref_in_gaps_allowed_stream_reports_ref_lost() {
         param.uiTargetDqLayer = u8::MAX;
         param.eEcActiveIdc = ec;
         param.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_DEFAULT;
-        assert_eq!(
-            decoder.initialize(&param),
-            CM_RESULT_SUCCESS as std::ffi::c_long
-        );
+        assert_eq!(decoder.initialize(&param), CM_RESULT_SUCCESS);
 
         let mut state_union = 0i32;
         let mut frame_count = 0usize;

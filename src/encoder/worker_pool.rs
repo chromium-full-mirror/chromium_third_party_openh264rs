@@ -1191,6 +1191,7 @@ mod tests {
     #[test]
     fn consecutive_scopes_reuse_cached_scope_data() {
         let pool = WorkerPool::new(1);
+        let shared = pool.shared_for_tests();
         let mut ptrs = Vec::new();
         for _ in 0..8 {
             let p = pool.scope(|s| {
@@ -1200,12 +1201,21 @@ mod tests {
                 ptr
             });
             ptrs.push(p);
-            // Yield briefly so the worker drops its `Arc<ScopeData>` clone before
-            // the next scope acquires from the cache.
-            thread::sleep(Duration::from_millis(if cfg!(miri) { 1 } else { 2 }));
+            // Wait deterministically until the worker drops its `Arc<ScopeData>`
+            // clone so the cached slot has sole ownership before the next scope
+            // acquires it.
+            while shared
+                .cached_scope
+                .lock()
+                .unwrap()
+                .as_mut()
+                .is_some_and(|arc| Arc::get_mut(arc).is_none())
+            {
+                thread::yield_now();
+            }
         }
         assert!(
-            ptrs.windows(2).any(|w| w[0] == w[1]),
+            ptrs.windows(2).all(|w| w[0] == w[1]),
             "expected Arc<ScopeData> reuse across consecutive scopes, saw {ptrs:?}"
         );
     }
@@ -1307,15 +1317,24 @@ mod tests {
             assert!(!pool.for_each_mut(&mut one, |_| std::panic::panic_any(BombPayload)));
 
             // 2. Unjoined `scope::spawn` with a `BombPayload`.
+            let release = AtomicBool::new(false);
             let res = catch_unwind(AssertUnwindSafe(|| {
                 pool.scope(|s| {
-                    let _ = s.spawn(|| std::panic::panic_any(BombPayload));
+                    // Drop the handle before the job completes so `their_packet`
+                    // runs `BombPayload::drop` inside the job wrapper.
+                    let _ = s.spawn(|| {
+                        while !release.load(Ordering::Acquire) && workers > 0 {
+                            thread::yield_now();
+                        }
+                        std::panic::panic_any(BombPayload);
+                    });
                     let _ = s.spawn(|| {
                         if workers > 0 {
                             thread::sleep(Duration::from_millis(if cfg!(miri) { 1 } else { 5 }));
                         }
                         sibling_done.store(true, Ordering::Release);
                     });
+                    release.store(true, Ordering::Release);
                 });
             }));
             assert!(res.is_err());

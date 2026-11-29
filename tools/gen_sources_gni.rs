@@ -54,55 +54,15 @@ fn collect_path_attr_deps(dir: &Path, root: &Path, out: &mut Vec<String>) {
 }
 
 /// Integration tests that depend on Cargo's `cdylib` build output or host toolchains
-/// (`cc`/`c++`, `ffmpeg`/`libx264`) rather than the `rust_static_library` target used in
+/// (`c++`, `ffmpeg`/`libx264`) rather than the `rust_static_library` target used in
 /// Chromium's GN build.
 const CARGO_ONLY_TESTS: &[&str] = &[
     "tests/decoder_ffmpeg_parity_test.rs",
     "tests/interop_test.rs",
 ];
 
-fn c_api_only_tests(manifest_dir: &Path) -> Vec<String> {
-    let cargo_toml_path = manifest_dir.join("Cargo.toml");
-    let cargo_toml = std::fs::read_to_string(&cargo_toml_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", cargo_toml_path.display()));
-    let mut excluded: Vec<String> = CARGO_ONLY_TESTS.iter().map(|&s| String::from(s)).collect();
-    let mut in_test_section = false;
-    let mut current_name: Option<String> = None;
-    let mut requires_c_api = false;
-
-    for line in cargo_toml.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            if in_test_section && requires_c_api {
-                if let Some(name) = current_name.take() {
-                    excluded.push(format!("tests/{name}.rs"));
-                }
-            }
-            in_test_section = trimmed == "[[test]]";
-            current_name = None;
-            requires_c_api = false;
-            continue;
-        }
-        if !in_test_section {
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("name") {
-            if let Some((_, after_quote)) = rest.split_once('"') {
-                if let Some((name, _)) = after_quote.split_once('"') {
-                    current_name = Some(String::from(name));
-                }
-            }
-        } else if trimmed.starts_with("required-features") && trimmed.contains("\"c-api\"") {
-            requires_c_api = true;
-        }
-    }
-    if in_test_section && requires_c_api {
-        if let Some(name) = current_name {
-            excluded.push(format!("tests/{name}.rs"));
-        }
-    }
-    excluded
-}
+/// Test support modules gated out under `--cfg is_gtest_unittests` in `tests/common/mod.rs`.
+const CARGO_ONLY_TEST_SUPPORT: &[&str] = &["tests/common/cpp_dlopen.rs"];
 
 fn generate_sources_gni(manifest_dir: &Path) -> String {
     let src_dir = manifest_dir.join("src");
@@ -114,10 +74,10 @@ fn generate_sources_gni(manifest_dir: &Path) -> String {
     let mut test_support_sources = Vec::new();
     collect_path_attr_deps(&test_common_dir, manifest_dir, &mut test_support_sources);
     collect_rs_files(&test_common_dir, manifest_dir, &mut test_support_sources);
+    test_support_sources.retain(|s| !CARGO_ONLY_TEST_SUPPORT.contains(&s.as_str()));
     test_support_sources.sort();
     test_support_sources.dedup();
 
-    let excluded_tests = c_api_only_tests(manifest_dir);
     let tests_dir = manifest_dir.join("tests");
     let mut integration_tests = Vec::new();
     let entries = std::fs::read_dir(&tests_dir)
@@ -129,7 +89,7 @@ fn generate_sources_gni(manifest_dir: &Path) -> String {
                 .strip_prefix(manifest_dir)
                 .expect("test file should be under manifest root");
             let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if !excluded_tests.contains(&rel_str) {
+            if !CARGO_ONLY_TESTS.contains(&rel_str.as_str()) {
                 integration_tests.push(rel_str);
             }
         }

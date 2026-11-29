@@ -6,9 +6,8 @@
 //!
 //! `pub mod ffi` defines the C++-facing structs and enums so `cxx-build` generates a
 //! 100% self-contained `cxx_api.rs.h` header without any external `.h` dependencies.
-//! Placing the bridge in `namespace openh264rs` allows `cxx_api.rs.h` and the raw C ABI
-//! (`codec_api.h` / `c_api.rs`) to coexist in the same binary without ODR or linker
-//! symbol collisions.
+//! Placing the bridge in `namespace openh264rs` prevents ODR or linker symbol
+//! collisions with upstream OpenH264 headers and libraries.
 
 #![deny(unsafe_code)]
 #![allow(
@@ -56,6 +55,8 @@ const _: () = {
     assert!(align_of::<ffi::SParserBsInfo>() == align_of::<rust_types::SParserBsInfo>());
     assert!(size_of::<ffi::SDecoderCapability>() == size_of::<rust_types::SDecoderCapability>());
     assert!(align_of::<ffi::SDecoderCapability>() == align_of::<rust_types::SDecoderCapability>());
+    assert!(size_of::<ffi::SEncoderStatistics>() == size_of::<rust_types::SEncoderStatistics>());
+    assert!(align_of::<ffi::SEncoderStatistics>() == align_of::<rust_types::SEncoderStatistics>());
     assert!(size_of::<ffi::SDecoderStatistics>() == size_of::<rust_types::SDecoderStatistics>());
     assert!(align_of::<ffi::SDecoderStatistics>() == align_of::<rust_types::SDecoderStatistics>());
     assert!(size_of::<ffi::SVuiSarInfo>() == size_of::<rust_types::SVuiSarInfo>());
@@ -82,34 +83,9 @@ const _: () = {
 // Safe Conversions Between C++ Bridge Types (`ffi`) and Native Rust Types (`rust_types`)
 // ---------------------------------------------------------------------------
 
-impl From<ffi::EUsageType> for rust_types::EUsageType {
-    fn from(v: ffi::EUsageType) -> Self {
-        match v.repr {
-            0 => Self::CAMERA_VIDEO_REAL_TIME,
-            1 => Self::SCREEN_CONTENT_REAL_TIME,
-            2 => Self::CAMERA_VIDEO_NON_REAL_TIME,
-            3 => Self::SCREEN_CONTENT_NON_REAL_TIME,
-            _ => Self::INPUT_CONTENT_TYPE_ALL,
-        }
-    }
-}
-
 impl From<rust_types::EUsageType> for ffi::EUsageType {
     fn from(v: rust_types::EUsageType) -> Self {
         Self { repr: v as i32 }
-    }
-}
-
-impl From<ffi::RC_MODES> for rust_types::RC_MODES {
-    fn from(v: ffi::RC_MODES) -> Self {
-        match v.repr {
-            -1 => Self::RC_OFF_MODE,
-            0 => Self::RC_QUALITY_MODE,
-            1 => Self::RC_BITRATE_MODE,
-            2 => Self::RC_BUFFERBASED_MODE,
-            3 => Self::RC_TIMESTAMP_MODE,
-            _ => Self::RC_BITRATE_MODE_POST_SKIP,
-        }
     }
 }
 
@@ -119,39 +95,9 @@ impl From<rust_types::RC_MODES> for ffi::RC_MODES {
     }
 }
 
-impl From<ffi::SliceModeEnum> for rust_types::SliceModeEnum {
-    fn from(v: ffi::SliceModeEnum) -> Self {
-        match v.repr {
-            0 => Self::SM_SINGLE_SLICE,
-            1 => Self::SM_FIXEDSLCNUM_SLICE,
-            2 => Self::SM_RASTER_SLICE,
-            3 => Self::SM_SIZELIMITED_SLICE,
-            _ => Self::SM_RESERVED,
-        }
-    }
-}
-
 impl From<rust_types::SliceModeEnum> for ffi::SliceModeEnum {
     fn from(v: rust_types::SliceModeEnum) -> Self {
         Self { repr: v as i32 }
-    }
-}
-
-impl From<ffi::EProfileIdc> for rust_types::EProfileIdc {
-    fn from(v: ffi::EProfileIdc) -> Self {
-        match v.repr {
-            66 => Self::PRO_BASELINE,
-            77 => Self::PRO_MAIN,
-            88 => Self::PRO_EXTENDED,
-            100 => Self::PRO_HIGH,
-            110 => Self::PRO_HIGH10,
-            122 => Self::PRO_HIGH422,
-            144 => Self::PRO_HIGH444,
-            244 => Self::PRO_CAVLC444,
-            83 => Self::PRO_SCALABLE_BASELINE,
-            86 => Self::PRO_SCALABLE_HIGH,
-            _ => Self::PRO_UNKNOWN,
-        }
     }
 }
 
@@ -161,56 +107,9 @@ impl From<rust_types::EProfileIdc> for ffi::EProfileIdc {
     }
 }
 
-impl From<ffi::ELevelIdc> for rust_types::ELevelIdc {
-    fn from(v: ffi::ELevelIdc) -> Self {
-        match v.repr {
-            9 => Self::LEVEL_1_B,
-            10 => Self::LEVEL_1_0,
-            11 => Self::LEVEL_1_1,
-            12 => Self::LEVEL_1_2,
-            13 => Self::LEVEL_1_3,
-            20 => Self::LEVEL_2_0,
-            21 => Self::LEVEL_2_1,
-            22 => Self::LEVEL_2_2,
-            30 => Self::LEVEL_3_0,
-            31 => Self::LEVEL_3_1,
-            32 => Self::LEVEL_3_2,
-            40 => Self::LEVEL_4_0,
-            41 => Self::LEVEL_4_1,
-            42 => Self::LEVEL_4_2,
-            50 => Self::LEVEL_5_0,
-            51 => Self::LEVEL_5_1,
-            52 => Self::LEVEL_5_2,
-            _ => Self::LEVEL_UNKNOWN,
-        }
-    }
-}
-
 impl From<rust_types::ELevelIdc> for ffi::ELevelIdc {
     fn from(v: rust_types::ELevelIdc) -> Self {
         Self { repr: v as i32 }
-    }
-}
-
-impl From<ffi::ESampleAspectRatio> for rust_types::ESampleAspectRatio {
-    fn from(v: ffi::ESampleAspectRatio) -> Self {
-        match v.repr {
-            1 => Self::ASP_1x1,
-            2 => Self::ASP_12x11,
-            3 => Self::ASP_10x11,
-            4 => Self::ASP_16x11,
-            5 => Self::ASP_40x33,
-            6 => Self::ASP_24x11,
-            7 => Self::ASP_20x11,
-            8 => Self::ASP_32x11,
-            9 => Self::ASP_80x33,
-            10 => Self::ASP_18x11,
-            11 => Self::ASP_15x11,
-            12 => Self::ASP_64x33,
-            13 => Self::ASP_160x99,
-            255 => Self::ASP_EXT_SAR,
-            _ => Self::ASP_UNSPECIFIED,
-        }
     }
 }
 
@@ -220,56 +119,15 @@ impl From<rust_types::ESampleAspectRatio> for ffi::ESampleAspectRatio {
     }
 }
 
-impl From<ffi::ECOMPLEXITY_MODE> for rust_types::ECOMPLEXITY_MODE {
-    fn from(v: ffi::ECOMPLEXITY_MODE) -> Self {
-        match v.repr {
-            1 => Self::MEDIUM_COMPLEXITY,
-            2 => Self::HIGH_COMPLEXITY,
-            _ => Self::LOW_COMPLEXITY,
-        }
-    }
-}
-
 impl From<rust_types::ECOMPLEXITY_MODE> for ffi::ECOMPLEXITY_MODE {
     fn from(v: rust_types::ECOMPLEXITY_MODE) -> Self {
         Self { repr: v as i32 }
     }
 }
 
-impl From<ffi::EParameterSetStrategy> for rust_types::EParameterSetStrategy {
-    fn from(v: ffi::EParameterSetStrategy) -> Self {
-        match v.repr {
-            0 => Self::CONSTANT_ID,
-            2 => Self::SPS_LISTING,
-            3 => Self::SPS_LISTING_AND_PPS_INCREASING,
-            6 => Self::SPS_PPS_LISTING,
-            _ => Self::INCREASING_ID,
-        }
-    }
-}
-
 impl From<rust_types::EParameterSetStrategy> for ffi::EParameterSetStrategy {
     fn from(v: rust_types::EParameterSetStrategy) -> Self {
         Self { repr: v as i32 }
-    }
-}
-
-impl From<rust_types::EVideoFrameType> for ffi::EVideoFrameType {
-    fn from(v: rust_types::EVideoFrameType) -> Self {
-        Self { repr: v as i32 }
-    }
-}
-
-impl From<ffi::EVideoFrameType> for rust_types::EVideoFrameType {
-    fn from(v: ffi::EVideoFrameType) -> Self {
-        match v.repr {
-            1 => Self::videoFrameTypeIDR,
-            2 => Self::videoFrameTypeI,
-            3 => Self::videoFrameTypeP,
-            4 => Self::videoFrameTypeSkip,
-            5 => Self::videoFrameTypeIPMixed,
-            _ => Self::videoFrameTypeInvalid,
-        }
     }
 }
 
@@ -289,17 +147,6 @@ impl TryFrom<ffi::DECODER_OPTION> for rust_types::DECODER_OPTION {
     }
 }
 
-impl From<ffi::SSliceArgument> for rust_types::SSliceArgument {
-    fn from(v: ffi::SSliceArgument) -> Self {
-        Self {
-            uiSliceMode: v.uiSliceMode.into(),
-            uiSliceNum: v.uiSliceNum,
-            uiSliceMbNum: v.uiSliceMbNum,
-            uiSliceSizeConstraint: v.uiSliceSizeConstraint,
-        }
-    }
-}
-
 impl From<rust_types::SSliceArgument> for ffi::SSliceArgument {
     fn from(v: rust_types::SSliceArgument) -> Self {
         Self {
@@ -307,33 +154,6 @@ impl From<rust_types::SSliceArgument> for ffi::SSliceArgument {
             uiSliceNum: v.uiSliceNum,
             uiSliceMbNum: v.uiSliceMbNum,
             uiSliceSizeConstraint: v.uiSliceSizeConstraint,
-        }
-    }
-}
-
-impl From<ffi::SSpatialLayerConfig> for rust_types::SSpatialLayerConfig {
-    fn from(v: ffi::SSpatialLayerConfig) -> Self {
-        Self {
-            iVideoWidth: v.iVideoWidth,
-            iVideoHeight: v.iVideoHeight,
-            fFrameRate: v.fFrameRate,
-            iSpatialBitrate: v.iSpatialBitrate,
-            iMaxSpatialBitrate: v.iMaxSpatialBitrate,
-            uiProfileIdc: v.uiProfileIdc.into(),
-            uiLevelIdc: v.uiLevelIdc.into(),
-            iDLayerQp: v.iDLayerQp,
-            sSliceArgument: v.sSliceArgument.into(),
-            bVideoSignalTypePresent: v.bVideoSignalTypePresent,
-            uiVideoFormat: v.uiVideoFormat,
-            bFullRange: v.bFullRange,
-            bColorDescriptionPresent: v.bColorDescriptionPresent,
-            uiColorPrimaries: v.uiColorPrimaries,
-            uiTransferCharacteristics: v.uiTransferCharacteristics,
-            uiColorMatrix: v.uiColorMatrix,
-            bAspectRatioPresent: v.bAspectRatioPresent,
-            eAspectRatio: v.eAspectRatio.into(),
-            sAspectRatioExtWidth: v.sAspectRatioExtWidth,
-            sAspectRatioExtHeight: v.sAspectRatioExtHeight,
         }
     }
 }
@@ -361,68 +181,6 @@ impl From<rust_types::SSpatialLayerConfig> for ffi::SSpatialLayerConfig {
             eAspectRatio: v.eAspectRatio.into(),
             sAspectRatioExtWidth: v.sAspectRatioExtWidth,
             sAspectRatioExtHeight: v.sAspectRatioExtHeight,
-        }
-    }
-}
-
-impl From<ffi::SEncParamBase> for rust_types::SEncParamBase {
-    fn from(v: ffi::SEncParamBase) -> Self {
-        Self {
-            iUsageType: v.iUsageType.into(),
-            iPicWidth: v.iPicWidth,
-            iPicHeight: v.iPicHeight,
-            iTargetBitrate: v.iTargetBitrate,
-            iRCMode: v.iRCMode.into(),
-            fMaxFrameRate: v.fMaxFrameRate,
-        }
-    }
-}
-
-impl From<ffi::SEncParamExt> for rust_types::SEncParamExt {
-    fn from(v: ffi::SEncParamExt) -> Self {
-        Self {
-            iUsageType: v.iUsageType.into(),
-            iPicWidth: v.iPicWidth,
-            iPicHeight: v.iPicHeight,
-            iTargetBitrate: v.iTargetBitrate,
-            iRCMode: v.iRCMode.into(),
-            fMaxFrameRate: v.fMaxFrameRate,
-            iTemporalLayerNum: v.iTemporalLayerNum,
-            iSpatialLayerNum: v.iSpatialLayerNum,
-            sSpatialLayers: v.sSpatialLayers.map(Into::into),
-            iComplexityMode: v.iComplexityMode.into(),
-            uiIntraPeriod: v.uiIntraPeriod,
-            iNumRefFrame: v.iNumRefFrame,
-            eSpsPpsIdStrategy: v.eSpsPpsIdStrategy.into(),
-            bPrefixNalAddingCtrl: v.bPrefixNalAddingCtrl,
-            bEnableSSEI: v.bEnableSSEI,
-            bSimulcastAVC: v.bSimulcastAVC,
-            iPaddingFlag: v.iPaddingFlag,
-            iEntropyCodingModeFlag: v.iEntropyCodingModeFlag,
-            bEnableFrameSkip: v.bEnableFrameSkip,
-            iMaxBitrate: v.iMaxBitrate,
-            iMaxQp: v.iMaxQp,
-            iMinQp: v.iMinQp,
-            uiMaxNalSize: v.uiMaxNalSize,
-            bEnableLongTermReference: v.bEnableLongTermReference,
-            iLTRRefNum: v.iLTRRefNum,
-            iLtrMarkPeriod: v.iLtrMarkPeriod,
-            iMultipleThreadIdc: v.iMultipleThreadIdc,
-            bUseLoadBalancing: v.bUseLoadBalancing,
-            iLoopFilterDisableIdc: v.iLoopFilterDisableIdc,
-            iLoopFilterAlphaC0Offset: v.iLoopFilterAlphaC0Offset,
-            iLoopFilterBetaOffset: v.iLoopFilterBetaOffset,
-            bEnableDenoise: v.bEnableDenoise,
-            bEnableBackgroundDetection: v.bEnableBackgroundDetection,
-            bEnableAdaptiveQuant: v.bEnableAdaptiveQuant,
-            bEnableFrameCroppingFlag: v.bEnableFrameCroppingFlag,
-            bEnableSceneChangeDetect: v.bEnableSceneChangeDetect,
-            bIsLosslessLink: v.bIsLosslessLink,
-            bFixRCOverShoot: v.bFixRCOverShoot,
-            iIdrBitrateRatio: v.iIdrBitrateRatio,
-            bPsnrY: v.bPsnrY,
-            bPsnrU: v.bPsnrU,
-            bPsnrV: v.bPsnrV,
         }
     }
 }
@@ -476,64 +234,6 @@ impl From<rust_types::SEncParamExt> for ffi::SEncParamExt {
     }
 }
 
-impl From<ffi::SSourcePicture> for rust_types::SSourcePicture {
-    fn from(v: ffi::SSourcePicture) -> Self {
-        Self {
-            iColorFormat: v.iColorFormat,
-            iStride: v.iStride,
-            pData: v.pData,
-            iPicWidth: v.iPicWidth,
-            iPicHeight: v.iPicHeight,
-            uiTimeStamp: v.uiTimeStamp,
-            bPsnrY: v.bPsnrY,
-            bPsnrU: v.bPsnrU,
-            bPsnrV: v.bPsnrV,
-        }
-    }
-}
-
-impl From<rust_types::SLayerBSInfo> for ffi::SLayerBSInfo {
-    fn from(v: rust_types::SLayerBSInfo) -> Self {
-        Self {
-            uiTemporalId: v.uiTemporalId,
-            uiSpatialId: v.uiSpatialId,
-            uiQualityId: v.uiQualityId,
-            eFrameType: v.eFrameType.into(),
-            uiLayerType: v.uiLayerType,
-            iSubSeqId: v.iSubSeqId,
-            iNalCount: v.iNalCount,
-            pNalLengthInByte: v.pNalLengthInByte,
-            pBsBuf: v.pBsBuf,
-            rPsnr: v.rPsnr,
-        }
-    }
-}
-
-#[inline]
-fn write_frame_bs_info(dst: &mut ffi::SFrameBSInfo, src: &rust_types::SFrameBSInfo) {
-    let layer_count = src
-        .iLayerNum
-        .clamp(0, rust_types::MAX_LAYER_NUM_OF_FRAME as i32) as usize;
-    dst.iLayerNum = src.iLayerNum;
-    for (dst_layer, src_layer) in dst.sLayerInfo[..layer_count]
-        .iter_mut()
-        .zip(&src.sLayerInfo[..layer_count])
-    {
-        *dst_layer = (*src_layer).into();
-    }
-    dst.eFrameType = src.eFrameType.into();
-    dst.iFrameSizeInBytes = src.iFrameSizeInBytes;
-    dst.uiTimeStamp = src.uiTimeStamp;
-}
-
-impl From<rust_types::SFrameBSInfo> for ffi::SFrameBSInfo {
-    fn from(v: rust_types::SFrameBSInfo) -> Self {
-        let mut out = Self::default();
-        write_frame_bs_info(&mut out, &v);
-        out
-    }
-}
-
 impl From<rust_types::OpenH264Version> for ffi::OpenH264Version {
     fn from(v: rust_types::OpenH264Version) -> Self {
         Self {
@@ -561,29 +261,24 @@ impl From<rust_types::SDecoderCapability> for ffi::SDecoderCapability {
     }
 }
 
-#[allow(clippy::useless_conversion)]
-impl From<rust_types::SEncoderStatistics> for ffi::SEncoderStatistics {
-    fn from(v: rust_types::SEncoderStatistics) -> Self {
-        Self {
-            uiWidth: v.uiWidth,
-            uiHeight: v.uiHeight,
-            fAverageFrameSpeedInMs: v.fAverageFrameSpeedInMs,
-            fAverageFrameRate: v.fAverageFrameRate,
-            fLatestFrameRate: v.fLatestFrameRate,
-            uiBitRate: v.uiBitRate,
-            uiAverageFrameQP: v.uiAverageFrameQP,
-            uiInputFrameCount: v.uiInputFrameCount,
-            uiSkippedFrameCount: v.uiSkippedFrameCount,
-            uiResolutionChangeTimes: v.uiResolutionChangeTimes,
-            uiIDRReqNum: v.uiIDRReqNum,
-            uiIDRSentNum: v.uiIDRSentNum,
-            uiLTRSentNum: v.uiLTRSentNum,
-            iStatisticsTs: v.iStatisticsTs,
-            iTotalEncodedBytes: u64::from(v.iTotalEncodedBytes),
-            iLastStatisticsBytes: u64::from(v.iLastStatisticsBytes),
-            iLastStatisticsFrameCount: u64::from(v.iLastStatisticsFrameCount),
+#[cfg(all(test, panic = "unwind"))]
+thread_local! {
+    /// Covering-test hook for [`abi_guard!`], compiled only under `cfg(all(test, panic = "unwind"))`.
+    static PANIC_PROBE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, panic = "unwind"))]
+const PROBE_DECODE_FRAME2: u32 = 1;
+#[cfg(all(test, panic = "unwind"))]
+const PROBE_ENCODE_FRAME: u32 = 2;
+
+macro_rules! panic_probe {
+    ($which:expr) => {
+        #[cfg(all(test, panic = "unwind"))]
+        if PANIC_PROBE.with(|p| p.get()) == $which {
+            panic!("abi_guard covering test: a deliberate panic inside the guarded body");
         }
-    }
+    };
 }
 
 /// Opaque type representing `void` pointer payloads across the `cxx` FFI boundary.
@@ -652,6 +347,7 @@ impl ISVCEncoder {
     ) -> i32 {
         let log = self.log_ctx();
         abi_guard!("ISVCEncoder::EncodeFrame", log, CM_UNKNOWN_REASON, {
+            panic_probe!(PROBE_ENCODE_FRAME);
             if src_pic.is_null() || bs_info.is_null() {
                 return CM_INIT_PARA_ERROR;
             }
@@ -717,25 +413,6 @@ impl ISVCEncoder {
             let Ok(option_id) = rust_types::ENCODER_OPTION::try_from(option_id) else {
                 return CM_INIT_PARA_ERROR;
             };
-            if option_id == rust_types::ENCODER_OPTION::ENCODER_OPTION_GET_STATISTICS {
-                if option.is_null() {
-                    return CM_INIT_PARA_ERROR;
-                }
-                let mut rust_stats = rust_types::SEncoderStatistics::default();
-                let rc = unsafe {
-                    self.inner.get_option_raw(
-                        option_id,
-                        (&mut rust_stats as *mut rust_types::SEncoderStatistics)
-                            as *mut std::ffi::c_void,
-                    )
-                };
-                if rc == CM_RESULT_SUCCESS {
-                    unsafe {
-                        (option as *mut ffi::SEncoderStatistics).write(rust_stats.into());
-                    }
-                }
-                return rc;
-            }
             unsafe {
                 self.inner
                     .get_option_raw(option_id, option as *mut std::ffi::c_void)
@@ -882,6 +559,7 @@ impl ISVCDecoder {
             log,
             DECODING_STATE::dsBitstreamError.0,
             {
+                panic_probe!(PROBE_DECODE_FRAME2);
                 let src_slice: Option<&[u8]> = if src.is_null() || src_len <= 0 {
                     None
                 } else {
@@ -1858,68 +1536,6 @@ pub mod ffi {
     }
 }
 
-impl Default for ffi::SEncParamExt {
-    fn default() -> Self {
-        rust_types::SEncParamExt::default().into()
-    }
-}
-
-impl Default for ffi::SSourcePicture {
-    fn default() -> Self {
-        Self {
-            iColorFormat: rust_types::EVideoFormatType::videoFormatI420 as i32,
-            iStride: [0; 4],
-            pData: [ptr::null_mut(); 4],
-            iPicWidth: 0,
-            iPicHeight: 0,
-            uiTimeStamp: 0,
-            bPsnrY: false,
-            bPsnrU: false,
-            bPsnrV: false,
-        }
-    }
-}
-
-impl Default for ffi::SLayerBSInfo {
-    fn default() -> Self {
-        rust_types::SLayerBSInfo::default().into()
-    }
-}
-
-impl Default for ffi::SFrameBSInfo {
-    fn default() -> Self {
-        Self {
-            iLayerNum: 0,
-            sLayerInfo: [ffi::SLayerBSInfo::default(); rust_types::MAX_LAYER_NUM_OF_FRAME],
-            eFrameType: rust_types::EVideoFrameType::videoFrameTypeInvalid.into(),
-            iFrameSizeInBytes: 0,
-            uiTimeStamp: 0,
-        }
-    }
-}
-
-impl Default for ffi::SVideoProperty {
-    fn default() -> Self {
-        Self {
-            size: 0,
-            eVideoBsType: ffi::VIDEO_BITSTREAM_TYPE::VIDEO_BITSTREAM_AVC,
-        }
-    }
-}
-
-impl Default for ffi::SDecodingParam {
-    fn default() -> Self {
-        Self {
-            pFileNameRestructed: ptr::null_mut(),
-            uiCpuLoad: 0,
-            uiTargetDqLayer: 0,
-            eEcActiveIdc: ffi::ERROR_CON_IDC::ERROR_CON_DISABLE,
-            bParseOnly: false,
-            sVideoProperty: ffi::SVideoProperty::default(),
-        }
-    }
-}
-
 impl Default for ffi::SSysMEMBuffer {
     fn default() -> Self {
         Self {
@@ -1951,120 +1567,106 @@ impl Default for ffi::SBufferInfo {
     }
 }
 
-impl Default for ffi::SEncoderStatistics {
+#[cfg(test)]
+impl Default for ffi::SEncParamExt {
     fn default() -> Self {
-        rust_types::SEncoderStatistics::default().into()
+        rust_types::SEncParamExt::default().into()
     }
 }
 
-impl Default for ffi::SDecoderStatistics {
+#[cfg(test)]
+impl Default for ffi::SSourcePicture {
+    fn default() -> Self {
+        Self {
+            iColorFormat: rust_types::EVideoFormatType::videoFormatI420 as i32,
+            iStride: [0; 4],
+            pData: [ptr::null_mut(); 4],
+            iPicWidth: 0,
+            iPicHeight: 0,
+            uiTimeStamp: 0,
+            bPsnrY: false,
+            bPsnrU: false,
+            bPsnrV: false,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Default for ffi::SLayerBSInfo {
+    fn default() -> Self {
+        Self {
+            uiTemporalId: 0,
+            uiSpatialId: 0,
+            uiQualityId: 0,
+            eFrameType: ffi::EVideoFrameType::videoFrameTypeInvalid,
+            uiLayerType: 0,
+            iSubSeqId: 0,
+            iNalCount: 0,
+            pNalLengthInByte: ptr::null_mut(),
+            pBsBuf: ptr::null_mut(),
+            rPsnr: [0.0; 3],
+        }
+    }
+}
+
+#[cfg(test)]
+impl Default for ffi::SFrameBSInfo {
+    fn default() -> Self {
+        Self {
+            iLayerNum: 0,
+            sLayerInfo: [ffi::SLayerBSInfo::default(); rust_types::MAX_LAYER_NUM_OF_FRAME],
+            eFrameType: ffi::EVideoFrameType::videoFrameTypeInvalid,
+            iFrameSizeInBytes: 0,
+            uiTimeStamp: 0,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Default for ffi::SVideoProperty {
+    fn default() -> Self {
+        Self {
+            size: 0,
+            eVideoBsType: ffi::VIDEO_BITSTREAM_TYPE::VIDEO_BITSTREAM_AVC,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Default for ffi::SDecodingParam {
+    fn default() -> Self {
+        Self {
+            pFileNameRestructed: ptr::null_mut(),
+            uiCpuLoad: 0,
+            uiTargetDqLayer: 0,
+            eEcActiveIdc: ffi::ERROR_CON_IDC::ERROR_CON_DISABLE,
+            bParseOnly: false,
+            sVideoProperty: ffi::SVideoProperty::default(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Default for ffi::SEncoderStatistics {
     fn default() -> Self {
         Self {
             uiWidth: 0,
             uiHeight: 0,
             fAverageFrameSpeedInMs: 0.0,
-            fActualAverageFrameSpeedInMs: 0.0,
-            uiDecodedFrameCount: 0,
+            fAverageFrameRate: 0.0,
+            fLatestFrameRate: 0.0,
+            uiBitRate: 0,
+            uiAverageFrameQP: 0,
+            uiInputFrameCount: 0,
+            uiSkippedFrameCount: 0,
             uiResolutionChangeTimes: 0,
-            uiIDRCorrectNum: 0,
-            uiAvgEcRatio: 0,
-            uiAvgEcPropRatio: 0,
-            uiEcIDRNum: 0,
-            uiEcFrameNum: 0,
-            uiIDRLostNum: 0,
-            uiFreezingIDRNum: 0,
-            uiFreezingNonIDRNum: 0,
-            iAvgLumaQp: 0,
-            iSpsReportErrorNum: 0,
-            iSubSpsReportErrorNum: 0,
-            iPpsReportErrorNum: 0,
-            iSpsNoExistNalNum: 0,
-            iSubSpsNoExistNalNum: 0,
-            iPpsNoExistNalNum: 0,
-            uiProfile: 0,
-            uiLevel: 0,
-            iCurrentActiveSpsId: 0,
-            iCurrentActivePpsId: 0,
-            iStatisticsLogInterval: 0,
-        }
-    }
-}
-
-impl Default for ffi::SVuiSarInfo {
-    fn default() -> Self {
-        Self {
-            uiSarWidth: 0,
-            uiSarHeight: 0,
-            bOverscanAppropriateFlag: false,
-        }
-    }
-}
-
-impl Default for ffi::SBitrateInfo {
-    fn default() -> Self {
-        Self {
-            iLayer: ffi::LAYER_NUM::SPATIAL_LAYER_0,
-            iBitrate: 0,
-        }
-    }
-}
-
-impl Default for ffi::SLTRRecoverRequest {
-    fn default() -> Self {
-        Self {
-            uiFeedbackType: 0,
-            uiIDRPicId: 0,
-            iLastCorrectFrameNum: 0,
-            iCurrentFrameNum: 0,
-            iLayerId: 0,
-        }
-    }
-}
-
-impl Default for ffi::SLTRMarkingFeedback {
-    fn default() -> Self {
-        Self {
-            uiFeedbackType: 0,
-            uiIDRPicId: 0,
-            iLTRFrameNum: 0,
-            iLayerId: 0,
-        }
-    }
-}
-
-impl Default for ffi::SLTRConfig {
-    fn default() -> Self {
-        Self {
-            bEnableLongTermReference: false,
-            iLTRRefNum: 0,
-        }
-    }
-}
-
-impl Default for ffi::SProfileInfo {
-    fn default() -> Self {
-        Self {
-            iLayer: 0,
-            uiProfileIdc: ffi::EProfileIdc::PRO_UNKNOWN,
-        }
-    }
-}
-
-impl Default for ffi::SLevelInfo {
-    fn default() -> Self {
-        Self {
-            iLayer: 0,
-            uiLevelIdc: ffi::ELevelIdc::LEVEL_UNKNOWN,
-        }
-    }
-}
-
-impl Default for ffi::SDeliveryStatus {
-    fn default() -> Self {
-        Self {
-            bDeliveryFlag: false,
-            iDropFrameType: 0,
-            iDropFrameSize: 0,
+            uiIDRReqNum: 0,
+            uiIDRSentNum: 0,
+            uiLTRSentNum: 0,
+            iStatisticsTs: 0,
+            iTotalEncodedBytes: 0,
+            iLastStatisticsBytes: 0,
+            iLastStatisticsFrameCount: 0,
         }
     }
 }
@@ -2227,6 +1829,463 @@ mod tests {
                 CM_INIT_PARA_ERROR as isize
             );
             wels_destroy_decoder(decoder);
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn cxx_error_con_idc_out_of_range_is_clamped_at_initialize() {
+        let mut param = ffi::SDecodingParam::default();
+        param.uiTargetDqLayer = u8::MAX;
+        param.sVideoProperty.eVideoBsType = ffi::VIDEO_BITSTREAM_TYPE::VIDEO_BITSTREAM_SVC;
+        unsafe {
+            for (raw, want) in [(99i32, 7i32), (-3, 0), (7, 7), (0, 0), (2, 2)] {
+                let mut decoder: *mut ISVCDecoder = ptr::null_mut();
+                assert_eq!(
+                    wels_create_decoder(&mut decoder),
+                    CM_RESULT_SUCCESS as isize
+                );
+                let dec = &mut *decoder;
+
+                let mut buf = std::mem::MaybeUninit::<ffi::SDecodingParam>::uninit();
+                ptr::copy_nonoverlapping(
+                    ptr::from_ref(&param).cast::<u8>(),
+                    buf.as_mut_ptr().cast::<u8>(),
+                    size_of::<ffi::SDecodingParam>(),
+                );
+                ptr::addr_of_mut!((*buf.as_mut_ptr()).eEcActiveIdc)
+                    .cast::<i32>()
+                    .write(raw);
+                assert_eq!(dec.initialize(buf.as_ptr()), CM_RESULT_SUCCESS as isize);
+
+                let mut v = -1i32;
+                assert_eq!(
+                    dec.get_option(
+                        ffi::DECODER_OPTION::DECODER_OPTION_ERROR_CON_IDC,
+                        ptr::from_mut(&mut v).cast(),
+                    ),
+                    CM_RESULT_SUCCESS as isize
+                );
+                assert_eq!(v, want, "eEcActiveIdc = {raw} was not clamped to {want}");
+
+                assert_eq!(dec.uninitialize(), CM_RESULT_SUCCESS as isize);
+                wels_destroy_decoder(decoder);
+            }
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn cxx_encoder_and_decoder_options_null_and_invalid_raw_values() {
+        unsafe {
+            let mut encoder: *mut ISVCEncoder = ptr::null_mut();
+            assert_eq!(wels_create_svc_encoder(&mut encoder), CM_RESULT_SUCCESS);
+            let enc = &mut *encoder;
+
+            let mut trace_level = 0i32;
+            enc.set_option(
+                ffi::ENCODER_OPTION::ENCODER_OPTION_TRACE_LEVEL,
+                ptr::from_mut(&mut trace_level).cast(),
+            );
+
+            let param = ffi::SEncParamBase {
+                iUsageType: ffi::EUsageType::CAMERA_VIDEO_REAL_TIME,
+                iPicWidth: 320,
+                iPicHeight: 240,
+                iTargetBitrate: 500_000,
+                iRCMode: ffi::RC_MODES::RC_BITRATE_MODE,
+                fMaxFrameRate: 30.0,
+            };
+            assert_eq!(enc.initialize(&param), CM_RESULT_SUCCESS);
+
+            // Null pointer for every option ID (0..=31) and out-of-range IDs (-1, 32).
+            for id in -1..=32 {
+                assert_eq!(
+                    enc.set_option(ffi::ENCODER_OPTION { repr: id }, ptr::null_mut()),
+                    CM_INIT_PARA_ERROR
+                );
+                assert_eq!(
+                    enc.get_option(ffi::ENCODER_OPTION { repr: id }, ptr::null_mut()),
+                    CM_INIT_PARA_ERROR
+                );
+            }
+
+            // Non-zero raw bool bytes are treated as true without UB.
+            for opt in [
+                ffi::ENCODER_OPTION::ENCODER_OPTION_RC_FRAME_SKIP,
+                ffi::ENCODER_OPTION::ENCODER_OPTION_IS_LOSSLESS_LINK,
+                ffi::ENCODER_OPTION::ENCODER_OPTION_ENABLE_SSEI,
+                ffi::ENCODER_OPTION::ENCODER_OPTION_ENABLE_PREFIX_NAL_ADDING,
+            ] {
+                let mut raw_bool: u8 = 2;
+                assert_eq!(
+                    enc.set_option(opt, ptr::from_mut(&mut raw_bool).cast()),
+                    CM_RESULT_SUCCESS
+                );
+            }
+
+            // Out-of-range raw SBitrateInfo.iLayer (-1, 99) is rejected.
+            for bad_layer in [-1i32, 99] {
+                let mut raw = [bad_layer, 200_000];
+                assert_eq!(
+                    enc.set_option(
+                        ffi::ENCODER_OPTION::ENCODER_OPTION_BITRATE,
+                        raw.as_mut_ptr().cast(),
+                    ),
+                    CM_INIT_PARA_ERROR
+                );
+                assert_eq!(
+                    enc.get_option(
+                        ffi::ENCODER_OPTION::ENCODER_OPTION_BITRATE,
+                        raw.as_mut_ptr().cast(),
+                    ),
+                    CM_INIT_PARA_ERROR
+                );
+            }
+
+            // Set-only options reject GetOption.
+            let mut rc_mode = 0i32;
+            assert_eq!(
+                enc.get_option(
+                    ffi::ENCODER_OPTION::ENCODER_OPTION_RC_MODE,
+                    ptr::from_mut(&mut rc_mode).cast(),
+                ),
+                CM_INIT_PARA_ERROR
+            );
+
+            assert_eq!(enc.uninitialize(), CM_RESULT_SUCCESS);
+            wels_destroy_svc_encoder(encoder);
+
+            let mut decoder: *mut ISVCDecoder = ptr::null_mut();
+            assert_eq!(
+                wels_create_decoder(&mut decoder),
+                CM_RESULT_SUCCESS as isize
+            );
+            let dec = &mut *decoder;
+            dec.set_option(
+                ffi::DECODER_OPTION::DECODER_OPTION_TRACE_LEVEL,
+                ptr::from_mut(&mut trace_level).cast(),
+            );
+            let mut dec_param = ffi::SDecodingParam::default();
+            dec_param.uiTargetDqLayer = u8::MAX;
+            assert_eq!(dec.initialize(&dec_param), CM_RESULT_SUCCESS as isize);
+
+            for id in 0..=20 {
+                if id != ffi::DECODER_OPTION::DECODER_OPTION_NUM_OF_THREADS.repr {
+                    assert_ne!(
+                        dec.set_option(ffi::DECODER_OPTION { repr: id }, ptr::null_mut()),
+                        CM_RESULT_SUCCESS as isize
+                    );
+                }
+                assert_ne!(
+                    dec.get_option(ffi::DECODER_OPTION { repr: id }, ptr::null_mut()),
+                    CM_RESULT_SUCCESS as isize
+                );
+            }
+
+            assert_eq!(dec.uninitialize(), CM_RESULT_SUCCESS as isize);
+            wels_destroy_decoder(decoder);
+        }
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    #[allow(unsafe_code)]
+    fn a_panic_inside_a_decoder_entry_becomes_dsbitstreamerror() {
+        unsafe {
+            let mut decoder: *mut ISVCDecoder = ptr::null_mut();
+            assert_eq!(
+                wels_create_decoder(&mut decoder),
+                CM_RESULT_SUCCESS as isize
+            );
+            let dec = &mut *decoder;
+            let param = ffi::SDecodingParam {
+                uiTargetDqLayer: u8::MAX,
+                ..ffi::SDecodingParam::default()
+            };
+            assert_eq!(dec.initialize(&param), CM_RESULT_SUCCESS as isize);
+
+            let mut p_dst: [*mut u8; 3] = [ptr::null_mut(); 3];
+            let mut info = ffi::SBufferInfo::default();
+            let bytes = [0u8, 0, 0, 1, 0x67];
+
+            PANIC_PROBE.with(|p| p.set(PROBE_DECODE_FRAME2));
+            let state = dec.decode_frame2(
+                bytes.as_ptr(),
+                bytes.len() as i32,
+                p_dst.as_mut_ptr(),
+                &mut info,
+            );
+            PANIC_PROBE.with(|p| p.set(0));
+
+            assert_eq!(
+                state,
+                DECODING_STATE::dsBitstreamError.0,
+                "a caught panic must be reported as this slot's failure code"
+            );
+
+            dec.uninitialize();
+            wels_destroy_decoder(decoder);
+        }
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    #[allow(unsafe_code)]
+    fn a_panic_inside_an_encoder_entry_becomes_cm_unknown_reason() {
+        unsafe {
+            let mut encoder: *mut ISVCEncoder = ptr::null_mut();
+            assert_eq!(wels_create_svc_encoder(&mut encoder), CM_RESULT_SUCCESS);
+            let enc = &mut *encoder;
+            let base = ffi::SEncParamBase {
+                iUsageType: ffi::EUsageType::CAMERA_VIDEO_REAL_TIME,
+                iPicWidth: 176,
+                iPicHeight: 144,
+                iTargetBitrate: 128_000,
+                iRCMode: ffi::RC_MODES::RC_QUALITY_MODE,
+                fMaxFrameRate: 30.0,
+            };
+            assert_eq!(enc.initialize(&base), CM_RESULT_SUCCESS);
+
+            let mut plane = vec![0u8; 176 * 144 * 3 / 2];
+            let mut pic = ffi::SSourcePicture::default();
+            pic.iColorFormat = rust_types::EVideoFormatType::videoFormatI420 as i32;
+            pic.iPicWidth = 176;
+            pic.iPicHeight = 144;
+            pic.iStride = [176, 88, 88, 0];
+            pic.pData = [
+                plane.as_mut_ptr(),
+                plane.as_mut_ptr().add(176 * 144),
+                plane.as_mut_ptr().add(176 * 144 * 5 / 4),
+                ptr::null_mut(),
+            ];
+            let mut bs = ffi::SFrameBSInfo::default();
+
+            PANIC_PROBE.with(|p| p.set(PROBE_ENCODE_FRAME));
+            let rc = enc.encode_frame(&pic, &mut bs);
+            PANIC_PROBE.with(|p| p.set(0));
+
+            assert_eq!(
+                rc, CM_UNKNOWN_REASON,
+                "a caught panic must be reported as this slot's failure code"
+            );
+
+            enc.uninitialize();
+            wels_destroy_svc_encoder(encoder);
+        }
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn the_probe_does_not_leak_to_other_threads() {
+        PANIC_PROBE.with(|p| p.set(PROBE_DECODE_FRAME2));
+        let seen = std::thread::spawn(|| PANIC_PROBE.with(|p| p.get()))
+            .join()
+            .unwrap();
+        PANIC_PROBE.with(|p| p.set(0));
+        assert_eq!(seen, 0);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn cxx_decoder_lifecycle_and_null_handling() {
+        unsafe {
+            assert_ne!(
+                wels_create_decoder(ptr::null_mut()),
+                CM_RESULT_SUCCESS as isize
+            );
+            let mut d: *mut ISVCDecoder = ptr::null_mut();
+            assert_eq!(wels_create_decoder(&mut d), CM_RESULT_SUCCESS as isize);
+            assert!(!d.is_null());
+            let dec = &mut *d;
+
+            assert_ne!(dec.initialize(ptr::null()), CM_RESULT_SUCCESS as isize);
+            let mut param = ffi::SDecodingParam::default();
+            param.uiTargetDqLayer = u8::MAX;
+            assert_eq!(dec.initialize(&param), CM_RESULT_SUCCESS as isize);
+
+            let mut p_dst: [*mut u8; 3] = [ptr::null_mut(); 3];
+            let mut stride = [0i32; 2];
+            let mut w = 0i32;
+            let mut h = 0i32;
+            assert_eq!(
+                dec.decode_frame(
+                    ptr::null(),
+                    0,
+                    p_dst.as_mut_ptr(),
+                    stride.as_mut_ptr(),
+                    &mut w,
+                    &mut h,
+                ),
+                DECODING_STATE::dsErrorFree.0
+            );
+            let mut bi = ffi::SBufferInfo::default();
+            assert_eq!(
+                dec.decode_frame_no_delay(ptr::null(), 0, p_dst.as_mut_ptr(), &mut bi),
+                DECODING_STATE::dsErrorFree.0
+            );
+            assert_eq!(
+                dec.decode_frame2(ptr::null(), 0, p_dst.as_mut_ptr(), &mut bi),
+                DECODING_STATE::dsErrorFree.0
+            );
+            assert_eq!(
+                dec.flush_frame(p_dst.as_mut_ptr(), &mut bi),
+                DECODING_STATE::dsErrorFree.0
+            );
+            assert_eq!(
+                dec.flush_frame(ptr::null_mut(), &mut bi),
+                DECODING_STATE::dsErrorFree.0
+            );
+            assert_eq!(
+                dec.flush_frame(p_dst.as_mut_ptr(), ptr::null_mut()),
+                DECODING_STATE::dsErrorFree.0
+            );
+            let mut pi: ffi::SParserBsInfo = std::mem::zeroed();
+            assert_eq!(
+                dec.decode_parser(ptr::null(), 0, &mut pi),
+                DECODING_STATE::dsInvalidArgument.0
+            );
+            let mut dst_len = 0i32;
+            let mut fmt = 0i32;
+            assert_eq!(
+                dec.decode_frame_ex(
+                    ptr::null(),
+                    0,
+                    ptr::null_mut(),
+                    0,
+                    &mut dst_len,
+                    &mut w,
+                    &mut h,
+                    &mut fmt,
+                ),
+                DECODING_STATE::dsErrorFree.0
+            );
+
+            // Null output pointers
+            assert_eq!(
+                dec.decode_frame2(ptr::null(), 0, ptr::null_mut(), &mut bi),
+                DECODING_STATE::dsInitialOptExpected.0
+            );
+            assert_eq!(
+                dec.decode_frame2(ptr::null(), 0, p_dst.as_mut_ptr(), ptr::null_mut()),
+                DECODING_STATE::dsInitialOptExpected.0
+            );
+            assert_eq!(
+                dec.decode_parser(ptr::null(), 0, ptr::null_mut()),
+                DECODING_STATE::dsInitialOptExpected.0
+            );
+
+            let mut trace_level = 0i32;
+            assert_eq!(
+                dec.set_option(
+                    ffi::DECODER_OPTION::DECODER_OPTION_TRACE_LEVEL,
+                    ptr::from_mut(&mut trace_level).cast(),
+                ),
+                CM_RESULT_SUCCESS as isize
+            );
+            assert_eq!(
+                dec.get_option(
+                    ffi::DECODER_OPTION::DECODER_OPTION_TRACE_LEVEL,
+                    ptr::from_mut(&mut trace_level).cast(),
+                ),
+                CM_INIT_PARA_ERROR as isize
+            );
+
+            assert_eq!(dec.uninitialize(), CM_RESULT_SUCCESS as isize);
+            wels_destroy_decoder(d);
+            wels_destroy_decoder(ptr::null_mut());
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn cxx_encoder_lifecycle_and_null_handling() {
+        unsafe {
+            assert_ne!(wels_create_svc_encoder(ptr::null_mut()), CM_RESULT_SUCCESS);
+            let mut e: *mut ISVCEncoder = ptr::null_mut();
+            assert_eq!(wels_create_svc_encoder(&mut e), CM_RESULT_SUCCESS);
+            assert!(!e.is_null());
+            let enc = &mut *e;
+
+            assert_ne!(enc.initialize(ptr::null()), CM_RESULT_SUCCESS);
+            assert_ne!(enc.initialize_ext(ptr::null()), CM_RESULT_SUCCESS);
+            assert_ne!(enc.get_default_params(ptr::null_mut()), CM_RESULT_SUCCESS);
+
+            let param = ffi::SEncParamBase {
+                iUsageType: ffi::EUsageType::CAMERA_VIDEO_REAL_TIME,
+                iPicWidth: 320,
+                iPicHeight: 240,
+                iTargetBitrate: 500_000,
+                iRCMode: ffi::RC_MODES::RC_QUALITY_MODE,
+                fMaxFrameRate: 30.0,
+            };
+            assert_eq!(enc.initialize(&param), CM_RESULT_SUCCESS);
+
+            let mut dp = ffi::SEncParamExt::default();
+            assert_eq!(enc.get_default_params(&mut dp), CM_RESULT_SUCCESS);
+
+            let mut bs = ffi::SFrameBSInfo::default();
+            let pic = ffi::SSourcePicture::default();
+            assert_eq!(enc.encode_frame(ptr::null(), &mut bs), CM_INIT_PARA_ERROR);
+            assert_eq!(enc.encode_frame(&pic, ptr::null_mut()), CM_INIT_PARA_ERROR);
+            assert_eq!(
+                enc.encode_parameter_sets(ptr::null_mut()),
+                CM_INIT_PARA_ERROR
+            );
+
+            let mut invalid_fmt: i32 = 0;
+            assert_eq!(
+                enc.set_option(
+                    ffi::ENCODER_OPTION::ENCODER_OPTION_DATAFORMAT,
+                    ptr::from_mut(&mut invalid_fmt).cast(),
+                ),
+                CM_INIT_PARA_ERROR
+            );
+            let mut strat: i32 = 99;
+            assert_eq!(
+                enc.set_option(
+                    ffi::ENCODER_OPTION::ENCODER_OPTION_SPS_PPS_ID_STRATEGY,
+                    ptr::from_mut(&mut strat).cast(),
+                ),
+                CM_RESULT_SUCCESS
+            );
+
+            assert_eq!(enc.uninitialize(), CM_RESULT_SUCCESS);
+            wels_destroy_svc_encoder(e);
+            wels_destroy_svc_encoder(ptr::null_mut());
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn cxx_capability_and_version_exports() {
+        unsafe {
+            assert_eq!(
+                wels_get_decoder_capability(ptr::null_mut()),
+                CM_INIT_PARA_ERROR
+            );
+            let mut cap: ffi::SDecoderCapability = std::mem::zeroed();
+            assert_eq!(wels_get_decoder_capability(&mut cap), CM_RESULT_SUCCESS);
+            let expected = Decoder::capability();
+            assert_eq!(cap.iProfileIdc, expected.iProfileIdc);
+            assert_eq!(cap.iProfileIop, expected.iProfileIop);
+            assert_eq!(cap.iLevelIdc, expected.iLevelIdc);
+            assert_eq!(cap.iMaxMbps, expected.iMaxMbps);
+            assert_eq!(cap.iMaxFs, expected.iMaxFs);
+            assert_eq!(cap.iMaxCpb, expected.iMaxCpb);
+            assert_eq!(cap.iMaxDpb, expected.iMaxDpb);
+            assert_eq!(cap.iMaxBr, expected.iMaxBr);
+            assert_eq!(cap.bRedPicCap, expected.bRedPicCap);
+
+            let v = wels_get_codec_version();
+            let mut vx: ffi::OpenH264Version = std::mem::zeroed();
+            wels_get_codec_version_ex(&mut vx);
+            wels_get_codec_version_ex(ptr::null_mut());
+            assert_eq!(
+                (v.uMajor, v.uMinor, v.uRevision, v.uReserved),
+                (vx.uMajor, vx.uMinor, vx.uRevision, vx.uReserved)
+            );
+            assert_eq!((v.uMajor, v.uMinor, v.uRevision), (2, 6, 0));
         }
     }
 }

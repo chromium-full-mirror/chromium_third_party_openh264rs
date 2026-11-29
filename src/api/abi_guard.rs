@@ -26,20 +26,17 @@
 // (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 // SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-//! Compile-time pins on the layout of every type that crosses the C ABI.
+//! Compile-time pins on the layout of every type that crosses the C++ FFI boundary.
 //!
-//! These types are shared verbatim with `codec/api/wels/codec_api.h`,
-//! `codec_app_def.h` and `codec_def.h`. Callers written against those headers pass
-//! pointers straight into [`crate::api::codec_api`], so a field reordering or a width
-//! change here is silent memory corruption, not a compile error.
+//! These types match upstream OpenH264's `codec_app_def.h` and `codec_def.h` layout and
+//! are cast across [`crate::api::cxx_api`], so a field reordering or a width change here
+//! would be silent memory corruption rather than a compile error.
 
 #![allow(non_snake_case, non_camel_case_types)]
 #![forbid(unsafe_code)]
 
 use crate::api::codec_api::*;
 use crate::encoder::ref_list_mgr_svc::{SLTRMarkingFeedback, SLTRRecoverRequest};
-#[cfg(target_pointer_width = "64")]
-use crate::encoder::wels_encoder_ext::SDumpLayer;
 use crate::encoder::wels_encoder_ext::{SDeliveryStatus, SLTRConfig, SLevelInfo, SProfileInfo};
 use core::mem::{align_of, size_of};
 
@@ -254,12 +251,6 @@ assert_align!(SBitrateInfo, 4);
 assert_offset!(SBitrateInfo, iLayer, 0);
 assert_offset!(SBitrateInfo, iBitrate, 4);
 
-#[cfg(target_pointer_width = "64")]
-const _: () = {
-    assert_size!(SDumpLayer, 16);
-    assert_align!(SDumpLayer, 8);
-};
-
 assert_size!(SProfileInfo, 8);
 assert_align!(SProfileInfo, 4);
 
@@ -269,22 +260,9 @@ assert_align!(SLevelInfo, 4);
 assert_size!(SDeliveryStatus, 12);
 assert_align!(SDeliveryStatus, 4);
 
-/// `SEncoderStatistics` ends in three `unsigned long`s (`codec_app_def.h:767`) — 8
-/// bytes each under LP64, 4 under Windows' LLP64. Everything up to and including
-/// `iStatisticsTs` is fixed-width, so the tail is the whole of the difference:
-///
-///   LP64   64 + 3*8 = 88
-///   LLP64  64 + 3*4 = 76, rounded up to the struct's 8-byte alignment = 80
-///
-/// The alignment and every offset pin below are the same on both — `iStatisticsTs`
-/// is an `int64_t` and carries the 8-byte alignment on its own.
-#[cfg(target_pointer_width = "64")]
-const SENCODER_STATISTICS_SIZE: usize =
-    (64 + 3 * size_of::<core::ffi::c_ulong>()).next_multiple_of(align_of::<SEncoderStatistics>());
-
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert_size!(SEncoderStatistics, SENCODER_STATISTICS_SIZE);
+    assert_size!(SEncoderStatistics, 88);
     assert_align!(SEncoderStatistics, 8);
     assert_offset!(SEncoderStatistics, uiWidth, 0);
     assert_offset!(SEncoderStatistics, uiHeight, 4);
@@ -301,38 +279,12 @@ const _: () = {
     assert_offset!(SEncoderStatistics, uiLTRSentNum, 48);
     assert_offset!(SEncoderStatistics, iStatisticsTs, 56);
     assert_offset!(SEncoderStatistics, iTotalEncodedBytes, 64);
-};
-
-#[cfg(all(feature = "c-api", target_pointer_width = "64"))]
-const _: () = {
-    assert_size!(ISVCEncoderVtbl, 72);
-    assert_align!(ISVCEncoderVtbl, 8);
-    assert_offset!(ISVCEncoderVtbl, Initialize, 0);
-    assert_offset!(ISVCEncoderVtbl, InitializeExt, 8);
-    assert_offset!(ISVCEncoderVtbl, GetDefaultParams, 16);
-    assert_offset!(ISVCEncoderVtbl, Uninitialize, 24);
-    assert_offset!(ISVCEncoderVtbl, EncodeFrame, 32);
-    assert_offset!(ISVCEncoderVtbl, EncodeParameterSets, 40);
-    assert_offset!(ISVCEncoderVtbl, ForceIntraFrame, 48);
-    assert_offset!(ISVCEncoderVtbl, SetOption, 56);
-    assert_offset!(ISVCEncoderVtbl, GetOption, 64);
-
-    assert_size!(ISVCDecoderVtbl, 80);
-    assert_align!(ISVCDecoderVtbl, 8);
-    assert_offset!(ISVCDecoderVtbl, Initialize, 0);
-    assert_offset!(ISVCDecoderVtbl, Uninitialize, 8);
-    assert_offset!(ISVCDecoderVtbl, DecodeFrame, 16);
-    assert_offset!(ISVCDecoderVtbl, DecodeFrameNoDelay, 24);
-    assert_offset!(ISVCDecoderVtbl, DecodeFrame2, 32);
-    assert_offset!(ISVCDecoderVtbl, FlushFrame, 40);
-    assert_offset!(ISVCDecoderVtbl, DecodeParser, 48);
-    assert_offset!(ISVCDecoderVtbl, DecodeFrameEx, 56);
-    assert_offset!(ISVCDecoderVtbl, SetOption, 64);
-    assert_offset!(ISVCDecoderVtbl, GetOption, 72);
+    assert_offset!(SEncoderStatistics, iLastStatisticsBytes, 72);
+    assert_offset!(SEncoderStatistics, iLastStatisticsFrameCount, 80);
 };
 
 // ===========================================================================
-// The enums. C enums are `int` on every target this project builds for, and they
+// The enums. C/C++ enums are `int` on every target this project builds for, and they
 // cross as struct fields and as `SetOption`/`GetOption` selectors, so each must be
 // 4 bytes: a `#[repr(u8)]` one would put the caller's next field in the wrong place.
 // ===========================================================================
@@ -341,8 +293,6 @@ assert_size!(EVideoFormatType, 4);
 assert_align!(EVideoFormatType, 4);
 assert_size!(EVideoFrameType, 4);
 assert_align!(EVideoFrameType, 4);
-assert_size!(CM_RETURN, 4);
-assert_align!(CM_RETURN, 4);
 assert_size!(DECODING_STATE, 4);
 assert_align!(DECODING_STATE, 4);
 assert_size!(ENCODER_OPTION, 4);
@@ -359,8 +309,6 @@ assert_size!(LAYER_NUM, 4);
 assert_align!(LAYER_NUM, 4);
 assert_size!(VIDEO_BITSTREAM_TYPE, 4);
 assert_align!(VIDEO_BITSTREAM_TYPE, 4);
-assert_size!(KEY_FRAME_REQUEST_TYPE, 4);
-assert_align!(KEY_FRAME_REQUEST_TYPE, 4);
 assert_size!(RC_MODES, 4);
 assert_align!(RC_MODES, 4);
 assert_size!(EProfileIdc, 4);
@@ -406,13 +354,5 @@ mod tests {
         assert_eq!(size_of::<SDecoderStatistics>(), 104);
         assert_eq!(size_of::<SVideoProperty>(), 8);
         assert_eq!(size_of::<SVuiSarInfo>(), 12);
-    }
-
-    /// Vtable sizes give the slot counts: nine encoder, ten decoder, one pointer each.
-    #[cfg(feature = "c-api")]
-    #[test]
-    fn the_vtables_have_the_slot_counts_the_header_declares() {
-        assert_eq!(size_of::<ISVCEncoderVtbl>(), 9 * size_of::<usize>());
-        assert_eq!(size_of::<ISVCDecoderVtbl>(), 10 * size_of::<usize>());
     }
 }

@@ -6,7 +6,6 @@ openh264rs_cxx_bindings = [ "src/api/cxx_api.rs" ]
 
 openh264rs_sources = [
   "src/api/abi_guard.rs",
-  "src/api/c_api.rs",
   "src/api/codec_api.rs",
   "src/api/cxx_api.rs",
   "src/api/decoder.rs",

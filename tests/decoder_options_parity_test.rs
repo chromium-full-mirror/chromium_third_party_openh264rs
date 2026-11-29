@@ -9,30 +9,29 @@ mod common;
 
 use openh264rs::api::codec_api::*;
 use openh264rs::split_annexb_units;
-use std::ffi::c_long;
 
 const SENTINEL: i32 = 0x5EED_5EED;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CallOptions {
-    eos: (c_long, i32),
-    vcl: (c_long, i32),
-    tid: (c_long, i32),
-    frame_num: (c_long, i32),
-    idr_pic_id: (c_long, i32),
-    ltr_flag: (c_long, i32),
-    ltr_frame_num: (c_long, i32),
-    ec: (c_long, i32),
-    profile: (c_long, i32),
-    level: (c_long, i32),
-    is_ref_pic: (c_long, i32),
-    remaining: (c_long, i32),
+    eos: (i32, i32),
+    vcl: (i32, i32),
+    tid: (i32, i32),
+    frame_num: (i32, i32),
+    idr_pic_id: (i32, i32),
+    ltr_flag: (i32, i32),
+    ltr_frame_num: (i32, i32),
+    ec: (i32, i32),
+    profile: (i32, i32),
+    level: (i32, i32),
+    is_ref_pic: (i32, i32),
+    remaining: (i32, i32),
 }
 
-fn opt_to_rc(val: Option<i32>) -> (c_long, i32) {
+fn opt_to_rc(val: Option<i32>) -> (i32, i32) {
     match val {
-        Some(v) => (CM_RESULT_SUCCESS as c_long, v),
-        None => (CM_INIT_EXPECTED as c_long, SENTINEL),
+        Some(v) => (CM_RESULT_SUCCESS, v),
+        None => (CM_INIT_EXPECTED, SENTINEL),
     }
 }
 
@@ -60,7 +59,7 @@ fn run_stream_options(data: &[u8]) -> Vec<CallOptions> {
     param.uiTargetDqLayer = u8::MAX;
     param.eEcActiveIdc = ERROR_CON_IDC::ERROR_CON_SLICE_COPY;
     param.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_DEFAULT;
-    assert_eq!(dec.initialize(&param), CM_RESULT_SUCCESS as c_long);
+    assert_eq!(dec.initialize(&param), CM_RESULT_SUCCESS);
 
     let mut snapshots = Vec::new();
     let feed = |dec: &mut Decoder, src: Option<&[u8]>, snapshots: &mut Vec<CallOptions>| {
@@ -88,8 +87,8 @@ fn run_stream_options(data: &[u8]) -> Vec<CallOptions> {
 }
 
 fn check_common_invariants(asset: &str, calls: &[CallOptions]) {
-    let ok = CM_RESULT_SUCCESS as c_long;
-    let init_expected = CM_INIT_EXPECTED as c_long;
+    let ok = CM_RESULT_SUCCESS;
+    let init_expected = CM_INIT_EXPECTED;
 
     // First call is always a parameter set (non-VCL): profile/level return cmInitExpected
     // without touching the caller's sentinel value.
@@ -146,7 +145,7 @@ fn check_common_invariants(asset: &str, calls: &[CallOptions]) {
 #[cfg_attr(not(has_test_data), ignore = "test input files not found")]
 pub(crate) fn get_option_per_call_across_streams() {
     let read = |name: &str| -> Vec<u8> { common::read_stream(&format!("{name}.264")) };
-    let ok = CM_RESULT_SUCCESS as c_long;
+    let ok = CM_RESULT_SUCCESS;
 
     // 1. BA_MW_D: 100 frames of CAVLC baseline (profile 66, level 10), IDR_PIC_ID in {0, 10, 12, 14}.
     let bytes = read("BA_MW_D");
@@ -254,7 +253,7 @@ pub(crate) fn option_error_codes_match_the_reference() {
     assert!(!dec.set_statistics_log_interval(77));
     assert_eq!(
         dec.set_error_concealment(ERROR_CON_IDC::ERROR_CON_SLICE_COPY as i32),
-        DECODING_STATE::dsInitialOptExpected.0 as c_long
+        DECODING_STATE::dsInitialOptExpected.0
     );
 
     // ---- after Initialize --------------------------------------------
@@ -262,7 +261,7 @@ pub(crate) fn option_error_codes_match_the_reference() {
     param.uiTargetDqLayer = u8::MAX;
     param.eEcActiveIdc = ERROR_CON_IDC::ERROR_CON_SLICE_COPY;
     param.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_DEFAULT;
-    assert_eq!(dec.initialize(&param), CM_RESULT_SUCCESS as c_long);
+    assert_eq!(dec.initialize(&param), CM_RESULT_SUCCESS);
 
     assert_eq!(dec.statistics_log_interval(), Some(1000));
     assert!(dec.set_statistics_log_interval(77));

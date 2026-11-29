@@ -5,8 +5,6 @@
 //! The reset-arm reachability sweep: every `res/*.264` stream under every
 //! concealment mode under both bitstream declarations, in one pass, pinning which
 //! error classes are reachable at all.
-// `c_long` is i64 here and i32 on Windows; the widening is not dead there.
-#![allow(clippy::useless_conversion)]
 
 #[path = "common/mod.rs"]
 mod common;
@@ -63,10 +61,7 @@ fn sweep_one(data: &[u8], ec: ERROR_CON_IDC, bs: VIDEO_BITSTREAM_TYPE) -> i32 {
     param.uiTargetDqLayer = u8::MAX;
     param.eEcActiveIdc = ec;
     param.sVideoProperty.eVideoBsType = bs;
-    assert_eq!(
-        decoder.initialize(&param),
-        CM_RESULT_SUCCESS as std::ffi::c_long
-    );
+    assert_eq!(decoder.initialize(&param), CM_RESULT_SUCCESS);
 
     let mut union_bits = 0i32;
     let mut feed = |decoder: &mut Decoder, unit: Option<&[u8]>| {

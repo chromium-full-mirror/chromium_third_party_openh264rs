@@ -30,12 +30,12 @@ pub(crate) fn test_decoder_error_concealment_modes() {
         param.eEcActiveIdc = ec_mode;
 
         let init_ret = decoder.initialize(&param);
-        assert_eq!(init_ret, CM_RESULT_SUCCESS as std::ffi::c_long);
+        assert_eq!(init_ret, CM_RESULT_SUCCESS);
 
         assert_eq!(decoder.error_concealment(), Some(ec_mode));
 
         let uninit_ret = decoder.uninitialize();
-        assert_eq!(uninit_ret, CM_RESULT_SUCCESS as std::ffi::c_long);
+        assert_eq!(uninit_ret, CM_RESULT_SUCCESS);
     }
 }
 
@@ -49,10 +49,7 @@ fn decode_states(data: &[u8], init_ec: ERROR_CON_IDC, switch_to: Option<ERROR_CO
     param.uiTargetDqLayer = u8::MAX;
     param.eEcActiveIdc = init_ec;
     param.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_DEFAULT;
-    assert_eq!(
-        decoder.initialize(&param),
-        CM_RESULT_SUCCESS as std::ffi::c_long
-    );
+    assert_eq!(decoder.initialize(&param), CM_RESULT_SUCCESS);
 
     if let Some(mode) = switch_to {
         decoder.set_error_concealment(mode as i32);

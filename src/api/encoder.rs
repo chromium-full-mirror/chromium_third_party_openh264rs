@@ -29,15 +29,15 @@
 //! Safe Rust H.264 / SVC Encoder core (`Encoder`).
 //!
 //! Wraps [`crate::encoder::wels_encoder_ext::CWelsH264SVCEncoder`] without C ABI vtables
-//! or raw pointers on the main encoding path. Used by both the `cxx` C++ API (`cxx_api`)
-//! and the raw C ABI (`c_api`).
+//! or raw pointers on the main encoding path. Used by both safe Rust callers and the `cxx`
+//! C++ API (`cxx_api`).
 
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 #![deny(unsafe_code)]
 
 use std::ffi::c_void;
 
-#[cfg(any(feature = "c-api", feature = "cxx-api", test))]
+#[cfg(any(feature = "cxx-api", test))]
 use super::types::ENCODER_OPTION;
 use super::types::{
     EComplexityMode, EParameterSetStrategy, EVideoFormatType, LAYER_NUM, RC_MODES, SBitrateInfo,
@@ -431,7 +431,7 @@ impl Encoder {
     ///
     /// `option` must point at a readable, aligned object of the type `id` names,
     /// for the duration of the call.
-    #[cfg(any(feature = "c-api", feature = "cxx-api", test))]
+    #[cfg(any(feature = "cxx-api", test))]
     #[allow(unsafe_code, dead_code)]
     pub(crate) unsafe fn set_option_raw(&mut self, id: ENCODER_OPTION, option: *mut c_void) -> i32 {
         unsafe { self.0.SetOptionRaw(id as i32, option) }
@@ -440,7 +440,7 @@ impl Encoder {
     /// # Safety
     ///
     /// As [`Self::set_option_raw`], with `option` written.
-    #[cfg(any(feature = "c-api", feature = "cxx-api", test))]
+    #[cfg(any(feature = "cxx-api", test))]
     #[allow(unsafe_code, dead_code)]
     pub(crate) unsafe fn get_option_raw(&mut self, id: ENCODER_OPTION, option: *mut c_void) -> i32 {
         unsafe { self.0.GetOptionRaw(id as i32, option) }

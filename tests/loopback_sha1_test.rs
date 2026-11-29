@@ -41,7 +41,7 @@ pub(crate) fn test_loopback_encode_and_decode_pipeline() {
         dec_param.uiTargetDqLayer = u8::MAX;
 
         let dec_init = dec.initialize(&dec_param);
-        assert_eq!(dec_init, CM_RESULT_SUCCESS as std::ffi::c_long);
+        assert_eq!(dec_init, CM_RESULT_SUCCESS);
 
         let mut bs_info = SFrameBSInfo::default();
         let ps_ret = enc.encode_parameter_sets(&mut bs_info);
@@ -74,7 +74,7 @@ pub(crate) fn test_loopback_encode_and_decode_pipeline() {
         }
 
         assert_eq!(enc.uninitialize(), CM_RESULT_SUCCESS);
-        assert_eq!(dec.uninitialize(), CM_RESULT_SUCCESS as std::ffi::c_long);
+        assert_eq!(dec.uninitialize(), CM_RESULT_SUCCESS);
     }
 }
 
@@ -129,7 +129,7 @@ pub(crate) fn test_decode_encode_full_cycle_sha1_parity() {
         dec_param.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_DEFAULT;
 
         let dec_init = dec.initialize(&dec_param);
-        assert_eq!(dec_init, CM_RESULT_SUCCESS as std::ffi::c_long);
+        assert_eq!(dec_init, CM_RESULT_SUCCESS);
 
         let mut enc = Encoder::new();
 

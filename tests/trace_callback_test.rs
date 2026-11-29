@@ -151,10 +151,7 @@ pub(crate) fn test_decoder_trace_callback_and_the_error_throttle() {
     param.uiTargetDqLayer = u8::MAX;
     param.eEcActiveIdc = ERROR_CON_IDC::ERROR_CON_SLICE_COPY;
     param.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_DEFAULT;
-    assert_eq!(
-        dec.initialize(&param),
-        CM_RESULT_SUCCESS as std::ffi::c_long
-    );
+    assert_eq!(dec.initialize(&param), CM_RESULT_SUCCESS);
 
     let mut erroring = 0usize;
     for unit in split_annexb_units(&data) {

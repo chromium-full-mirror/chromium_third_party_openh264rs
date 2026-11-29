@@ -9,7 +9,6 @@
 mod common;
 
 use openh264rs::api::codec_api::*;
-use std::ffi::c_long;
 
 #[repr(C)]
 struct BoolTestStruct {
@@ -32,7 +31,7 @@ pub(crate) fn test_decoder_create_and_destroy_lifecycle() {
     param.uiTargetDqLayer = u8::MAX;
 
     let init_ret = dec.initialize(&param);
-    assert_eq!(init_ret, CM_RESULT_SUCCESS as c_long);
+    assert_eq!(init_ret, CM_RESULT_SUCCESS);
 
     let mut buf_info = SBufferInfo::default();
     let dec_nodelay_state = dec.decode_no_delay(None, &mut buf_info);
@@ -55,7 +54,7 @@ pub(crate) fn test_decoder_create_and_destroy_lifecycle() {
     assert!(dec.statistics_log_interval().is_some());
 
     let uninit_ret = dec.uninitialize();
-    assert_eq!(uninit_ret, CM_RESULT_SUCCESS as c_long);
+    assert_eq!(uninit_ret, CM_RESULT_SUCCESS);
 }
 
 #[test]
@@ -183,14 +182,14 @@ pub(crate) fn test_decoder_reinit_does_not_inherit_reordering_slots() {
 
     // --- the reference: a decoder that has only ever seen one session ------
     let mut fresh = Decoder::new();
-    assert_eq!(fresh.initialize(&param), CM_RESULT_SUCCESS as c_long);
+    assert_eq!(fresh.initialize(&param), CM_RESULT_SUCCESS);
     let (fresh_frames, _) = decode_pass(&mut fresh, &units, units.len(), true);
     fresh.uninitialize();
     assert!(fresh_frames > 0, "the asset decoded nothing at all");
 
     // --- the subject: interrupted mid-stream, then re-initialised ---------
     let mut dec = Decoder::new();
-    assert_eq!(dec.initialize(&param), CM_RESULT_SUCCESS as c_long);
+    assert_eq!(dec.initialize(&param), CM_RESULT_SUCCESS);
     // Stop while the reordering buffer still holds pictures; a B-slice stream
     // buffers by construction.
     let (_, buffered) = decode_pass(&mut dec, &units, 12, false);
@@ -199,8 +198,8 @@ pub(crate) fn test_decoder_reinit_does_not_inherit_reordering_slots() {
         "nothing was buffered at the interruption — this probe no longer reaches the state it checks"
     );
 
-    assert_eq!(dec.uninitialize(), CM_RESULT_SUCCESS as c_long);
-    assert_eq!(dec.initialize(&param), CM_RESULT_SUCCESS as c_long);
+    assert_eq!(dec.uninitialize(), CM_RESULT_SUCCESS);
+    assert_eq!(dec.initialize(&param), CM_RESULT_SUCCESS);
 
     // The new session starts empty.
     let remaining = dec.frames_remaining();
@@ -294,11 +293,8 @@ pub(crate) fn test_output_descriptors_validate_codec_and_bounds() {
     let mut other_dec = Decoder::new();
     let mut dec_param = SDecodingParam::default();
     dec_param.uiTargetDqLayer = u8::MAX;
-    assert_eq!(dec.initialize(&dec_param), CM_RESULT_SUCCESS as c_long);
-    assert_eq!(
-        other_dec.initialize(&dec_param),
-        CM_RESULT_SUCCESS as c_long
-    );
+    assert_eq!(dec.initialize(&dec_param), CM_RESULT_SUCCESS);
+    assert_eq!(other_dec.initialize(&dec_param), CM_RESULT_SUCCESS);
 
     let mut dst_info = SBufferInfo::default();
     assert_eq!(

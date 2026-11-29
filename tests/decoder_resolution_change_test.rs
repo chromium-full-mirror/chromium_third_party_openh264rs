@@ -65,10 +65,7 @@ pub(crate) fn resolution_change_stream_matches_the_reference_and_does_not_abort(
     param.uiTargetDqLayer = u8::MAX;
     param.eEcActiveIdc = ERROR_CON_IDC::ERROR_CON_SLICE_COPY;
     param.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_DEFAULT;
-    assert_eq!(
-        decoder.initialize(&param),
-        CM_RESULT_SUCCESS as std::ffi::c_long
-    );
+    assert_eq!(decoder.initialize(&param), CM_RESULT_SUCCESS);
 
     let mut feed = |decoder: &mut Decoder, unit: Option<&[u8]>| {
         let mut buf_info = SBufferInfo::default();

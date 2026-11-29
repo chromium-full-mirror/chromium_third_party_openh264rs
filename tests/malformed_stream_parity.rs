@@ -379,10 +379,7 @@ fn decode_case(case: &Case) -> Run {
     dec_param.eEcActiveIdc = ERROR_CON_IDC::ERROR_CON_SLICE_COPY;
     dec_param.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_DEFAULT;
     let init_ret = decoder.initialize(&dec_param);
-    assert_eq!(
-        init_ret, CM_RESULT_SUCCESS as std::ffi::c_long,
-        "Initialize"
-    );
+    assert_eq!(init_ret, CM_RESULT_SUCCESS, "Initialize");
 
     let mut run = Run::default();
 
@@ -811,10 +808,7 @@ pub(crate) fn mid_au_sps_dimension_increase_before_need_error_con_does_not_panic
         dec_param.uiTargetDqLayer = u8::MAX;
         dec_param.eEcActiveIdc = ec;
         dec_param.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_DEFAULT;
-        assert_eq!(
-            decoder.initialize(&dec_param),
-            CM_RESULT_SUCCESS as std::ffi::c_long
-        );
+        assert_eq!(decoder.initialize(&dec_param), CM_RESULT_SUCCESS);
 
         let mut buf_info = SBufferInfo::default();
         let _ = decoder.decode_no_delay(Some(&au1), &mut buf_info);

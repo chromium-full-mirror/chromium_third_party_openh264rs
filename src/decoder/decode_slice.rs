@@ -5741,7 +5741,6 @@ mod tests {
     ///
     /// The dimension assertion guards the coverage: an asset that came out 16x16 would
     /// still pass "a frame came out".
-    #[cfg(feature = "c-api")]
     fn load_test_asset(name: &str) -> Vec<u8> {
         let dir = std::env::var_os("OPENH264_TEST_DATA_DIR")
             .map(std::path::PathBuf::from)
@@ -5750,7 +5749,6 @@ mod tests {
         std::fs::read(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
     }
 
-    #[cfg(feature = "c-api")]
     #[test]
     #[cfg_attr(not(has_test_data), ignore = "test input files not found")]
     fn decode_slice_loop_runs_over_a_macroblock_grid_under_the_aliasing_checker() {
@@ -5769,8 +5767,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "c-api")]
-    use crate::api::codec_api::abi_test_driver::drive_decoder_over;
+    use crate::api::codec_api::test_driver::drive_decoder_over;
 
     /// The error-concealment probe.
     ///
@@ -5779,7 +5776,6 @@ mod tests {
     /// Its second sequence has no IDR to open it, so the first P slice finds the
     /// reference lists empty and the concealment path runs. The assertion is that
     /// `dsDataErrorConcealed` comes back set, not what the samples are.
-    #[cfg(feature = "c-api")]
     #[test]
     #[cfg_attr(not(has_test_data), ignore = "test input files not found")]
     fn error_concealment_runs_under_the_aliasing_checker() {
@@ -5804,7 +5800,6 @@ mod tests {
     /// `fmo_2groups_64x64.264` is 16 macroblocks over two interleaved slice groups, all
     /// I_PCM, one frame — the cheapest stream that makes the slice-group map decide
     /// anything.
-    #[cfg(feature = "c-api")]
     #[test]
     #[cfg_attr(not(has_test_data), ignore = "test input files not found")]
     fn fmo_slice_group_walk_runs_under_the_aliasing_checker() {
@@ -5817,7 +5812,6 @@ mod tests {
         assert_eq!(dims, Some((64, 64)));
     }
 
-    #[cfg(feature = "c-api")]
     #[test]
     #[cfg_attr(not(has_test_data), ignore = "test input files not found")]
     fn test_cavlc_ipcm_truncated_fails_closed() {

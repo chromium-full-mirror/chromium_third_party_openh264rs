@@ -44,7 +44,7 @@ pub(crate) fn test_multithread_encoder() {
             uiTargetDqLayer: u8::MAX,
             ..Default::default()
         };
-        assert_eq!(dec.initialize(&dp), CM_RESULT_SUCCESS as std::ffi::c_long);
+        assert_eq!(dec.initialize(&dp), CM_RESULT_SUCCESS);
 
         let luma = (w * h) as usize;
         let mut yuv = vec![0u8; luma * 3 / 2];
@@ -76,7 +76,7 @@ pub(crate) fn test_multithread_encoder() {
             assert_eq!(info.UsrData.sSystemBuffer.iHeight, h >> (layers - 1));
         }
 
-        assert_eq!(dec.uninitialize(), CM_RESULT_SUCCESS as std::ffi::c_long);
+        assert_eq!(dec.uninitialize(), CM_RESULT_SUCCESS);
         assert_eq!(enc.uninitialize(), CM_RESULT_SUCCESS);
         stream
     };
@@ -132,7 +132,7 @@ pub(crate) fn test_multithread_mid_row_fixed_and_raster_bit_exact() {
             uiTargetDqLayer: u8::MAX,
             ..Default::default()
         };
-        assert_eq!(dec.initialize(&dp), CM_RESULT_SUCCESS as std::ffi::c_long);
+        assert_eq!(dec.initialize(&dp), CM_RESULT_SUCCESS);
 
         let luma = (w * h) as usize;
         let mut yuv = vec![0u8; luma * 3 / 2];
@@ -157,7 +157,7 @@ pub(crate) fn test_multithread_mid_row_fixed_and_raster_bit_exact() {
             );
             assert_eq!(info.iBufferStatus, 1);
         }
-        assert_eq!(dec.uninitialize(), CM_RESULT_SUCCESS as std::ffi::c_long);
+        assert_eq!(dec.uninitialize(), CM_RESULT_SUCCESS);
         assert_eq!(enc.uninitialize(), CM_RESULT_SUCCESS);
         stream
     };
@@ -243,7 +243,7 @@ pub(crate) fn test_multithread_background_detection_and_parallel_deblocking() {
             uiTargetDqLayer: u8::MAX,
             ..Default::default()
         };
-        assert_eq!(dec.initialize(&dp), CM_RESULT_SUCCESS as std::ffi::c_long);
+        assert_eq!(dec.initialize(&dp), CM_RESULT_SUCCESS);
 
         // Static background with a small moving foreground patch so BGD flags background
         // MBs across every worker band and triggers `VaaBackgroundMbDataUpdate`.
@@ -278,7 +278,7 @@ pub(crate) fn test_multithread_background_detection_and_parallel_deblocking() {
                 assert_eq!(info.iBufferStatus, 1);
             }
         }
-        assert_eq!(dec.uninitialize(), CM_RESULT_SUCCESS as std::ffi::c_long);
+        assert_eq!(dec.uninitialize(), CM_RESULT_SUCCESS);
         assert_eq!(enc.uninitialize(), CM_RESULT_SUCCESS);
     }
 }
@@ -338,7 +338,7 @@ pub(crate) fn test_auto_threads_and_runtime_reconfig() {
         uiTargetDqLayer: u8::MAX,
         ..Default::default()
     };
-    assert_eq!(dec.initialize(&dp), CM_RESULT_SUCCESS as std::ffi::c_long);
+    assert_eq!(dec.initialize(&dp), CM_RESULT_SUCCESS);
 
     let mut yuv = vec![128u8; luma * 3 / 2];
     let encode_and_decode =
@@ -393,7 +393,7 @@ pub(crate) fn test_auto_threads_and_runtime_reconfig() {
     assert!(!enc.encode_param_ext().unwrap().bUseLoadBalancing);
     let _ = encode_and_decode(&mut enc, &mut dec, &mut yuv, 6);
 
-    assert_eq!(dec.uninitialize(), CM_RESULT_SUCCESS as std::ffi::c_long);
+    assert_eq!(dec.uninitialize(), CM_RESULT_SUCCESS);
     assert_eq!(enc.uninitialize(), CM_RESULT_SUCCESS);
 
     // Also verify single-threaded runtime toggle of `iLoopFilterDisableIdc` actually

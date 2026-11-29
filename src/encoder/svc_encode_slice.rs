@@ -3893,18 +3893,13 @@ static MB_DUMP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "c-api")]
     use crate::api::codec_api::ECOMPLEXITY_MODE;
-    #[cfg(feature = "c-api")]
     use crate::api::codec_api::EVideoFrameType;
-    #[cfg(feature = "c-api")]
     use crate::api::codec_api::SliceModeEnum;
-    #[cfg(feature = "c-api")]
-    use crate::api::codec_api::abi_test_driver::{EncoderProbeOptions, drive_encoder_over};
+    use crate::api::codec_api::test_driver::{EncoderProbeOptions, drive_encoder_over};
 
     /// Drive size: `small` under Miri, `full` natively and when `MIRI_FULL=1` is set.
     /// The env read needs `-Zmiri-disable-isolation`.
-    #[cfg(feature = "c-api")]
     fn miri_scaled(full: i32, small: i32) -> i32 {
         if cfg!(miri) && std::env::var_os("MIRI_FULL").is_none() {
             small
@@ -3914,13 +3909,12 @@ mod tests {
     }
 
     /// Encoder initialisation under the aliasing checker: `frames = 0` drives create,
-    /// `GetDefaultParams`, `InitializeExt`, `GetOption`, `Uninitialize` and destroy,
+    /// `default_params`, `initialize_ext`, `encode_param_ext`, and `uninitialize`,
     /// which is where the context, the DQ layers, the slice buffers, the MVD cost
     /// table and the parameter sets are built.
     ///
     /// 48x32 is a 3x2 macroblock grid, so MB(1, 1) has all four neighbours, MB(0, 1)
     /// is missing only its left and MB(2, 1) only its top-right.
-    #[cfg(feature = "c-api")]
     #[test]
     fn encoder_initialisation_runs_under_the_aliasing_checker() {
         let (frames, dims) = drive_encoder_over(48, 32, 0, EncoderProbeOptions::default());
@@ -3944,7 +3938,6 @@ mod tests {
     /// library's one clock site, which does not reach the bitstream). Ignored under
     /// Miri on cost: its axes, CABAC over LOW_COMPLEXITY on a single slice, are
     /// covered there by the size-limited and CAVLC probes.
-    #[cfg(feature = "c-api")]
     #[test]
     #[cfg_attr(miri, ignore)]
     fn encode_loop_runs_over_a_macroblock_grid_under_the_aliasing_checker() {
@@ -3999,7 +3992,6 @@ mod tests {
     /// and one inter frame so the fork runs with mode decision and motion estimation
     /// live. `bUseLoadBalancing` is off, so the slice boundaries are a function of the
     /// input.
-    #[cfg(feature = "c-api")]
     #[test]
     fn fork_join_encodes_a_multi_slice_frame_under_the_aliasing_checker() {
         let (frames, dims) = drive_encoder_over(
@@ -4333,7 +4325,6 @@ mod tests {
     /// `uiSliceSizeConstraint` above `MAX_MACROBLOCK_SIZE_IN_BYTE` because
     /// `SliceArgumentValidation` refuses anything at or below it — 1000 rather than
     /// 600 so the IDR comes out in multiple slices with mid-row splits.
-    #[cfg(feature = "c-api")]
     #[test]
     fn fork_join_encodes_a_frame_whose_slice_boundary_is_mid_row() {
         let (frames, dims) = drive_encoder_over(
@@ -4403,7 +4394,6 @@ mod tests {
     /// macroblock grid read back from the encoder, three frames (two under Miri) with
     /// the second inter-coded, and an inter frame an order of magnitude above the
     /// all-skip floor.
-    #[cfg(feature = "c-api")]
     #[test]
     fn encode_loop_runs_with_cavlc_and_fine_mode_decision_under_the_aliasing_checker() {
         let kiFrames = miri_scaled(3, 2) as usize;
@@ -4483,7 +4473,6 @@ mod tests {
     /// splits every frame through `DynSlcJudgeSliceBoundaryStepBack` /
     /// `AddSliceBoundary` / stash-rollback, but cannot reach the realloc chain, so that
     /// assertion is gated to the full drive.
-    #[cfg(feature = "c-api")]
     #[test]
     fn encode_loop_runs_over_size_limited_dynamic_slices_under_the_aliasing_checker() {
         let kiFrames = miri_scaled(3, 2) as usize;

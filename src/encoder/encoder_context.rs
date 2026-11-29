@@ -33,9 +33,7 @@
 
 pub const MAX_DEPENDENCY_LAYER: usize = 4;
 
-use crate::{
-    EUsageType, MAX_QUALITY_LAYER_NUM, MAX_TEMPORAL_LAYER_NUM, SSourcePicture, VideoFormat,
-};
+use crate::{EUsageType, MAX_QUALITY_LAYER_NUM, MAX_TEMPORAL_LAYER_NUM};
 
 // Core Constants
 
@@ -72,14 +70,6 @@ pub const MAX_DQ_LAYER_NUM: usize = MAX_DEPENDENCY_LAYER;
 pub const MAX_PPS_COUNT: usize = 57;
 /// `wels_const.h:54` — SPS + Subset SPS + PPS.
 pub const PARA_SET_TYPE: usize = 3;
-
-// Bit Arithmetic Macros & Helpers
-
-/// Calculates 4-byte (32-bit DWORD) aligned row stride for bitmap image buffers.
-#[inline(always)]
-pub fn CALC_BI_STRIDE(width: i32, bitcount: i32) -> i32 {
-    ((width * bitcount + 31) & !31) >> 3
-}
 
 // Enums
 
@@ -1488,96 +1478,6 @@ impl Default for sWelsEncCtx {
 
 // Core Encoder Functions (encoder.cpp)
 
-/// Initializes input source picture geometry, color planes, and line strides.
-pub fn InitPic(
-    pSrcPic: &mut SSourcePicture,
-    kiColorspace: i32,
-    kiWidth: i32,
-    kiHeight: i32,
-) -> i32 {
-    if kiWidth == 0 || kiHeight == 0 {
-        return 1;
-    }
-
-    let vflip_mask = VideoFormat::videoFormatVFlip as i32;
-    let base_colorspace = kiColorspace & !vflip_mask;
-
-    pSrcPic.iColorFormat = kiColorspace;
-    pSrcPic.iPicWidth = kiWidth;
-    pSrcPic.iPicHeight = kiHeight;
-
-    if base_colorspace != VideoFormat::videoFormatI420 as i32 {
-        return 2;
-    }
-
-    match base_colorspace {
-        cs if cs == VideoFormat::videoFormatI420 as i32
-            || cs == VideoFormat::videoFormatYV12 as i32 =>
-        {
-            pSrcPic.pData[0] = std::ptr::null_mut();
-            pSrcPic.pData[1] = std::ptr::null_mut();
-            pSrcPic.pData[2] = std::ptr::null_mut();
-            pSrcPic.pData[3] = std::ptr::null_mut();
-            pSrcPic.iStride[0] = kiWidth;
-            pSrcPic.iStride[1] = kiWidth >> 1;
-            pSrcPic.iStride[2] = kiWidth >> 1;
-            pSrcPic.iStride[3] = 0;
-        }
-        cs if cs == VideoFormat::videoFormatYUY2 as i32
-            || cs == VideoFormat::videoFormatYVYU as i32
-            || cs == VideoFormat::videoFormatUYVY as i32 =>
-        {
-            pSrcPic.pData[0] = std::ptr::null_mut();
-            pSrcPic.pData[1] = std::ptr::null_mut();
-            pSrcPic.pData[2] = std::ptr::null_mut();
-            pSrcPic.pData[3] = std::ptr::null_mut();
-            pSrcPic.iStride[0] = CALC_BI_STRIDE(kiWidth, 16);
-            pSrcPic.iStride[1] = 0;
-            pSrcPic.iStride[2] = 0;
-            pSrcPic.iStride[3] = 0;
-        }
-        cs if cs == VideoFormat::videoFormatRGB as i32
-            || cs == VideoFormat::videoFormatBGR as i32 =>
-        {
-            pSrcPic.pData[0] = std::ptr::null_mut();
-            pSrcPic.pData[1] = std::ptr::null_mut();
-            pSrcPic.pData[2] = std::ptr::null_mut();
-            pSrcPic.pData[3] = std::ptr::null_mut();
-            pSrcPic.iStride[0] = CALC_BI_STRIDE(kiWidth, 24);
-            pSrcPic.iStride[1] = 0;
-            pSrcPic.iStride[2] = 0;
-            pSrcPic.iStride[3] = 0;
-            if (kiColorspace & vflip_mask) != 0 {
-                pSrcPic.iColorFormat = kiColorspace & !vflip_mask;
-            } else {
-                pSrcPic.iColorFormat = kiColorspace | vflip_mask;
-            }
-        }
-        cs if cs == VideoFormat::videoFormatBGRA as i32
-            || cs == VideoFormat::videoFormatRGBA as i32
-            || cs == VideoFormat::videoFormatARGB as i32
-            || cs == VideoFormat::videoFormatABGR as i32 =>
-        {
-            pSrcPic.pData[0] = std::ptr::null_mut();
-            pSrcPic.pData[1] = std::ptr::null_mut();
-            pSrcPic.pData[2] = std::ptr::null_mut();
-            pSrcPic.pData[3] = std::ptr::null_mut();
-            pSrcPic.iStride[0] = kiWidth << 2;
-            pSrcPic.iStride[1] = 0;
-            pSrcPic.iStride[2] = 0;
-            pSrcPic.iStride[3] = 0;
-            if (kiColorspace & vflip_mask) != 0 {
-                pSrcPic.iColorFormat = kiColorspace & !vflip_mask;
-            } else {
-                pSrcPic.iColorFormat = kiColorspace | vflip_mask;
-            }
-        }
-        _ => return 2,
-    }
-
-    0
-}
-
 /// Wires background detection function pointers into the encoder function table.
 pub fn WelsInitBGDFunc(pFuncList: &mut SWelsFuncPtrList, kbEnableBackgroundDetection: bool) {
     if kbEnableBackgroundDetection {
@@ -2022,25 +1922,6 @@ mod tests {
             "three reads, two regions, and the first answer still live at the third"
         );
         assert!(kpTab.EncBlockOffsets(3).is_none());
-    }
-
-    #[test]
-    fn test_calc_bi_stride() {
-        assert_eq!(CALC_BI_STRIDE(640, 24), 1920);
-        assert_eq!(CALC_BI_STRIDE(1920, 16), 3840);
-        assert_eq!(CALC_BI_STRIDE(1920, 24), 5760);
-    }
-
-    #[test]
-    fn test_init_pic() {
-        let mut src_pic = SSourcePicture::default();
-        let ret = InitPic(&mut src_pic, VideoFormat::videoFormatI420 as i32, 640, 480);
-        assert_eq!(ret, 0);
-        assert_eq!(src_pic.iPicWidth, 640);
-        assert_eq!(src_pic.iPicHeight, 480);
-        assert_eq!(src_pic.iStride[0], 640);
-        assert_eq!(src_pic.iStride[1], 320);
-        assert_eq!(src_pic.iStride[2], 320);
     }
 
     /// `sWelsEncCtx::new()` reproduces the zeroed initial state across all fields,

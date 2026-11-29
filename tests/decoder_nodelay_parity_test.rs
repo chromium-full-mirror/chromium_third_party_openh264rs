@@ -104,10 +104,7 @@ fn nodelay_row(data: &[u8]) -> (usize, (i32, i32), String, Vec<i32>, Vec<i32>) {
     param.uiTargetDqLayer = u8::MAX;
     param.eEcActiveIdc = ERROR_CON_IDC::ERROR_CON_SLICE_COPY;
     param.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_DEFAULT;
-    assert_eq!(
-        dec.initialize(&param),
-        CM_RESULT_SUCCESS as std::ffi::c_long
-    );
+    assert_eq!(dec.initialize(&param), CM_RESULT_SUCCESS);
 
     let mut hasher = Sha1Hasher::new();
     let mut frames = 0usize;
@@ -222,12 +219,20 @@ fn decode_and_flush_pass(dec: &mut Decoder, data: &[u8]) -> (usize, i32, String)
     for (idx, unit) in split_annexb_units(data).enumerate() {
         let mut info = SBufferInfo::default();
         let st = dec.decode(Some(unit), &mut info);
-        assert_eq!(st, DECODING_STATE::dsErrorFree, "decode(Some) failed at unit {idx}");
+        assert_eq!(
+            st,
+            DECODING_STATE::dsErrorFree,
+            "decode(Some) failed at unit {idx}"
+        );
         take(dec, &info);
 
         let mut info = SBufferInfo::default();
         let st = dec.decode(None, &mut info);
-        assert_eq!(st, DECODING_STATE::dsErrorFree, "decode(None) failed at unit {idx}");
+        assert_eq!(
+            st,
+            DECODING_STATE::dsErrorFree,
+            "decode(None) failed at unit {idx}"
+        );
         take(dec, &info);
     }
 
@@ -242,10 +247,17 @@ fn decode_and_flush_pass(dec: &mut Decoder, data: &[u8]) -> (usize, i32, String)
         let mut info = SBufferInfo::default();
         let st = dec.flush(&mut info);
         assert_eq!(st, DECODING_STATE::dsErrorFree, "flush {i} failed");
-        assert_eq!(info.iBufferStatus, 1, "flush {i} must emit a buffered picture");
+        assert_eq!(
+            info.iBufferStatus, 1,
+            "flush {i} must emit a buffered picture"
+        );
         take(dec, &info);
     }
-    assert_eq!(dec.frames_remaining(), 0, "reordering buffer must be empty after flush");
+    assert_eq!(
+        dec.frames_remaining(),
+        0,
+        "reordering buffer must be empty after flush"
+    );
     dec.set_end_of_stream(false);
 
     (frames, remaining, hasher.digest())
@@ -259,8 +271,14 @@ fn decode_and_flush_pass(dec: &mut Decoder, data: &[u8]) -> (usize, i32, String)
 #[cfg_attr(not(has_test_data), ignore = "test input files not found")]
 fn decoder_can_be_reused_across_multiple_eos_flushes() {
     let cases = [
-        ("CABA3_SVA_B.264", "1b811ad90ac4ce9beb034cb8c993ad4e2935f46a"),
-        ("CACQP3_Sony_D.jsv", "2ab41abd239c1c556e91ff027f47002001ee8605"),
+        (
+            "CABA3_SVA_B.264",
+            "1b811ad90ac4ce9beb034cb8c993ad4e2935f46a",
+        ),
+        (
+            "CACQP3_Sony_D.jsv",
+            "2ab41abd239c1c556e91ff027f47002001ee8605",
+        ),
         (
             "Cisco_Men_whisper_640x320_CABAC_Bframe_9.264",
             "2b349c1bc806b6e0412008747b2463d77b576476",
@@ -278,7 +296,7 @@ fn decoder_can_be_reused_across_multiple_eos_flushes() {
         param.uiTargetDqLayer = u8::MAX;
         param.eEcActiveIdc = ERROR_CON_IDC::ERROR_CON_SLICE_COPY;
         param.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_DEFAULT;
-        assert_eq!(dec.initialize(&param), CM_RESULT_SUCCESS as std::ffi::c_long);
+        assert_eq!(dec.initialize(&param), CM_RESULT_SUCCESS);
 
         let (frames0, flushed0, sha0) = decode_and_flush_pass(&mut dec, &data);
         assert!(flushed0 > 0, "{asset}: expected non-empty EOS flush");
@@ -302,7 +320,7 @@ fn decoder_can_be_reused_across_multiple_eos_flushes() {
     param.uiTargetDqLayer = u8::MAX;
     param.eEcActiveIdc = ERROR_CON_IDC::ERROR_CON_SLICE_COPY;
     param.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_DEFAULT;
-    assert_eq!(dec.initialize(&param), CM_RESULT_SUCCESS as std::ffi::c_long);
+    assert_eq!(dec.initialize(&param), CM_RESULT_SUCCESS);
 
     for (asset, expected_sha1) in cases.iter().chain(cases.iter().rev()) {
         let data = common::read_stream(asset);
@@ -312,4 +330,3 @@ fn decoder_can_be_reused_across_multiple_eos_flushes() {
     }
     dec.uninitialize();
 }
-

@@ -28,15 +28,15 @@
 
 //! Safe Rust H.264 / SVC Decoder core (`Decoder`) and display reordering buffer.
 //!
-//! Ported from `welsDecoderExt.cpp`. Used by both safe Rust callers and the raw C ABI (`c_api`).
+//! Ported from `welsDecoderExt.cpp`. Used by both safe Rust callers and the C++ bridge (`cxx_api`).
 
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 #![deny(unsafe_code)]
 
-use std::ffi::{c_long, c_void};
+use std::ffi::c_void;
 use std::ptr;
 
-#[cfg(any(feature = "c-api", feature = "cxx-api", test))]
+#[cfg(any(feature = "cxx-api", test))]
 use super::types::{CM_INIT_EXPECTED, DECODER_OPTION};
 use super::types::{
     CM_INIT_PARA_ERROR, CM_RESULT_SUCCESS, DECODING_STATE, ERROR_CON_IDC, SBufferInfo,
@@ -107,7 +107,7 @@ pub(crate) fn ec_idc_from_raw(raw: i32) -> ERROR_CON_IDC {
 
 /// Parses bitstream type; values other than SVC/AVC default to `VIDEO_BITSTREAM_DEFAULT`.
 /// Upstream: `decoder.cpp`.
-#[cfg(any(feature = "c-api", feature = "cxx-api", test))]
+#[cfg(any(feature = "cxx-api", test))]
 #[allow(dead_code)]
 pub(crate) fn video_bs_type_from_raw(raw: i32) -> VIDEO_BITSTREAM_TYPE {
     match raw {
@@ -137,7 +137,7 @@ impl Decoder {
     /// Returns `cmResultSuccess` or a `CM_*` code. The caller's block has already
     /// been sanitised by the time it gets here: the range clamp and the bitstream
     /// type's normalisation run on the wire values, at the thunk.
-    pub fn initialize(&mut self, pParam: &SDecodingParam) -> c_long {
+    pub fn initialize(&mut self, pParam: &SDecodingParam) -> i32 {
         self.last_output_dst = [0; 3];
         // A second `Initialize` on a live decoder rebuilds: the previous session's
         // reordering buffer, statistics, last decoded-picture record and decode
@@ -172,7 +172,7 @@ impl Decoder {
             WelsDecoderSpsPpsDefaults(&mut ctx_box.sSpsPpsCtx);
             if WelsInitStaticMemory(&mut ctx_box) != 0 {
                 // The failure path is the `Box` going out of scope.
-                return CM_INIT_PARA_ERROR as c_long;
+                return CM_INIT_PARA_ERROR;
             }
             self.ctx = Some(ctx_box);
         }
@@ -192,16 +192,16 @@ impl Decoder {
             crate::decoder::decoder_core::DecoderConfigParam(pCtx, pParam);
         }
 
-        CM_RESULT_SUCCESS as c_long
+        CM_RESULT_SUCCESS
     }
 
     /// Uninitializes the decoder context and frees active resources.
-    pub fn uninitialize(&mut self) -> c_long {
+    pub fn uninitialize(&mut self) -> i32 {
         self.last_output_dst = [0; 3];
         if let Some(mut pCtx) = self.ctx.take() {
             crate::decoder::decoder_core::WelsEndDecoder(&mut pCtx);
         }
-        CM_RESULT_SUCCESS as c_long
+        CM_RESULT_SUCCESS
     }
 
     /// The number of pictures the display-reordering buffer is holding —
@@ -240,17 +240,17 @@ impl Decoder {
 
     /// Sets error concealment mode, clamping the input and updating active error concealment kernels.
     /// Refuses configuration when parse-only mode is active. Upstream: `welsDecoderExt.cpp`.
-    pub fn set_error_concealment(&mut self, raw: i32) -> c_long {
+    pub fn set_error_concealment(&mut self, raw: i32) -> i32 {
         let val = ec_idc_from_raw(raw);
         let Some(pCtx) = self.ctx.as_mut() else {
-            return DECODING_STATE::dsInitialOptExpected.0 as c_long;
+            return DECODING_STATE::dsInitialOptExpected.0;
         };
         if pCtx.pParam.bParseOnly && val != ERROR_CON_IDC::ERROR_CON_DISABLE {
-            return CM_INIT_PARA_ERROR as c_long;
+            return CM_INIT_PARA_ERROR;
         }
         pCtx.pParam.eEcActiveIdc = val;
         crate::decoder::error_concealment::InitErrorCon(pCtx);
-        CM_RESULT_SUCCESS as c_long
+        CM_RESULT_SUCCESS
     }
 
     /// Returns a snapshot of decoder statistics (`DECODER_OPTION_GET_STATISTICS`), or `None` if uninitialized.
@@ -407,15 +407,15 @@ impl Decoder {
     ///
     /// On the impl because the message needs the trace object; the thunk only has to
     /// notice the null. Upstream: `welsDecoderExt.cpp`.
-    #[cfg(any(feature = "c-api", feature = "cxx-api", test))]
+    #[cfg(any(feature = "cxx-api", test))]
     #[allow(dead_code)]
-    pub(crate) fn report_init_null_param(&mut self) -> c_long {
+    pub(crate) fn report_init_null_param(&mut self) -> i32 {
         crate::common::wels_trace::WelsLog(
             self.trace.m_sLogCtx,
             crate::common::wels_trace::WELS_LOG_ERROR,
             "CWelsDecoder::Initialize(), invalid input argument.",
         );
-        CM_INIT_PARA_ERROR as c_long
+        CM_INIT_PARA_ERROR
     }
 
     /// # Safety
@@ -961,9 +961,9 @@ impl Decoder {
     /// `pOption` must be null or point at a readable, aligned object of the type
     /// `eOptionId` names, for the duration of this call (or for the decoder's lifetime
     /// in the case of `DECODER_OPTION_TRACE_CALLBACK_CONTEXT`).
-    #[cfg(any(feature = "c-api", feature = "cxx-api", test))]
+    #[cfg(any(feature = "cxx-api", test))]
     #[allow(unsafe_code, dead_code)]
-    pub(crate) unsafe fn set_option_raw(&mut self, eOptionId: i32, pOption: *mut c_void) -> c_long {
+    pub(crate) unsafe fn set_option_raw(&mut self, eOptionId: i32, pOption: *mut c_void) -> i32 {
         // Upstream: `welsDecoderExt.cpp`. Nine arms, and two head clauses:
         //
         //   1. `NUM_OF_THREADS` first, and it succeeds whether or not the decoder
@@ -974,7 +974,7 @@ impl Decoder {
         if opt == Some(DECODER_OPTION::DECODER_OPTION_NUM_OF_THREADS) {
             // Single-threaded here, so the count clamps to 0.
             // Success on any input, including a null.
-            return CM_RESULT_SUCCESS as c_long;
+            return CM_RESULT_SUCCESS;
         }
         let ctx_needed = !matches!(
             opt,
@@ -985,10 +985,10 @@ impl Decoder {
             )
         );
         if ctx_needed && !self.has_ctx() {
-            return DECODING_STATE::dsInitialOptExpected.0 as c_long;
+            return DECODING_STATE::dsInitialOptExpected.0;
         }
         let Some(eOptionId) = opt else {
-            return CM_INIT_PARA_ERROR as c_long;
+            return CM_INIT_PARA_ERROR;
         };
 
         match eOptionId {
@@ -998,14 +998,14 @@ impl Decoder {
             // trailing `cmInitParaError`.
             DECODER_OPTION::DECODER_OPTION_END_OF_STREAM => {
                 if pOption.is_null() {
-                    return CM_INIT_PARA_ERROR as c_long;
+                    return CM_INIT_PARA_ERROR;
                 }
                 self.set_end_of_stream(unsafe { pOption.cast::<i32>().read() } != 0);
-                CM_RESULT_SUCCESS as c_long
+                CM_RESULT_SUCCESS
             }
             DECODER_OPTION::DECODER_OPTION_ERROR_CON_IDC => {
                 if pOption.is_null() {
-                    return CM_INIT_PARA_ERROR as c_long;
+                    return CM_INIT_PARA_ERROR;
                 }
                 // The blob is an `int`, run through
                 // `WELS_CLIP3 (iVal, ERROR_CON_DISABLE, …FREEZE_RES_CHANGE)`
@@ -1023,7 +1023,7 @@ impl Decoder {
             | DECODER_OPTION::DECODER_OPTION_TRACE_CALLBACK
             | DECODER_OPTION::DECODER_OPTION_TRACE_CALLBACK_CONTEXT => {
                 if pOption.is_null() {
-                    return CM_INIT_PARA_ERROR as c_long;
+                    return CM_INIT_PARA_ERROR;
                 }
                 match eOptionId {
                     DECODER_OPTION::DECODER_OPTION_TRACE_LEVEL => {
@@ -1038,24 +1038,24 @@ impl Decoder {
                         self.set_trace_callback_context(pOption.cast::<*mut c_void>().read());
                     },
                 }
-                CM_RESULT_SUCCESS as c_long
+                CM_RESULT_SUCCESS
             }
             // Get-only options in `welsDecoderExt.cpp`; setting them returns `cmInitParaError`.
             DECODER_OPTION::DECODER_OPTION_GET_STATISTICS
-            | DECODER_OPTION::DECODER_OPTION_GET_SAR_INFO => CM_INIT_PARA_ERROR as c_long,
+            | DECODER_OPTION::DECODER_OPTION_GET_SAR_INFO => CM_INIT_PARA_ERROR,
             // A null `pOption` is `cmInitParaError`.
             DECODER_OPTION::DECODER_OPTION_STATISTICS_LOG_INTERVAL => {
                 if pOption.is_null() {
-                    return CM_INIT_PARA_ERROR as c_long;
+                    return CM_INIT_PARA_ERROR;
                 }
                 if self.set_statistics_log_interval(unsafe { pOption.cast::<u32>().read() }) {
-                    CM_RESULT_SUCCESS as c_long
+                    CM_RESULT_SUCCESS
                 } else {
-                    DECODING_STATE::dsInitialOptExpected.0 as c_long
+                    DECODING_STATE::dsInitialOptExpected.0
                 }
             }
             // `:583` — an id with no arm is an error.
-            _ => CM_INIT_PARA_ERROR as c_long,
+            _ => CM_INIT_PARA_ERROR,
         }
     }
 
@@ -1065,9 +1065,9 @@ impl Decoder {
     ///
     /// `pOption` must be null or point at a writable, aligned object of the type
     /// `eOptionId` names, for the duration of this call.
-    #[cfg(any(feature = "c-api", feature = "cxx-api", test))]
+    #[cfg(any(feature = "cxx-api", test))]
     #[allow(unsafe_code, dead_code)]
-    pub(crate) unsafe fn get_option_raw(&self, eOptionId: i32, pOption: *mut c_void) -> c_long {
+    pub(crate) unsafe fn get_option_raw(&self, eOptionId: i32, pOption: *mut c_void) -> i32 {
         // Upstream: `welsDecoderExt.cpp`. Three head clauses, in this order:
         //
         //   1. `NUM_OF_THREADS` is answered before the context is looked at —
@@ -1081,21 +1081,21 @@ impl Decoder {
         let opt = DECODER_OPTION::from_raw(eOptionId);
         if opt == Some(DECODER_OPTION::DECODER_OPTION_NUM_OF_THREADS) {
             if pOption.is_null() {
-                return CM_INIT_PARA_ERROR as c_long;
+                return CM_INIT_PARA_ERROR;
             }
             // `m_iThreadCount`: single-threaded, and `SetOption`'s arm clamps
             // every request to it.
             unsafe { pOption.cast::<i32>().write(0) };
-            return CM_RESULT_SUCCESS as c_long;
+            return CM_RESULT_SUCCESS;
         }
         if !self.has_ctx() {
-            return CM_INIT_EXPECTED as c_long;
+            return CM_INIT_EXPECTED;
         }
         if pOption.is_null() {
-            return CM_INIT_PARA_ERROR as c_long;
+            return CM_INIT_PARA_ERROR;
         }
         let Some(eOptionId) = opt else {
-            return CM_INIT_PARA_ERROR as c_long;
+            return CM_INIT_PARA_ERROR;
         };
 
         // Past the head clauses every arm below has a context, so each accessor's
@@ -1103,10 +1103,10 @@ impl Decoder {
         macro_rules! write_i32 {
             ($v:expr) => {{
                 let Some(v) = $v else {
-                    return CM_INIT_EXPECTED as c_long;
+                    return CM_INIT_EXPECTED;
                 };
                 unsafe { pOption.cast::<i32>().write(v) };
-                return CM_RESULT_SUCCESS as c_long;
+                return CM_RESULT_SUCCESS;
             }};
         }
 
@@ -1138,51 +1138,51 @@ impl Decoder {
             // Option GET_STATISTICS. Upstream: `welsDecoderExt.cpp`.
             DECODER_OPTION::DECODER_OPTION_GET_STATISTICS => {
                 let Some(stats) = self.statistics() else {
-                    return CM_INIT_EXPECTED as c_long;
+                    return CM_INIT_EXPECTED;
                 };
                 unsafe { pOption.cast::<SDecoderStatistics>().write(stats) };
-                CM_RESULT_SUCCESS as c_long
+                CM_RESULT_SUCCESS
             }
             // An `unsigned int` on this id, in both directions.
             DECODER_OPTION::DECODER_OPTION_STATISTICS_LOG_INTERVAL => {
                 let Some(v) = self.statistics_log_interval() else {
-                    return CM_INIT_EXPECTED as c_long;
+                    return CM_INIT_EXPECTED;
                 };
                 unsafe { pOption.cast::<u32>().write(v) };
-                CM_RESULT_SUCCESS as c_long
+                CM_RESULT_SUCCESS
             }
             // `:664-672`. The caller's struct is zeroed before the SPS check, so
             // a refusal still leaves zeros rather than the caller's stack.
             DECODER_OPTION::DECODER_OPTION_GET_SAR_INFO => {
                 unsafe { pOption.cast::<SVuiSarInfo>().write(SVuiSarInfo::default()) };
                 let Some(sar) = self.sar_info() else {
-                    return CM_INIT_EXPECTED as c_long;
+                    return CM_INIT_EXPECTED;
                 };
                 let Some(sar) = sar else {
-                    return CM_INIT_EXPECTED as c_long;
+                    return CM_INIT_EXPECTED;
                 };
                 unsafe { pOption.cast::<SVuiSarInfo>().write(sar) };
-                CM_RESULT_SUCCESS as c_long
+                CM_RESULT_SUCCESS
             }
             DECODER_OPTION::DECODER_OPTION_PROFILE => {
                 let Some(v) = self.active_sps_profile() else {
-                    return CM_INIT_EXPECTED as c_long;
+                    return CM_INIT_EXPECTED;
                 };
                 write_i32!(v)
             }
             DECODER_OPTION::DECODER_OPTION_LEVEL => {
                 let Some(v) = self.active_sps_level() else {
-                    return CM_INIT_EXPECTED as c_long;
+                    return CM_INIT_EXPECTED;
                 };
                 write_i32!(v)
             }
             DECODER_OPTION::DECODER_OPTION_NUM_OF_FRAMES_REMAINING_IN_BUFFER => {
                 // `:688-694`. The count is the context's own.
                 unsafe { pOption.cast::<i32>().write(self.frames_remaining()) };
-                CM_RESULT_SUCCESS as c_long
+                CM_RESULT_SUCCESS
             }
             // `:696` — an id with no arm is an error, not a silent success.
-            _ => CM_INIT_PARA_ERROR as c_long,
+            _ => CM_INIT_PARA_ERROR,
         }
     }
 
@@ -1624,7 +1624,7 @@ mod tests {
         let mut dec = Decoder::new();
         let mut param = SDecodingParam::default();
         param.uiTargetDqLayer = u8::MAX;
-        assert_eq!(dec.initialize(&param), CM_RESULT_SUCCESS as c_long);
+        assert_eq!(dec.initialize(&param), CM_RESULT_SUCCESS);
 
         let (id0, id1) = {
             let ctx = dec.ctx.as_deref_mut().expect("initialized context");

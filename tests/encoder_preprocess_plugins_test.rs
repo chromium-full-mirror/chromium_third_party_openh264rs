@@ -429,7 +429,7 @@ pub(crate) fn source_larger_than_max_mbs_per_frame() {
     dec_param.eEcActiveIdc = ERROR_CON_IDC::ERROR_CON_SLICE_COPY;
     dec_param.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_TYPE::VIDEO_BITSTREAM_AVC;
     let rv = dec.initialize(&dec_param);
-    assert_eq!(rv, CM_RESULT_SUCCESS as std::ffi::c_long);
+    assert_eq!(rv, CM_RESULT_SUCCESS);
 
     let mut dst_buf_info = SBufferInfo::default();
     let rv = dec.decode(Some(&bs), &mut dst_buf_info);

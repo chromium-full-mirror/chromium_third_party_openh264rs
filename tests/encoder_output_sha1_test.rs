@@ -20,25 +20,14 @@ mod common;
 use common::Sha1Hasher;
 use common::frame_gen::{fill_camera_frame, fill_screen_frame};
 use openh264rs::api::codec_api::{
-    ECOMPLEXITY_MODE::*, EProfileIdc::*, EUsageType::*, EVideoFormatType::*, EVideoFrameType::*,
-    RC_MODES::*, SliceModeEnum::*, *,
+    ECOMPLEXITY_MODE::*, EProfileIdc::*, EUsageType::*, EVideoFrameType::*, RC_MODES::*,
+    SliceModeEnum::*, *,
 };
 use std::collections::HashMap;
-#[cfg(feature = "c-api")]
-use std::ffi::{CString, c_char, c_int, c_void};
+#[cfg(all(unix, not(is_gtest_unittests)))]
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-
-#[cfg(feature = "c-api")]
-type CreateEncoderFn = unsafe extern "C" fn(pp_encoder: *mut *mut ISVCEncoder) -> i32;
-#[cfg(feature = "c-api")]
-type DestroyEncoderFn = unsafe extern "C" fn(p_encoder: *mut ISVCEncoder);
-
-#[cfg(feature = "c-api")]
-struct EncoderFactory {
-    create: CreateEncoderFn,
-    destroy: DestroyEncoderFn,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InitStyle {
@@ -126,7 +115,7 @@ impl EncodeCase {
 
 macro_rules! encoder_sha1_cases {
     ($( $name:ident => $case:expr ),* $(,)?) => {
-        #[cfg(feature = "c-api")]
+        #[cfg(all(unix, not(is_gtest_unittests)))]
         fn test_cases() -> Vec<EncodeCase> {
             vec![
                 $(
@@ -440,8 +429,7 @@ fn build_ext_param_for_case(mut param: SEncParamExt, c: &EncodeCase) -> SEncPara
                 if !c.raster_mb_counts.is_empty() {
                     param.sSpatialLayers[i].sSliceArgument.uiSliceNum =
                         c.raster_mb_counts.len() as u32;
-                    param.sSpatialLayers[i].sSliceArgument.uiSliceMbNum
-                        [..c.raster_mb_counts.len()]
+                    param.sSpatialLayers[i].sSliceArgument.uiSliceMbNum[..c.raster_mb_counts.len()]
                         .copy_from_slice(c.raster_mb_counts);
                 }
                 if let Some(t) = c.threads {
@@ -492,8 +480,7 @@ fn build_ext_param_for_case(mut param: SEncParamExt, c: &EncodeCase) -> SEncPara
                 if !c.raster_mb_counts.is_empty() {
                     param.sSpatialLayers[i].sSliceArgument.uiSliceNum =
                         c.raster_mb_counts.len() as u32;
-                    param.sSpatialLayers[i].sSliceArgument.uiSliceMbNum
-                        [..c.raster_mb_counts.len()]
+                    param.sSpatialLayers[i].sSliceArgument.uiSliceMbNum[..c.raster_mb_counts.len()]
                         .copy_from_slice(c.raster_mb_counts);
                     param.bUseLoadBalancing = false;
                 }
@@ -604,7 +591,7 @@ fn compute_rust_case_sha1_with_decode(c: &EncodeCase, verify_decode: bool) -> St
         };
         assert_eq!(
             d.initialize(&dp),
-            CM_RESULT_SUCCESS as std::ffi::c_long,
+            CM_RESULT_SUCCESS,
             "Decoder init failed for {}",
             c.name
         );
@@ -650,7 +637,11 @@ fn compute_rust_case_sha1_with_decode(c: &EncodeCase, verify_decode: bool) -> St
                     "Decode failed on frame {f} for {}",
                     c.name
                 );
-                assert_eq!(dec_info.iBufferStatus, 1, "No output frame {f} for {}", c.name);
+                assert_eq!(
+                    dec_info.iBufferStatus, 1,
+                    "No output frame {f} for {}",
+                    c.name
+                );
                 assert_eq!(dec_info.UsrData.sSystemBuffer.iWidth, c.w);
                 assert_eq!(dec_info.UsrData.sSystemBuffer.iHeight, c.h);
             }
@@ -658,7 +649,7 @@ fn compute_rust_case_sha1_with_decode(c: &EncodeCase, verify_decode: bool) -> St
     }
 
     if let Some(mut d) = dec {
-        assert_eq!(d.uninitialize(), CM_RESULT_SUCCESS as std::ffi::c_long);
+        assert_eq!(d.uninitialize(), CM_RESULT_SUCCESS);
     }
     enc.uninitialize();
     hasher.digest()
@@ -692,8 +683,8 @@ fn run_single_case(c: &EncodeCase) {
     }
 }
 
-#[cfg(feature = "c-api")]
-unsafe fn init_encoder_for_case(enc: *mut ISVCEncoder, c: &EncodeCase) -> i32 {
+#[cfg(all(unix, not(is_gtest_unittests)))]
+fn init_encoder_for_case(enc: &mut common::cpp_dlopen::CppEncoder<'_>, c: &EncodeCase) -> i32 {
     if is_base_init_case(c) {
         let mut param = SEncParamBase::default();
         param.iUsageType = c.usage;
@@ -701,74 +692,72 @@ unsafe fn init_encoder_for_case(enc: *mut ISVCEncoder, c: &EncodeCase) -> i32 {
         param.iPicWidth = c.w;
         param.iPicHeight = c.h;
         param.iTargetBitrate = c.bitrate;
-        unsafe { ISVCEncoder::Initialize(enc, &param) }
+        enc.initialize(&param)
     } else {
         let mut param = SEncParamExt::default();
-        assert_eq!(
-            unsafe { ISVCEncoder::GetDefaultParams(enc, &mut param) },
-            CM_RESULT_SUCCESS
-        );
+        assert_eq!(enc.get_default_params(&mut param), CM_RESULT_SUCCESS);
         let param = build_ext_param_for_case(param, c);
-        unsafe { ISVCEncoder::InitializeExt(enc, &param) }
+        enc.initialize_ext(&param)
     }
 }
 
-#[cfg(feature = "c-api")]
-fn compute_case_sha1(factory: &EncoderFactory, c: &EncodeCase) -> String {
-    unsafe {
-        let mut enc: *mut ISVCEncoder = std::ptr::null_mut();
-        assert_eq!((factory.create)(&mut enc), CM_RESULT_SUCCESS);
-        assert!(!enc.is_null());
+#[cfg(all(unix, not(is_gtest_unittests)))]
+fn compute_case_sha1(cpp_lib: &common::cpp_dlopen::CppEncoderLib, c: &EncodeCase) -> String {
+    let mut enc = cpp_lib.create_encoder();
 
-        let mut trace_level: u32 = 1; // WELS_LOG_ERROR
-        ISVCEncoder::SetOption(
-            enc,
+    let mut trace_level: u32 = 1; // WELS_LOG_ERROR
+    unsafe {
+        enc.set_option(
             ENCODER_OPTION::ENCODER_OPTION_TRACE_LEVEL,
             (&raw mut trace_level).cast::<c_void>(),
         );
+    }
 
-        assert_eq!(
-            init_encoder_for_case(enc, c),
-            CM_RESULT_SUCCESS,
-            "Initialize failed for {}",
-            c.name
-        );
+    assert_eq!(
+        init_encoder_for_case(&mut enc, c),
+        CM_RESULT_SUCCESS,
+        "Initialize failed for {}",
+        c.name
+    );
 
-        let (w, h) = (c.w as usize, c.h as usize);
-        let luma = w * h;
-        let mut buf = vec![0u8; luma * 3 / 2];
+    let (w, h) = (c.w as usize, c.h as usize);
+    let luma = w * h;
+    let mut buf = vec![0u8; luma * 3 / 2];
 
-        let mut pic = SSourcePicture::default();
-        pic.iPicWidth = c.w;
-        pic.iPicHeight = c.h;
-        pic.iColorFormat = videoFormatI420 as i32;
-        pic.iStride[0] = c.w;
-        pic.iStride[1] = c.w >> 1;
-        pic.iStride[2] = c.w >> 1;
+    let mut pic = SSourcePicture::default();
+    pic.iPicWidth = c.w;
+    pic.iPicHeight = c.h;
+    pic.iColorFormat = EVideoFormatType::videoFormatI420 as i32;
+    pic.iStride[0] = c.w;
+    pic.iStride[1] = c.w >> 1;
+    pic.iStride[2] = c.w >> 1;
+    unsafe {
         pic.pData[0] = buf.as_mut_ptr();
         pic.pData[1] = buf.as_mut_ptr().add(luma);
         pic.pData[2] = buf.as_mut_ptr().add(luma + (luma >> 2));
+    }
 
-        let mut hasher = Sha1Hasher::new();
-        for f in 0..c.frames {
-            if c.use_screen_gen {
-                fill_screen_frame(&mut buf, w, h, f);
-            } else {
-                fill_camera_frame(&mut buf, w, h, f);
-            }
-            if c.init_style == InitStyle::Ext {
-                pic.uiTimeStamp = (f as f32 * 1000.0 / c.fps) as i64;
-            }
+    let mut hasher = Sha1Hasher::new();
+    for f in 0..c.frames {
+        if c.use_screen_gen {
+            fill_screen_frame(&mut buf, w, h, f);
+        } else {
+            fill_camera_frame(&mut buf, w, h, f);
+        }
+        if c.init_style == InitStyle::Ext {
+            pic.uiTimeStamp = (f as f32 * 1000.0 / c.fps) as i64;
+        }
 
-            let mut info = SFrameBSInfo::default();
-            let rv = ISVCEncoder::EncodeFrame(enc, &pic, &mut info);
-            assert_eq!(rv, CM_RESULT_SUCCESS, "EncodeFrame failed for {}", c.name);
-            if info.eFrameType != videoFrameTypeSkip {
-                for layer in info.layers() {
-                    if layer.iNalCount > 0
-                        && !layer.nal_lengths_ptr().is_null()
-                        && !layer.bs_buf_ptr().is_null()
-                    {
+        let mut info = SFrameBSInfo::default();
+        let rv = unsafe { enc.encode_frame(&pic, &mut info) };
+        assert_eq!(rv, CM_RESULT_SUCCESS, "EncodeFrame failed for {}", c.name);
+        if info.eFrameType != videoFrameTypeSkip {
+            for layer in info.layers() {
+                if layer.iNalCount > 0
+                    && !layer.nal_lengths_ptr().is_null()
+                    && !layer.bs_buf_ptr().is_null()
+                {
+                    unsafe {
                         let nal_lens = std::slice::from_raw_parts(
                             layer.nal_lengths_ptr(),
                             layer.iNalCount as usize,
@@ -780,26 +769,13 @@ fn compute_case_sha1(factory: &EncoderFactory, c: &EncodeCase) -> String {
                 }
             }
         }
-
-        ISVCEncoder::Uninitialize(enc);
-        (factory.destroy)(enc);
-        hasher.digest()
     }
+
+    enc.uninitialize();
+    hasher.digest()
 }
 
-#[cfg(feature = "c-api")]
-unsafe extern "C" {
-    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
-    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    fn dlclose(handle: *mut c_void) -> c_int;
-}
-
-#[cfg(feature = "c-api")]
-const RTLD_NOW: c_int = 2;
-#[cfg(feature = "c-api")]
-const RTLD_DEEPBIND: c_int = 8;
-
-#[cfg(feature = "c-api")]
+#[cfg(all(unix, not(is_gtest_unittests)))]
 fn locate_cpp_openh264_so() -> PathBuf {
     if let Some(p) = std::env::var_os("OPENH264_CPP_LIB") {
         return PathBuf::from(p);
@@ -808,7 +784,7 @@ fn locate_cpp_openh264_so() -> PathBuf {
     manifest_dir.join("../openh264/libopenh264.so")
 }
 
-#[cfg(feature = "c-api")]
+#[cfg(all(unix, not(is_gtest_unittests)))]
 fn update_sha1_file(path: &Path, new_hashes: &HashMap<String, String>) {
     let original = std::fs::read_to_string(path).expect("read SHA-1 file");
     let mut updated = String::with_capacity(original.len());
@@ -850,10 +826,10 @@ fn update_sha1_file(path: &Path, new_hashes: &HashMap<String, String>) {
     std::fs::write(path, updated).expect("write updated SHA-1 file");
 }
 
-/// Invoked by `./tools/update_encoder_sha1.sh`: loads C++ `libopenh264.so` via `dlopen`
-/// (`RTLD_NOW | RTLD_DEEPBIND`), computes SHA-1 digests for all cases in [`test_cases`]
-/// using ONLY the C++ encoder, and writes them to `tests/encoder_output_sha1.txt`.
-#[cfg(feature = "c-api")]
+/// Invoked by `./tools/update_encoder_sha1.sh`: loads C++ `libopenh264.so` via `dlopen`,
+/// computes SHA-1 digests for all cases in [`test_cases`] using ONLY the C++ encoder,
+/// and writes them to `tests/encoder_output_sha1.txt`.
+#[cfg(all(unix, not(is_gtest_unittests)))]
 #[test]
 #[ignore = "invoked by ./tools/update_encoder_sha1.sh to update tests/encoder_output_sha1.txt"]
 fn regenerate_sha1_from_cpp_openh264() {
@@ -865,31 +841,7 @@ fn regenerate_sha1_from_cpp_openh264() {
         so_path.display()
     );
 
-    let c_path = CString::new(so_path.to_str().unwrap()).unwrap();
-    let handle = unsafe { dlopen(c_path.as_ptr(), RTLD_NOW | RTLD_DEEPBIND) };
-    assert!(!handle.is_null(), "dlopen failed for {}", so_path.display());
-
-    let create_sym = CString::new("WelsCreateSVCEncoder").unwrap();
-    let destroy_sym = CString::new("WelsDestroySVCEncoder").unwrap();
-    let create_ptr = unsafe { dlsym(handle, create_sym.as_ptr()) };
-    let destroy_ptr = unsafe { dlsym(handle, destroy_sym.as_ptr()) };
-    assert!(!create_ptr.is_null(), "dlsym(WelsCreateSVCEncoder) failed");
-    assert!(
-        !destroy_ptr.is_null(),
-        "dlsym(WelsDestroySVCEncoder) failed"
-    );
-
-    assert_ne!(
-        create_ptr as usize, WelsCreateSVCEncoder as *const () as usize,
-        "dlsym returned Rust WelsCreateSVCEncoder instead of C++ libopenh264.so"
-    );
-
-    let cpp_factory = unsafe {
-        EncoderFactory {
-            create: std::mem::transmute::<*mut c_void, CreateEncoderFn>(create_ptr),
-            destroy: std::mem::transmute::<*mut c_void, DestroyEncoderFn>(destroy_ptr),
-        }
-    };
+    let cpp_lib = common::cpp_dlopen::CppEncoderLib::load(&so_path);
 
     let path = sha1_file_path();
     let cases = test_cases();
@@ -904,14 +856,10 @@ fn regenerate_sha1_from_cpp_openh264() {
             );
             new_hashes.insert(c.name.to_string(), rust_sha1);
         } else {
-            let cpp_sha1 = compute_case_sha1(&cpp_factory, c);
+            let cpp_sha1 = compute_case_sha1(&cpp_lib, c);
             println!("{:<32} C++ SHA-1 = {}", c.name, cpp_sha1);
             new_hashes.insert(c.name.to_string(), cpp_sha1);
         }
-    }
-
-    unsafe {
-        dlclose(handle);
     }
 
     update_sha1_file(&path, &new_hashes);

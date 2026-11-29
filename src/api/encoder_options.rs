@@ -32,25 +32,25 @@
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 #![deny(unsafe_code)]
 
-#[cfg(any(feature = "c-api", feature = "cxx-api", test))]
+#[cfg(any(feature = "cxx-api", test))]
 use std::ffi::c_void;
-#[cfg(any(feature = "c-api", feature = "cxx-api", test))]
+#[cfg(any(feature = "cxx-api", test))]
 use std::ptr;
 
 use crate::api::codec_api::EParameterSetStrategy::*;
 use crate::api::codec_api::LAYER_NUM::*;
 use crate::api::codec_api::RC_MODES::*;
-#[cfg(any(feature = "c-api", feature = "cxx-api", test))]
+#[cfg(any(feature = "cxx-api", test))]
 use crate::api::codec_api::TraceUserCtx;
 use crate::api::codec_api::{
     EComplexityMode, EParameterSetStrategy, EVideoFormatType, LAYER_NUM, RC_MODES, SBitrateInfo,
     SEncParamBase, SEncParamExt,
 };
-#[cfg(any(feature = "c-api", feature = "cxx-api", test))]
+#[cfg(any(feature = "cxx-api", test))]
 use crate::api::codec_api::{ELevelIdc, EProfileIdc, EncoderOption};
-#[cfg(any(feature = "c-api", feature = "cxx-api", test))]
+#[cfg(any(feature = "cxx-api", test))]
 use crate::api::types::{read_sanitized_enc_param_base, read_sanitized_enc_param_ext};
-#[cfg(any(feature = "c-api", feature = "cxx-api", test))]
+#[cfg(any(feature = "cxx-api", test))]
 use crate::common::wels_trace::WelsTraceCallback;
 use crate::common::wels_trace::{WELS_LOG_INFO, WelsLog};
 use crate::encoder::encoder_context::sWelsEncCtx;
@@ -59,7 +59,7 @@ use crate::encoder::rc::WelsRcInitFuncPointers;
 use crate::encoder::ref_list_mgr_svc::{
     FilterLTRMarkingFeedback, FilterLTRRecoveryRequest, SLTRMarkingFeedback, SLTRRecoverRequest,
 };
-#[cfg(any(feature = "c-api", feature = "cxx-api", test))]
+#[cfg(any(feature = "cxx-api", test))]
 use crate::encoder::wels_encoder_ext::rc_mode_from_raw;
 use crate::encoder::wels_encoder_ext::{
     CWelsH264SVCEncoder, CheckLevelSetting, CheckProfileSetting, CheckReferenceNumSetting,
@@ -490,9 +490,9 @@ impl CWelsH264SVCEncoder {
         cmResultSuccess
     }
 
-    #[cfg(any(feature = "c-api", feature = "cxx-api", test))]
+    #[cfg(any(feature = "cxx-api", test))]
     #[allow(unsafe_code, dead_code)]
-    /// Raw C-ABI entry point that accepts an untrusted `i32` option id.
+    /// Raw FFI entry point that accepts an untrusted `i32` option id.
     pub(crate) unsafe fn SetOptionRaw(&mut self, eOptionId: i32, pOption: *mut c_void) -> i32 {
         if pOption.is_null() {
             return cmInitParaError;
@@ -516,9 +516,9 @@ impl CWelsH264SVCEncoder {
         unsafe { self.SetOption(opt, pOption) }
     }
 
-    #[cfg(any(feature = "c-api", feature = "cxx-api", test))]
+    #[cfg(any(feature = "cxx-api", test))]
     #[allow(unsafe_code, dead_code)]
-    /// Raw C-ABI entry point that accepts an untrusted `i32` option id.
+    /// Raw FFI entry point that accepts an untrusted `i32` option id.
     pub(crate) unsafe fn GetOptionRaw(&mut self, eOptionId: i32, pOption: *mut c_void) -> i32 {
         if pOption.is_null() {
             return cmInitParaError;
@@ -532,7 +532,7 @@ impl CWelsH264SVCEncoder {
         unsafe { self.GetOption(opt, pOption) }
     }
 
-    #[cfg(any(feature = "c-api", feature = "cxx-api", test))]
+    #[cfg(any(feature = "cxx-api", test))]
     #[allow(unsafe_code, dead_code)]
     /// # Safety
     ///
@@ -744,7 +744,7 @@ impl CWelsH264SVCEncoder {
         0
     }
 
-    #[cfg(any(feature = "c-api", feature = "cxx-api", test))]
+    #[cfg(any(feature = "cxx-api", test))]
     #[allow(unsafe_code, dead_code)]
     /// # Safety
     ///

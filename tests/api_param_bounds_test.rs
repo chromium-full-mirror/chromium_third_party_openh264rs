@@ -6,7 +6,6 @@
 //! C++: `test/api/encoder_test.cpp`, `test/api/decode_api_test.cpp`.
 
 use openh264rs::api::codec_api::*;
-use std::ffi::c_long;
 
 #[test]
 pub(crate) fn test_encoder_invalid_resolution_rejected() {
@@ -143,7 +142,7 @@ pub(crate) fn test_decoder_get_set_options_vcl_nal_framenum_idr_isref() {
     let mut dec_param = SDecodingParam::default();
     dec_param.uiTargetDqLayer = u8::MAX;
     let init_ret = dec.initialize(&dec_param);
-    assert_eq!(init_ret, CM_RESULT_SUCCESS as c_long);
+    assert_eq!(init_ret, CM_RESULT_SUCCESS);
 
     assert!(dec.feedback_vcl_nal().is_some());
     assert!(dec.frame_num().is_some());

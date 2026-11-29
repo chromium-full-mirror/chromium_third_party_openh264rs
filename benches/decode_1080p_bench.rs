@@ -2,16 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE_CHROMIUM file.
 
-//! 1080p decode throughput: native C++ OpenH264 (`libopenh264.dylib`) vs. the
-//! Rust port, both fed byte-identical Annex-B streams produced by ffmpeg.
+//! 1080p decode throughput for the Rust port, fed Annex-B streams produced by ffmpeg.
 //!
-//! Each stream is decoded twice per implementation: a verification pass that
-//! SHA-1s every output plane and counts frames, then a timed pass. A comparison
-//! is reported only once both sides agree on the frame count and the hash, since
-//! a decode error drops frames silently and would read as a speedup.
-//!
-//! Both sides run the same loop over the same NAL units, one unit per
-//! `DecodeFrame2` call.
+//! Each stream is decoded twice: a verification pass that SHA-1s every output plane and
+//! counts frames, then timed passes on fresh decoders.
 //!
 //! Environment knobs: `FFMPEG` (path to the binary), `BENCH_FRAMES` (default
 //! 60), `BENCH_ITERS` (timed passes per stream, default 3), `BENCH_PATTERN`
@@ -21,11 +15,9 @@
 
 use openh264rs::api::codec_api::*;
 use openh264rs::split_annexb_units;
-use std::ffi::c_void;
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::ptr;
 use std::time::{Duration, Instant};
 
 #[path = "../tests/common/mod.rs"]
@@ -180,20 +172,6 @@ fn ensure_stream(
 // The decoder under test
 // ---------------------------------------------------------------------------
 
-/// The slice of `ISVCDecoder` the benchmark drives, shared by both implementations.
-trait Decoder {
-    unsafe fn decode(
-        &mut self,
-        src: *const u8,
-        len: i32,
-        dst: *mut *mut u8,
-        info: *mut SBufferInfo,
-    ) -> i32;
-    unsafe fn flush(&mut self, dst: *mut *mut u8, info: *mut SBufferInfo) -> i32;
-    unsafe fn signal_end_of_stream(&mut self);
-    unsafe fn frames_remaining(&mut self) -> i32;
-}
-
 fn decoding_param() -> SDecodingParam {
     let mut param = SDecodingParam::default();
     param.uiTargetDqLayer = u8::MAX;
@@ -202,105 +180,28 @@ fn decoding_param() -> SDecodingParam {
     param
 }
 
-struct RustDecoder {
-    dec: *mut ISVCDecoder,
-}
-
-impl RustDecoder {
-    fn new() -> Self {
-        unsafe {
-            let mut dec: *mut ISVCDecoder = ptr::null_mut();
-            let ret = WelsCreateDecoder(&mut dec);
-            assert_eq!(
-                ret as i64, CM_RESULT_SUCCESS as i64,
-                "WelsCreateDecoder failed"
-            );
-            assert!(!dec.is_null());
-            let param = decoding_param();
-            let init = ISVCDecoder::Initialize(dec, &param);
-            assert_eq!(
-                init as i64, CM_RESULT_SUCCESS as i64,
-                "Rust decoder Initialize failed"
-            );
-            Self { dec }
-        }
-    }
-}
-
-impl Decoder for RustDecoder {
-    unsafe fn decode(
-        &mut self,
-        src: *const u8,
-        len: i32,
-        dst: *mut *mut u8,
-        info: *mut SBufferInfo,
-    ) -> i32 {
-        unsafe { ISVCDecoder::DecodeFrame2(self.dec, src, len, dst, info).0 }
-    }
-    unsafe fn flush(&mut self, dst: *mut *mut u8, info: *mut SBufferInfo) -> i32 {
-        unsafe { ISVCDecoder::FlushFrame(self.dec, dst, info).0 }
-    }
-    unsafe fn signal_end_of_stream(&mut self) {
-        unsafe {
-            let mut eos = 1i32;
-            ISVCDecoder::SetOption(
-                self.dec,
-                DECODER_OPTION::DECODER_OPTION_END_OF_STREAM,
-                &mut eos as *mut i32 as *mut c_void,
-            );
-        }
-    }
-    unsafe fn frames_remaining(&mut self) -> i32 {
-        unsafe {
-            let mut remaining = 0i32;
-            ISVCDecoder::GetOption(
-                self.dec,
-                DECODER_OPTION::DECODER_OPTION_NUM_OF_FRAMES_REMAINING_IN_BUFFER,
-                &mut remaining as *mut i32 as *mut c_void,
-            );
-            remaining
-        }
-    }
-}
-
-impl Drop for RustDecoder {
-    fn drop(&mut self) {
-        unsafe {
-            ISVCDecoder::Uninitialize(self.dec);
-            WelsDestroyDecoder(self.dec);
-        }
-    }
+fn new_rust_decoder() -> Decoder {
+    let mut dec = Decoder::new();
+    let param = decoding_param();
+    let init = dec.initialize(&param);
+    assert_eq!(init, CM_RESULT_SUCCESS, "Rust decoder initialize failed");
+    dec
 }
 
 // ---------------------------------------------------------------------------
 // The decode loop
 // ---------------------------------------------------------------------------
 
-const DS_ERROR_FREE: i32 = DECODING_STATE::dsErrorFree.0;
-
-fn hash_plane(
-    hasher: &mut Sha1Hasher,
-    plane: *const u8,
-    width: usize,
-    height: usize,
-    stride: usize,
-) {
-    if plane.is_null() || width == 0 || height == 0 || stride == 0 {
-        return;
+fn hash_frame(hasher: &mut Sha1Hasher, dec: &Decoder, info: &SBufferInfo) {
+    for row in info.y_rows(dec) {
+        hasher.update(row);
     }
-    unsafe {
-        for y in 0..height {
-            hasher.update(std::slice::from_raw_parts(plane.add(y * stride), width));
-        }
+    for row in info.u_rows(dec) {
+        hasher.update(row);
     }
-}
-
-fn hash_frame(hasher: &mut Sha1Hasher, dst: [*mut u8; 3], info: &SBufferInfo) {
-    let buf = info.UsrData.sSystemBuffer;
-    let (w, h) = (buf.iWidth as usize, buf.iHeight as usize);
-    hash_plane(hasher, dst[0], w, h, buf.iStride[0] as usize);
-    hash_plane(hasher, dst[1], w / 2, h / 2, buf.iStride[1] as usize);
-    hash_plane(hasher, dst[2], w / 2, h / 2, buf.iStride[1] as usize);
+    for row in info.v_rows(dec) {
+        hasher.update(row);
+    }
 }
 
 struct PassResult {
@@ -311,48 +212,40 @@ struct PassResult {
 
 /// Decodes every NAL unit and then drains the decoder. Hashing is off during timed
 /// passes: walking 3 MB of planes per frame costs more than decoding some of them.
-fn run_pass<D: Decoder>(dec: &mut D, units: &[&[u8]], verify: bool) -> PassResult {
+fn run_pass(dec: &mut Decoder, units: &[&[u8]], verify: bool) -> PassResult {
     let mut hasher = Sha1Hasher::new();
     let mut frames = 0usize;
 
     let start = Instant::now();
-    unsafe {
-        let mut consume = |dst: [*mut u8; 3], info: &SBufferInfo, state: i32| {
-            if state == DS_ERROR_FREE && info.iBufferStatus == 1 {
-                frames += 1;
-                if verify {
-                    hash_frame(&mut hasher, dst, info);
-                }
+    let mut consume = |dec: &Decoder, info: &SBufferInfo, state: DECODING_STATE| {
+        if state == DECODING_STATE::dsErrorFree && info.iBufferStatus == 1 {
+            frames += 1;
+            if verify {
+                hash_frame(&mut hasher, dec, info);
             }
-        };
-
-        for unit in units {
-            let mut dst: [*mut u8; 3] = [ptr::null_mut(); 3];
-            let mut info = SBufferInfo::default();
-            let state = dec.decode(
-                black_box(unit.as_ptr()),
-                black_box(unit.len() as i32),
-                dst.as_mut_ptr(),
-                &mut info,
-            );
-            consume(black_box(dst), black_box(&info), black_box(state));
         }
+    };
 
-        // Drain: flag EOS, pull the frame that flushes out, then flush the rest.
-        dec.signal_end_of_stream();
-        let mut dst: [*mut u8; 3] = [ptr::null_mut(); 3];
+    for unit in units {
         let mut info = SBufferInfo::default();
-        let state = dec.decode(ptr::null(), 0, dst.as_mut_ptr(), &mut info);
-        consume(dst, &info, state);
+        let state = dec.decode(black_box(Some(*unit)), black_box(&mut info));
+        consume(dec, black_box(&info), black_box(state));
+    }
 
-        for _ in 0..dec.frames_remaining() {
-            let mut dst: [*mut u8; 3] = [ptr::null_mut(); 3];
-            let mut info = SBufferInfo::default();
-            let state = dec.flush(dst.as_mut_ptr(), &mut info);
-            consume(dst, &info, state);
-        }
+    // Drain: flag EOS, pull the frame that flushes out, then flush the rest.
+    dec.set_end_of_stream(true);
+    let mut info = SBufferInfo::default();
+    let state = dec.decode(None, &mut info);
+    consume(dec, &info, state);
+
+    for _ in 0..dec.frames_remaining() {
+        let mut info = SBufferInfo::default();
+        let state = dec.flush(&mut info);
+        consume(dec, &info, state);
     }
     let elapsed = start.elapsed();
+
+    dec.uninitialize();
 
     PassResult {
         frames,
@@ -386,13 +279,13 @@ impl Measurement {
 /// on a fresh decoder every time and reports the best time.
 fn measure_stream(units: &[&[u8]], iters: usize) -> Measurement {
     let rust_verified = {
-        let mut dec = RustDecoder::new();
+        let mut dec = new_rust_decoder();
         run_pass(&mut dec, units, true)
     };
 
     let mut rust_best = Duration::MAX;
     for _ in 0..iters {
-        let mut dec = RustDecoder::new();
+        let mut dec = new_rust_decoder();
         let timed = run_pass(&mut dec, units, false);
         assert_eq!(
             timed.frames, rust_verified.frames,

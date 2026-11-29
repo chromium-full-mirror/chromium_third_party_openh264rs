@@ -16,8 +16,8 @@ pub(crate) fn test_multithread_decoder_initialization() {
     param.uiCpuLoad = 2; // Request 2 worker threads
 
     let init_ret = decoder.initialize(&param);
-    assert_eq!(init_ret, CM_RESULT_SUCCESS as std::ffi::c_long);
+    assert_eq!(init_ret, CM_RESULT_SUCCESS);
 
     let uninit_ret = decoder.uninitialize();
-    assert_eq!(uninit_ret, CM_RESULT_SUCCESS as std::ffi::c_long);
+    assert_eq!(uninit_ret, CM_RESULT_SUCCESS);
 }

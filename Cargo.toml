@@ -7,9 +7,8 @@ license = "BSD-3-Clause AND BSD-2-Clause"
 readme = "README.md"
 repository = "https://chromium.googlesource.com/chromium/third_party/openh264rs"
 
-# `rlib` is what the tests and benches link; `cdylib` is what a C consumer `dlopen`s,
-# exporting exactly upstream's seven symbols; `staticlib` is the same object set for a
-# consumer that links rather than loads.
+# `rlib` is what Rust callers, tests, and benches link; `cdylib` and `staticlib` are for
+# C++ consumers linking against the `cxx-api` bridge.
 [lib]
 crate-type = ["rlib", "cdylib", "staticlib"]
 
@@ -20,10 +19,7 @@ cxx = { version = "1.0", optional = true }
 cxx-build = { version = "1.0", optional = true }
 
 [features]
-default = ["c-api", "cxx-api"]
-# Raw C ABI vtables (`ISVCEncoderVtbl`, `ISVCDecoderVtbl`), thunks, and `#[no_mangle]`
-# exports (`WelsCreateSVCEncoder`, `WelsCreateDecoder`, etc.) matching `codec_api.h`.
-c-api = []
+default = ["cxx-api"]
 # Self-contained C++ bridge generated via `cxx` under `namespace openh264rs`.
 cxx-api = ["dep:cxx", "dep:cxx-build"]
 # The scalar build. The reference has no runtime way to turn its SIMD off, so this is
@@ -39,7 +35,6 @@ path = "tools/gen_sources_gni.rs"
 [[bench]]
 name = "encode_bench"
 harness = false
-required-features = ["c-api"]
 
 # Per-kernel scalar / intrinsics timing.
 [[bench]]
@@ -49,11 +44,6 @@ harness = false
 [[bench]]
 name = "decode_1080p_bench"
 harness = false
-required-features = ["c-api"]
-
-[[test]]
-name = "c_api_test"
-required-features = ["c-api"]
 
 # This is a DSP codec, and unoptimised it decodes like one: at Cargo's default
 # `opt-level = 0` a single 1280x720 CABAC conformance asset took 62s, and the large
