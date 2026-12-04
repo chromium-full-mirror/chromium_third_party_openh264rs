@@ -38,7 +38,7 @@
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 #![forbid(unsafe_code)]
 
-use crate::decoder::decoder_core::{ERR_INFO_INVALID_PARAM, ERR_INFO_OUT_OF_MEMORY, ERR_NONE};
+use crate::decoder::error_code::{ERR_INFO_INVALID_PARAM, ERR_INFO_OUT_OF_MEMORY, ERR_NONE};
 
 // ============================================================================
 // Constants & Geometry Macro Definitions
@@ -350,10 +350,11 @@ impl PicPool {
 
     /// Tells every picture which slot it is in.
     ///
-    /// Called once, from [`CreatePicBuff`], before the pool is reachable from anything
-    /// else. A picture never moves between slots, so this is the only assignment its
-    /// [`PicId`] ever gets, which is what makes slot equality an identity where
-    /// `iPicBuffIdx`, written at prefetch, is not.
+    /// Called from [`CreatePicBuff`] / [`PicPool::over`] and again after [`DecreasePicBuff`]
+    /// reorders or shrinks the pool (`IncreasePicBuff` stamps newly appended slots as it
+    /// initializes them). Keeping every picture's [`PicId`] in sync with its current slot
+    /// is what makes slot equality a reliable identity where `iPicBuffIdx`, written at
+    /// prefetch, is not.
     fn stamp_slots(&mut self) {
         let ids: Vec<PicId> = self.slots.ids().collect();
         for id in ids {
@@ -554,6 +555,7 @@ pub fn IncreasePicBuff(
     for i in (kiOldSize as usize)..pool.slots.len() {
         let id = pool.slots.id(i);
         if let Some(pic) = pool.slots.get_mut(id).as_deref_mut() {
+            pic.set_pic_id(id);
             pic.bUsedAsRef = false;
             pic.bIsLongRef = false;
             pic.iRefCount = 0;
@@ -581,6 +583,8 @@ pub fn IncreasePicBuff(
 /// * every picture's own `pRefPic` graph — cleared below;
 /// * the reordering buffers — [`ResetReorderingPictureBuffers`], called below;
 /// * `pDec` — the caller nulls it (`decoder.cpp:537`);
+/// * `last_output_pic` — cleared below so `Decoder::slice_yuv_planes` cannot dereference
+///   a dropped or shifted slot after a mid-call shrink;
 /// * `pECRefPic` — rebuilt from `pRefList` at each use (clearing all sixteen before
 ///   filling them), and `pRefList` is one of the three above.
 ///
@@ -611,6 +615,7 @@ pub fn DecreasePicBuff(
             false,
         );
     }
+    pCtx.last_output_pic = None;
 
     let old_size = kiOldSize as usize;
     let new_size = kiNewSize as usize;
@@ -642,11 +647,17 @@ pub fn DecreasePicBuff(
     // The pictures no new index names are dropped here.
     drop(pool.slots.reorder_and_shrink(&order));
     pool.cursor = cursor;
+    // Re-stamp slot identities after reorder/shrink so every surviving picture's
+    // `pic_id()` (and `iPicBuffIdx` when moved) matches its post-reorder slot.
+    pool.stamp_slots();
 
     // Every picture's reference graph is reset by initializing all slots to None.
     for id in pool.slots.ids().collect::<Vec<_>>() {
         if let Some(pic) = pool.slots.get_mut(id).as_deref_mut() {
             pic.pRefPic = [[None; 17]; LIST_A];
+            if prev_moved_to_front {
+                pic.iPicBuffIdx = id.index() as i32;
+            }
         }
     }
     ResetPoolPictureFlags(pool);
@@ -694,6 +705,7 @@ pub fn DestroyPicBuff(pCtx: &mut SWelsDecoderContext, pool: Option<Box<PicPool>>
         pPictInfoList,
         false,
     );
+    pCtx.last_output_pic = None;
 
     drop(pool);
 }
@@ -910,8 +922,6 @@ mod tests {
     /// two references.
     #[test]
     fn pooled_pictures_are_identified_by_slot_not_by_poc() {
-        use crate::decoder::picture::same_picture;
-
         let param = SDecodingParam::default();
         let mut ctx = SWelsDecoderContext::new_boxed();
         ctx.pParam = param;
@@ -929,24 +939,15 @@ mod tests {
 
             pool.slot_mut(id_a).unwrap().iFramePoc = 4;
             pool.slot_mut(id_b).unwrap().iFramePoc = 4; // duplicate POC, distinct slots
-            let (a, b) = (pool.slot(id_a), pool.slot(id_b));
-            assert!(!same_picture(a, b), "two slots are two references");
-            assert!(same_picture(a, a));
+            assert_ne!(id_a, id_b, "two slots are two distinct handles");
+            assert_ne!(
+                pool.slot(id_a).unwrap().pic_id(),
+                pool.slot(id_b).unwrap().pic_id()
+            );
 
-            // A picture outside the pool has no slot and is its own identity only.
-            let mut loose = SPicture::default();
-            let mut loose2 = SPicture::default();
-            loose.iFramePoc = 4;
-            loose2.iFramePoc = 4; // same POC as each other and as the pooled pair
-            let l: &SPicture = &loose;
-            let l2: &SPicture = &loose2;
-            assert_eq!(l.pic_id(), None);
-            assert!(same_picture(Some(l), Some(l)));
-            assert!(!same_picture(Some(l), Some(l2)), "and POC joins nothing");
-            assert!(!same_picture(Some(l), a));
-
-            assert!(same_picture(None, None));
-            assert!(!same_picture(None, a));
+            // A picture outside the pool has no slot.
+            let loose = SPicture::default();
+            assert_eq!(loose.pic_id(), None);
 
             DestroyPicBuff(&mut ctx, Some(pool));
         }
@@ -1015,16 +1016,18 @@ mod tests {
         assert_eq!(ret, ERR_NONE);
         assert_eq!(pool.capacity(), 5);
 
-        // Slot 0 must preserve its reference count and flags
+        // Slot 0 must preserve its reference count, flags, and PicId
         let pic0_after = pool.slot(id0).unwrap();
+        assert_eq!(pic0_after.pic_id(), Some(id0));
         assert_eq!(pic0_after.iRefCount, 2);
         assert!(pic0_after.bUsedAsRef);
         assert!(pic0_after.bIsLongRef);
         assert!(pic0_after.bIsComplete);
 
-        // Newly added slots (3 and 4) must be initialized with zero ref count and false flags
+        // Newly added slots (3 and 4) must be initialized with their PicId, zero ref count, and false flags
         let id3 = pool.id(3);
         let pic3 = pool.slot(id3).unwrap();
+        assert_eq!(pic3.pic_id(), Some(id3));
         assert_eq!(pic3.iRefCount, 0);
         assert!(!pic3.bUsedAsRef);
         assert!(!pic3.bIsLongRef);
@@ -1032,9 +1035,56 @@ mod tests {
 
         let id4 = pool.id(4);
         let pic4 = pool.slot(id4).unwrap();
+        assert_eq!(pic4.pic_id(), Some(id4));
         assert_eq!(pic4.iRefCount, 0);
         assert!(!pic4.bUsedAsRef);
         assert!(!pic4.bIsLongRef);
         assert!(!pic4.bIsComplete);
+    }
+
+    #[test]
+    fn test_decrease_pic_buff_restamps_pic_ids_and_buff_idx_on_reorder() {
+        let mut ctx = SWelsDecoderContext::new_boxed();
+        let mut pool = CreatePicBuff(false, 5, 64, 64).expect("pool");
+        let id4 = pool.id(4);
+        {
+            let pic4 = pool.slot_mut(id4).unwrap();
+            pic4.iFramePoc = 42;
+            pic4.iPicBuffIdx = 4;
+        }
+        ctx.pPicBuff = Some(pool);
+        ctx.pLastDecPicInfo.pPreviousDecodedPictureInDpb = Some(id4);
+        ctx.last_output_pic = Some(crate::decoder::decoder_context::OutputPicRef {
+            id: id4,
+            dst: [0; 3],
+            offsets: [0; 3],
+        });
+
+        // Shrink 5 -> 3: previous picture at slot 4 moves to slot 0, slots 0..2 shift to 1..3.
+        let ret = DecreasePicBuff(&mut ctx, 5, 64, 64, 3);
+        assert_eq!(ret, ERR_NONE);
+        assert!(
+            ctx.last_output_pic.is_none(),
+            "DecreasePicBuff must invalidate cached last_output_pic handles"
+        );
+
+        let pool = ctx.pPicBuff.as_ref().unwrap();
+        assert_eq!(pool.capacity(), 3);
+        let front = pool.id(0);
+        assert_eq!(
+            ctx.pLastDecPicInfo.pPreviousDecodedPictureInDpb,
+            Some(front)
+        );
+        for i in 0..3 {
+            let id = pool.id(i);
+            let pic = pool.slot(id).unwrap();
+            assert_eq!(
+                pic.pic_id(),
+                Some(id),
+                "slot {i} PicId must match its new slot"
+            );
+            assert_eq!(pic.iPicBuffIdx, i as i32, "slot {i} iPicBuffIdx must match");
+        }
+        assert_eq!(pool.slot(front).unwrap().iFramePoc, 42);
     }
 }

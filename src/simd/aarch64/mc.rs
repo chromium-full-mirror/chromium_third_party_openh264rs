@@ -137,7 +137,7 @@ const ROW_GROUP: usize = 4;
 /// stored — `N` is 16, 8 or 4, and `AVG` is [`hor_row`]'s.
 ///
 /// Walking the block with [`BlockRows::split_views`] hands each row as a borrowed
-/// `&[u8; SW]` or `&[Cell<u8>; SW]` view (`SW = W + 5`), so `sr.sub::<N>(x + k)` reads
+/// `&[u8; SW]` view (`SW = W + 5`), so `sr.sub::<N>(x + k)` reads
 /// directly from the backing storage with zero stack copies and zero per-tap bounds
 /// checks.
 macro_rules! hor_chunk {

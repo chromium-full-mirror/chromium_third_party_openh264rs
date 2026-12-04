@@ -189,6 +189,7 @@ impl BsCursor {
     }
 
     /// The MSB-aligned accumulator — the C++ `uiCurBits`.
+    #[cfg(test)]
     #[inline]
     pub fn cur_bits(&self) -> u32 {
         self.cur_bits
@@ -210,15 +211,6 @@ impl BsCursor {
     pub fn set_pos(&mut self, pos: usize) {
         self.debug_assert_out_of_cavlc("set_pos");
         self.pos = pos;
-    }
-
-    /// The top `n` bits of the accumulator, without consuming them.
-    ///
-    /// Mirrors the `UBITS` macro.
-    #[inline]
-    pub fn peek_bits(&self, n: i32) -> u32 {
-        self.debug_assert_out_of_cavlc("peek_bits");
-        ubits(self.cur_bits, n)
     }
 
     /// Consumes `n` bits and refills the accumulator.
@@ -539,6 +531,7 @@ impl BsCursor {
     /// the same family as [`cur_bits`](Self::cur_bits) and
     /// [`left_bits`](Self::left_bits). Production code wants
     /// [`cavlc_bit_pos`](Self::cavlc_bit_pos), which asserts.
+    #[cfg(test)]
     #[inline]
     pub fn cavlc_bit_pos_state(&self) -> isize {
         self.cavlc_bit_pos
@@ -611,6 +604,7 @@ impl LocalBsWriter {
     }
 
     /// Bits free in the accumulator.
+    #[cfg(test)]
     #[inline(always)]
     pub fn left_bits(&self) -> i32 {
         self.left_bits
@@ -807,6 +801,7 @@ impl BsWriter {
     }
 
     /// Bits free in the accumulator — the C++ `iLeftBits`.
+    #[cfg(test)]
     #[inline(always)]
     pub fn left_bits(&self) -> i32 {
         self.inner.left_bits()
@@ -899,15 +894,6 @@ impl BsWriter {
         self.inner.rbsp_trailing_bits(buf);
     }
 
-    /// Writes a truncated Exp-Golomb code, `te(v)`.
-    ///
-    /// Mirrors `BsWriteTE`: at `x == 1` the range is
-    /// binary and the code is the *inverted* single bit; otherwise it is `ue(v)`.
-    #[inline]
-    pub fn write_te(&mut self, buf: &mut [u8], x: i32, value: u32) {
-        self.inner.write_te(buf, x, value);
-    }
-
     /// Pads to the next byte boundary with **one** bits, then flushes.
     ///
     /// `cabac_alignment_one_bit`: the one bits are normative, unlike
@@ -927,18 +913,6 @@ impl BsWriter {
 pub fn size_ue(value: u32) -> u32 {
     // floor(log2(value + 1)) prefix zeros, one stop bit, that many suffix bits.
     2 * (31 - (value + 1).leading_zeros()) + 1
-}
-
-/// Bit length of the `se(v)` encoding of `value`.
-#[inline]
-pub fn size_se(value: i32) -> u32 {
-    if value == 0 {
-        1
-    } else if value > 0 {
-        size_ue(((value as u32) << 1) - 1)
-    } else {
-        size_ue(value.unsigned_abs() << 1)
-    }
 }
 
 #[cfg(test)]
@@ -1034,7 +1008,7 @@ mod tests {
         let buf = with_slack(&[0b1010_0000]);
         let mut c = BsCursor::init(&buf, 8).unwrap();
         assert_eq!(c.get_te0(&buf, 1), Ok(0), "range 1 consumes nothing");
-        assert_eq!(c.peek_bits(1), 1);
+        assert_eq!(c.cur_bits() >> 31, 1);
         assert_eq!(c.get_te0(&buf, 2), Ok(0), "range 2 reads one inverted bit");
         assert_eq!(c.get_te0(&buf, 3), Ok(1), "range 3+ is plain ue(v)");
     }
@@ -1138,12 +1112,6 @@ mod tests {
     // CAVLC mode
     // -----------------------------------------------------------------------
 
-    /// Randomised round counts shrink under Miri; the shapes tested — every bit phase,
-    /// every width — do not.
-    fn scale_unit(n: usize) -> usize {
-        if cfg!(miri) { (n / 25).max(2) } else { n }
-    }
-
     /// A payload long enough that any `end_cavlc` prime in these tests is in bounds.
     fn cavlc_buf(prng: &mut Prng, n: usize) -> Vec<u8> {
         with_slack(&prng.bytes(n))
@@ -1208,7 +1176,7 @@ mod tests {
         let mut prng = Prng::new(0x5CA1_AB1E);
         let buf = cavlc_buf(&mut prng, 64);
 
-        for _ in 0..scale_unit(400) {
+        for _ in 0..400 {
             let skip = prng.below(96) as i32;
             let mut untouched = BsCursor::init(&buf, 64 * 8).unwrap();
             for _ in 0..skip {
@@ -1292,16 +1260,6 @@ mod tests {
         let mut c = BsCursor::init(&buf, 32).unwrap();
         c.start_cavlc();
         let _ = c.get_bits(&buf, 4);
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    #[should_panic(expected = "ran inside a CAVLC region")]
-    fn peeking_inside_the_mode_panics_in_debug() {
-        let buf = with_slack(&[0xAA, 0xBB, 0xCC, 0xDD]);
-        let mut c = BsCursor::init(&buf, 32).unwrap();
-        c.start_cavlc();
-        let _ = c.peek_bits(4);
     }
 
     #[cfg(debug_assertions)]
@@ -1427,8 +1385,10 @@ mod tests {
         let mut out = vec![0u8; 16];
         let mut w = BsWriter::new();
         // x == 1: the bit is inverted — 0 writes a 1, anything else writes a 0.
-        w.write_te(&mut out, 1, 0);
-        w.write_te(&mut out, 1, 1);
+        let mut lbs = w.begin_local();
+        lbs.write_te(&mut out, 1, 0);
+        lbs.write_te(&mut out, 1, 1);
+        w.end_local(lbs);
         assert_eq!(w.bits_pos(), 2);
         w.flush(&mut out);
         assert_eq!(out[0], 0b1000_0000);
@@ -1438,7 +1398,9 @@ mod tests {
             let mut a = vec![0u8; 16];
             let mut b = vec![0u8; 16];
             let (mut wa, mut wb) = (BsWriter::new(), BsWriter::new());
-            wa.write_te(&mut a, x, 5);
+            let mut lbs = wa.begin_local();
+            lbs.write_te(&mut a, x, 5);
+            wa.end_local(lbs);
             wb.write_ue(&mut b, 5);
             assert_eq!((wa, a), (wb, b), "te(v) at x={x} must be ue(v)");
         }
@@ -1480,9 +1442,6 @@ mod tests {
         assert_eq!(size_ue(3), 5);
         assert_eq!(size_ue(6), 5);
         assert_eq!(size_ue(7), 7);
-        assert_eq!(size_se(0), 1);
-        assert_eq!(size_se(1), 3);
-        assert_eq!(size_se(-1), 3);
     }
 
     #[test]
@@ -1584,7 +1543,7 @@ mod tests {
     #[test]
     fn local_writer_matches_bs_writer_across_random_sequences() {
         let mut rng = Prng::new(0xC0FF_EE42);
-        for round in 0..scale_unit(300) {
+        for round in 0..300 {
             let mut buf_ref = vec![0u8; 512];
             let mut buf_loc = vec![0u8; 512];
             let mut w_ref = BsWriter::new();
@@ -1627,7 +1586,11 @@ mod tests {
                         _ => {
                             let x = if rng.below(2) == 0 { 1 } else { 3 };
                             let v = if x == 1 { rng.below(2) } else { rng.below(64) };
-                            w_ref.write_te(&mut buf_ref, x, v);
+                            if x == 1 {
+                                w_ref.write_one_bit(&mut buf_ref, u32::from(v == 0));
+                            } else {
+                                w_ref.write_ue(&mut buf_ref, v);
+                            }
                             lbs.write_te(&mut buf_loc, x, v);
                         }
                     }

@@ -48,10 +48,7 @@ fn copy_slice_narrow_stride<const W: usize, const H: usize>(
 /// The strides may differ: `WelsMdBackgroundMbEnc` copies the stride-16
 /// mode-decision scratch into a picture plane.
 #[inline(always)]
-fn copy_block<const W: usize, const H: usize>(
-    dst: &mut PlaneCursorMut<'_>,
-    src: &PlaneCursor<'_>,
-) {
+fn copy_block<const W: usize, const H: usize>(dst: &mut PlaneCursorMut<'_>, src: &PlaneCursor<'_>) {
     {
         let s = RefSamples::span::<W, H>(src, 0, 0);
         let mut d = dst.span_mut::<W, H>(0, 0);
@@ -94,18 +91,6 @@ pub fn copy_16x16(dst: &mut PlaneCursorMut<'_>, src: &PlaneCursor<'_>) {
     copy_block::<16, 16>(dst, src);
 }
 
-/// Upstream asm: `WelsCopy16x8NotAligned_sse2` in `codec/common/x86/mb_copy.asm`.
-#[inline(always)]
-pub fn copy_16x8(dst: &mut PlaneCursorMut<'_>, src: &PlaneCursor<'_>) {
-    copy_block::<16, 8>(dst, src);
-}
-
-/// Upstream asm: `WelsCopy8x16_mmx` in `codec/common/x86/mb_copy.asm`.
-#[inline(always)]
-pub fn copy_8x16(dst: &mut PlaneCursorMut<'_>, src: &PlaneCursor<'_>) {
-    copy_block::<8, 16>(dst, src);
-}
-
 /// Upstream asm: `WelsCopy8x8_sse2` in `codec/common/x86/mb_copy.asm`.
 #[inline(always)]
 pub fn copy_8x8(dst: &mut PlaneCursorMut<'_>, src: &PlaneCursor<'_>) {
@@ -129,9 +114,7 @@ pub fn copy_8x8_slice(dst: &mut PlaneCursorMut<'_>, src: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encoder::encode_mb_aux::{
-        WelsCopy8x8_c, WelsCopy8x16_c, WelsCopy16x8_c, WelsCopy16x16_c,
-    };
+    use crate::encoder::encode_mb_aux::{WelsCopy8x8_c, WelsCopy16x16_c};
 
     /// A plane of `stride * rows` distinct-ish bytes.
     fn plane(stride: usize, rows: usize, seed: u8) -> Vec<u8> {
@@ -171,8 +154,6 @@ mod tests {
     fn copy_matches_the_scalar_slots() {
         for &stride in &[16usize, 24, 33, 64] {
             check(16, 16, stride.max(20), WelsCopy16x16_c, copy_16x16);
-            check(16, 8, stride.max(20), WelsCopy16x8_c, copy_16x8);
-            check(8, 16, stride.max(12), WelsCopy8x16_c, copy_8x16);
             check(8, 8, stride.max(12), WelsCopy8x8_c, copy_8x8);
         }
     }
@@ -198,8 +179,6 @@ mod tests {
                     WelsCopy16x16_c as fn(&mut PlaneCursorMut<'_>, &PlaneCursor<'_>),
                     copy_16x16 as fn(&mut PlaneCursorMut<'_>, &PlaneCursor<'_>),
                 ),
-                (16, 8, WelsCopy16x8_c, copy_16x8),
-                (8, 16, WelsCopy8x16_c, copy_8x16),
                 (8, 8, WelsCopy8x8_c, copy_8x8),
             ] {
                 if dw < w || sw < w {

@@ -41,51 +41,26 @@
 use std::sync::atomic::Ordering;
 
 use crate::common::wels_trace::{WELS_LOG_DEBUG, WelsLog};
-pub use crate::encoder::encoder_context::SSpatialPicIndex;
 pub use crate::encoder::encoder_context::sWelsEncCtx;
 pub use crate::encoder::md::SMB;
-pub use crate::encoder::param_svc::SSpatialLayerInternal;
-pub use crate::encoder::param_svc::SWelsSvcCodingParam;
-pub use crate::encoder::slice_multi_threading::SSliceCtx;
-pub use crate::encoder::svc_encode_slice::SDqLayer;
-pub use crate::encoder::svc_encode_slice::SLayerInfo;
 pub use crate::encoder::svc_encode_slice::SSlice;
-pub use crate::encoder::svc_encode_slice::SSliceHeader;
-pub use crate::encoder::svc_encode_slice::SSliceHeaderExt;
 use crate::encoder::svc_encode_slice::{
     current_layer_expect, layer_pps_ref, slice_bs_writer_ref, slice_in_layer_mut,
 };
 use crate::encoder::vlc_encoder::BsWriter;
-pub use crate::encoder::wels_func_ptr_def::SWelsFuncPtrList;
-pub use crate::encoder::wels_preprocess::SAdaptiveQuantizationParam;
-pub use crate::encoder::wels_preprocess::SComplexityAnalysisParam;
-pub use crate::encoder::wels_preprocess::SComplexityAnalysisScreenParam;
-pub use crate::encoder::wels_preprocess::SVAAFrameInfo;
-pub use crate::encoder::wels_preprocess::SVAAFrameInfoExt;
 use crate::{EUsageType, RCMode};
 
 // Constants and Macros
 
-pub const GOM_TRACE_FLAG: i32 = 0;
 pub const GOM_H_SCC: i32 = 8;
 
 pub const BITS_NORMAL: i32 = 0;
-pub const BITS_LIMITED: i32 = 1;
 pub const BITS_EXCEEDED: i32 = 2;
 
 pub const VGOP_SIZE: usize = 8;
 
-pub const GOM_MIN_QP_MODE: i32 = 12;
-pub const GOM_MAX_QP_MODE: i32 = 36;
-pub const MAX_LOW_BR_QP: i32 = 42;
-pub const MIN_IDR_QP: i32 = 26;
-pub const MAX_IDR_QP: i32 = 32;
-pub const MIN_SCREEN_QP: i32 = 26;
-pub const MAX_SCREEN_QP: i32 = 35;
 pub const DELTA_QP: i32 = 2;
 pub const DELTA_QP_BGD_THD: i32 = 3;
-pub const QP_MIN_VALUE: i32 = 0;
-pub const QP_MAX_VALUE: i32 = 51;
 
 pub const SKIP_QP_90P: i32 = 24;
 pub const SKIP_QP_180P: i32 = 24;
@@ -105,15 +80,11 @@ pub const GOM_ROW_MODE0_90P: i32 = 2;
 pub const GOM_ROW_MODE0_180P: i32 = 2;
 pub const GOM_ROW_MODE0_360P: i32 = 4;
 pub const GOM_ROW_MODE0_720P: i32 = 4;
-pub const QP_RANGE_MODE0: i32 = 3;
 
 pub const GOM_ROW_MODE1_90P: i32 = 1;
 pub const GOM_ROW_MODE1_180P: i32 = 1;
 pub const GOM_ROW_MODE1_360P: i32 = 2;
 pub const GOM_ROW_MODE1_720P: i32 = 2;
-pub const QP_RANGE_UPPER_MODE1: i32 = 9;
-pub const QP_RANGE_LOWER_MODE1: i32 = 4;
-pub const QP_RANGE_INTRA_MODE1: i32 = 3;
 
 pub const MAX_BITS_VARY_PERCENTAGE: i32 = 100;
 pub const MAX_BITS_VARY_PERCENTAGE_x3d2: i32 = 150;
@@ -122,20 +93,15 @@ pub const WEIGHT_MULTIPLY: i32 = 2000;
 pub const REMAIN_BITS_TH: i32 = 1;
 pub const VGOP_BITS_PERCENTAGE_DIFF: i32 = 5;
 pub const IDR_BITRATE_RATIO: i32 = 4;
-pub const FRAME_iTargetBits_VARY_RANGE: i32 = 50;
 
 pub const LINEAR_MODEL_DECAY_FACTOR: i32 = 80;
 pub const FRAME_CMPLX_RATIO_RANGE: i32 = 20;
-pub const SMOOTH_FACTOR_MIN_VALUE: i32 = 2;
 
 pub const TIME_CHECK_WINDOW: i32 = 5000; // ms
 pub const SKIP_RATIO: i32 = 50;
 pub const LAST_FRAME_PREDICT_WEIGHT: f64 = 0.5;
 pub const PADDING_BUFFER_RATIO: i32 = 50;
 pub const PADDING_THRESHOLD: i32 = 5;
-
-pub const VIRTUAL_BUFFER_LOW_TH: i32 = 120;
-pub const VIRTUAL_BUFFER_HIGH_TH: i32 = 180;
 
 pub const UNSPECIFIED_BIT_RATE: i32 = 0;
 pub const EPSN: f64 = 0.000001;
@@ -145,16 +111,11 @@ pub const ODD_TIME_WINDOW: usize = 1;
 pub const TIME_WINDOW_TOTAL: usize = 2;
 
 pub const P_SLICE: i32 = 0;
-pub const B_SLICE: i32 = 1;
 pub const I_SLICE: i32 = 2;
 
-pub const NO_SCENE_CHANGE: i32 = 0;
-pub const SIMILAR_SCENE: i32 = 0;
 pub const MEDIUM_CHANGED_SCENE: i32 = 1;
 pub const LARGE_CHANGED_SCENE: i32 = 2;
 
-pub const SM_SINGLE_SLICE: i32 = 0;
-pub const SM_FIXEDSLCNUM_SLICE: i32 = 1;
 pub const SM_RASTER_SLICE: i32 = 2;
 pub const SM_SIZELIMITED_SLICE: i32 = 3;
 
@@ -174,7 +135,7 @@ pub use crate::common::common_tables::g_kuiChromaQpTable;
 // Math Helper Macros / Inline Functions
 
 pub use crate::common::macros::{
-    WELS_CLIP3, WELS_DIV_ROUND, WELS_DIV_ROUND64, WELS_MAX, WELS_ROUND, WELS_ROUND64,
+    WELS_CLIP3, WELS_DIV_ROUND, WELS_DIV_ROUND64, WELS_MAX, WELS_ROUND,
 };
 
 #[inline]
@@ -191,7 +152,6 @@ pub struct SRCTemporal {
     pub iMinBitsTl: i32,
     pub iMaxBitsTl: i32,
     pub iTlayerWeight: i32,
-    pub iGopBitsDq: i32,
     pub iLinearCmplx: i64,
     pub iPFrameNum: i32,
     pub iFrameCmplxMean: i64,
@@ -230,7 +190,6 @@ pub struct SWelsSvcRc {
     pub iFrameDqBits: i32,
 
     pub bGomRC: bool,
-    pub pGomForegroundBlockNum: Vec<i32>,
     pub pCurrentFrameGomSad: Vec<i32>,
     pub bEnableGomQp: i32,
     pub iAverageFrameQp: i32,
@@ -247,8 +206,6 @@ pub struct SWelsSvcRc {
     pub iGopIndexInVGop: i32,
 
     pub iSkipQpValue: i32,
-    pub iQpRangeUpperInFrame: i32,
-    pub iQpRangeLowerInFrame: i32,
     pub iMinQp: i32,
     pub iMaxQp: i32,
     pub iSkipBufferRatio: i32,
@@ -266,17 +223,12 @@ pub struct SWelsSvcRc {
     pub iBufferSizePadding: i32,
     pub iBufferFullnessPadding: i32,
     pub iPaddingSize: i32,
-    pub iPaddingBitrateStat: i32,
     pub bSkipFlag: bool,
     pub iContinualSkipFrames: i32,
     pub pTemporalOverRc: Vec<SRCTemporal>,
 
-    pub iAvgCost2Bits: i64,
-    pub iCost2BitsIntra: i64,
-    pub iBaseQp: i32,
     pub uiLastTimeStamp: i64,
 
-    pub iActualBitRate: i32,
     pub fLatestFrameRate: f32,
 }
 
@@ -306,7 +258,6 @@ impl Default for SWelsSvcRc {
             iRemainingWeights: 0,
             iFrameDqBits: 0,
             bGomRC: false,
-            pGomForegroundBlockNum: Vec::new(),
             pCurrentFrameGomSad: Vec::new(),
             bEnableGomQp: 1,
             iAverageFrameQp: 0,
@@ -321,8 +272,6 @@ impl Default for SWelsSvcRc {
             iGopNumberInVGop: 0,
             iGopIndexInVGop: 0,
             iSkipQpValue: 0,
-            iQpRangeUpperInFrame: 0,
-            iQpRangeLowerInFrame: 0,
             iMinQp: 0,
             iMaxQp: 0,
             iSkipBufferRatio: SKIP_RATIO,
@@ -338,15 +287,10 @@ impl Default for SWelsSvcRc {
             iBufferSizePadding: 0,
             iBufferFullnessPadding: 0,
             iPaddingSize: 0,
-            iPaddingBitrateStat: 0,
             bSkipFlag: false,
             iContinualSkipFrames: 0,
             pTemporalOverRc: Vec::new(),
-            iAvgCost2Bits: 1,
-            iCost2BitsIntra: 1,
-            iBaseQp: 0,
             uiLastTimeStamp: 0,
-            iActualBitRate: 0,
             fLatestFrameRate: 0.0,
         }
     }
@@ -504,25 +448,6 @@ impl SWelsRcFunc {
             RCMode::RC_OFF_MODE | RCMode::RC_BUFFERBASED_MODE | RCMode::RC_TIMESTAMP_MODE => {}
         }
     }
-
-    /// `pfWelsRcPostFrameSkipping`. Installed by the two bitrate modes only.
-    #[inline]
-    pub fn WelsRcPostFrameSkipping(
-        self,
-        pCtx: &mut sWelsEncCtx,
-        iDid: i32,
-        uiTimeStamp: i64,
-    ) -> bool {
-        match self.eInstalledMode {
-            RCMode::RC_BITRATE_MODE | RCMode::RC_BITRATE_MODE_POST_SKIP => {
-                WelsRcPostFrameSkipping(pCtx, iDid, uiTimeStamp)
-            }
-            RCMode::RC_OFF_MODE
-            | RCMode::RC_BUFFERBASED_MODE
-            | RCMode::RC_TIMESTAMP_MODE
-            | RCMode::RC_QUALITY_MODE => false,
-        }
-    }
 }
 
 // Core Rate Control Functions
@@ -531,7 +456,6 @@ impl SWelsRcFunc {
 pub fn RcInitLayerMemory(pWelsSvcRc: &mut SWelsSvcRc, kiMaxTl: i32) {
     let kiGomSize = pWelsSvcRc.iGomSize.max(0) as usize;
     pWelsSvcRc.pTemporalOverRc = vec![SRCTemporal::default(); kiMaxTl.max(0) as usize];
-    pWelsSvcRc.pGomForegroundBlockNum = vec![0i32; kiGomSize];
     pWelsSvcRc.pCurrentFrameGomSad = vec![0i32; kiGomSize];
 }
 
@@ -575,17 +499,8 @@ pub fn RcInitSequenceParameter(pEncCtx: &mut sWelsEncCtx) {
 
         pWelsSvcRc.iBufferFullnessSkip = 0;
         pWelsSvcRc.uiLastTimeStamp = 0;
-        pWelsSvcRc.iCost2BitsIntra = 1;
-        pWelsSvcRc.iAvgCost2Bits = 1;
         pWelsSvcRc.iSkipBufferRatio = SKIP_RATIO;
         pWelsSvcRc.iContinualSkipFrames = 0;
-
-        pWelsSvcRc.iQpRangeUpperInFrame = (QP_RANGE_UPPER_MODE1 * MAX_BITS_VARY_PERCENTAGE
-            - ((QP_RANGE_UPPER_MODE1 - QP_RANGE_MODE0) * pWelsSvcRc.iRcVaryRatio))
-            / MAX_BITS_VARY_PERCENTAGE;
-        pWelsSvcRc.iQpRangeLowerInFrame = (QP_RANGE_LOWER_MODE1 * MAX_BITS_VARY_PERCENTAGE
-            - ((QP_RANGE_LOWER_MODE1 - QP_RANGE_MODE0) * pWelsSvcRc.iRcVaryRatio))
-            / MAX_BITS_VARY_PERCENTAGE;
 
         let mut iGomRowMode0: i32;
         let iGomRowMode1: i32;
@@ -753,10 +668,8 @@ pub fn RcUpdateBitrateFps(pEncCtx: &mut sWelsEncCtx) {
 /// Resets the bit budget accumulator at the start of a Virtual GOP.
 pub fn RcInitVGop(pEncCtx: &mut sWelsEncCtx) {
     let kiDid = pEncCtx.uiDependencyId as usize;
-    let kiHighestTid = pEncCtx.param().sDependencyLayers[kiDid].iHighestTemporalId;
     let fix_rc_overshoot = pEncCtx.param().bFixRCOverShoot;
     let pWelsSvcRc = pEncCtx.rc_at_mut(kiDid);
-    let pTOverRc: &mut [SRCTemporal] = &mut pWelsSvcRc.pTemporalOverRc;
 
     if fix_rc_overshoot {
         let iLeftInVGop = pWelsSvcRc.iGopNumberInVGop - pWelsSvcRc.iGopIndexInVGop;
@@ -778,10 +691,6 @@ pub fn RcInitVGop(pEncCtx: &mut sWelsEncCtx) {
     pWelsSvcRc.iRemainingWeights = pWelsSvcRc.iGopNumberInVGop * WEIGHT_MULTIPLY;
     pWelsSvcRc.iFrameCodedInVGop = 0;
     pWelsSvcRc.iGopIndexInVGop = 0;
-
-    for i in 0..=kiHighestTid {
-        pTOverRc[i as usize].iGopBitsDq = 0;
-    }
     pWelsSvcRc.iSkipFrameInVGop = 0;
 }
 
@@ -1644,20 +1553,6 @@ pub extern "C" fn UpdateMaxBrCheckWindowStatus(
     }
 }
 
-/// Intentional no-op callback invoked after frame skipping.
-/// Matches `WelsRcPostFrameSkipping` in `ratectl.cpp`.
-pub extern "C" fn WelsRcPostFrameSkipping(
-    _pCtx: &mut sWelsEncCtx,
-    _iDid: i32,
-    _uiTimeStamp: i64,
-) -> bool {
-    false
-}
-
-/// Intentional no-op callback invoked after frame skipped update.
-/// Matches `WelsRcPostFrameSkippedUpdate` in `ratectl.cpp`.
-pub fn WelsRcPostFrameSkippedUpdate(_pCtx: &mut sWelsEncCtx, _iDid: i32) {}
-
 /// Evaluates virtual buffer underflow and calculates required padding bits.
 pub fn RcVBufferCalculationPadding(pEncCtx: &mut sWelsEncCtx) {
     let did = pEncCtx.uiDependencyId as usize;
@@ -1697,7 +1592,6 @@ pub fn RcUpdatePictureQpBits(pEncCtx: &mut sWelsEncCtx, iCodedBits: i32) {
     let did = pEncCtx.uiDependencyId as usize;
     let eSliceType = pEncCtx.eSliceType;
     let iGlobalQp = pEncCtx.iGlobalQp;
-    let tid = pEncCtx.uiTemporalId as usize;
     let (pWelsSvcRc, pCurDq) = pEncCtx.rc_and_current_layer_mut(did);
     let Some(pCurDq) = pCurDq else {
         return;
@@ -1726,9 +1620,6 @@ pub fn RcUpdatePictureQpBits(pEncCtx: &mut sWelsEncCtx, iCodedBits: i32) {
 
     pWelsSvcRc.iFrameDqBits = iCodedBits;
     pWelsSvcRc.iLastCalculatedQScale = pWelsSvcRc.iAverageFrameQp;
-
-    let iFrameDqBits = pWelsSvcRc.iFrameDqBits;
-    pWelsSvcRc.pTemporalOverRc[tid].iGopBitsDq += iFrameDqBits;
 }
 
 /// Updates the exponential moving average of Intra frame complexity.
@@ -2285,8 +2176,6 @@ mod tests {
     #[test]
     fn test_rc_intentional_noop_callbacks() {
         let mut ctx = Box::new(sWelsEncCtx::default());
-        assert!(!WelsRcPostFrameSkipping(&mut ctx, 0, 0));
-        WelsRcPostFrameSkippedUpdate(&mut ctx, 0);
         WelsRcPictureInfoUpdateDisable(&mut ctx, 0);
         let mut sMb = SMB::default();
         let mut sSlice = SSlice::new();

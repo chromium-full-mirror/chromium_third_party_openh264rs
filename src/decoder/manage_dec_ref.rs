@@ -36,11 +36,11 @@
 #![forbid(unsafe_code)]
 
 use crate::decoder::decoder_core::DqLayerState;
-pub use crate::decoder::error_concealment::{ERROR_CON_IDC, ERROR_CON_IDC::*};
-pub use crate::decoder::nalu::{EWelsNalUnitType, EWelsNalUnitType::*};
+pub use crate::decoder::error_concealment::ERROR_CON_IDC::*;
+pub use crate::decoder::nalu::EWelsNalUnitType::*;
 pub use crate::decoder::slice::{
-    EWelsSliceType, EWelsSliceType::*, MMCO_END, MMCO_LONG, MMCO_LONG2UNUSED, MMCO_RESET,
-    MMCO_SET_MAX_LONG, MMCO_SHORT2LONG, MMCO_SHORT2UNUSED,
+    EWelsSliceType::*, MMCO_END, MMCO_LONG, MMCO_LONG2UNUSED, MMCO_RESET, MMCO_SET_MAX_LONG,
+    MMCO_SHORT2LONG, MMCO_SHORT2UNUSED,
 };
 pub const MAX_REF_PIC_COUNT: usize = 16;
 pub const MAX_DPB_COUNT: usize = MAX_REF_PIC_COUNT + 1; // 17
@@ -51,24 +51,7 @@ pub const LIST_1: usize = 1;
 pub const LIST_A: usize = 2;
 
 // Error Codes matching `codec/decoder/core/inc/error_code.h`
-pub const ERR_NONE: i32 = 0;
-pub const ERR_INFO_COMMON_BASE: i32 = 1;
-pub const ERR_INFO_SYNTAX_BASE: i32 = 1001;
-pub const ERR_INFO_LOGIC_BASE: i32 = 10001;
-
-pub const ERR_INFO_INVALID_PTR: i32 = ERR_INFO_COMMON_BASE + 2; // 3
-pub const ERR_INFO_REF_COUNT_OVERFLOW: i32 = ERR_INFO_SYNTAX_BASE + 9; // 1010
-pub const ERR_INFO_REFERENCE_PIC_LOST: i32 = ERR_INFO_SYNTAX_BASE + 84; // 1085
-
-pub const ERR_INFO_DUPLICATE_FRAME_NUM: i32 = ERR_INFO_LOGIC_BASE + 4; // 10005
-pub const ERR_INFO_INVALID_MMCO_NUM: i32 = ERR_INFO_LOGIC_BASE + 5; // 10006
-pub const ERR_INFO_INVALID_MMCO_OPCODE_BASE: i32 = ERR_INFO_LOGIC_BASE + 6; // 10007
-pub const ERR_INFO_INVALID_MMCO_SHORT2UNUSED: i32 = ERR_INFO_LOGIC_BASE + 7; // 10008
-pub const ERR_INFO_INVALID_MMCO_LONG2UNUSED: i32 = ERR_INFO_LOGIC_BASE + 8; // 10009
-pub const ERR_INFO_INVALID_MMCO_SHOART2LONG: i32 = ERR_INFO_LOGIC_BASE + 9; // 10010
-pub const ERR_INFO_INVALID_MMCO_REF_NUM_OVERFLOW: i32 = ERR_INFO_LOGIC_BASE + 10; // 10011
-pub const ERR_INFO_INVALID_MMCO_REF_NUM_NOT_ENOUGH: i32 = ERR_INFO_LOGIC_BASE + 11; // 10012
-pub const ERR_INFO_INVALID_MMCO_LONG_TERM_IDX_EXCEED_MAX: i32 = ERR_INFO_LOGIC_BASE + 12; // 10013
+use crate::decoder::error_code::*;
 
 // Decoding status flags (bitwise error code flags)
 pub const dsNoParamSets: i32 = 0x10;
@@ -82,17 +65,14 @@ pub use crate::common::wels_trace::{WELS_LOG_ERROR, WELS_LOG_INFO, WELS_LOG_WARN
 // Data Structures
 // ============================================================================
 
-pub use crate::decoder::decoder_context::{Picture, SPicture};
+pub use crate::decoder::decoder_context::SPicture;
 
-pub use crate::decoder::decoder_context::SRefPic;
 use crate::decoder::decoder_context::ec_active_idc;
 use crate::decoder::decoder_context::{active_pps, active_sps, pic_and_refs_mut, ref_set, sps_of};
 use crate::decoder::pic_queue::RefSlot;
-pub use crate::decoder::slice::{SRefPicListReorderSyn, SRefPicMarking};
+pub use crate::decoder::slice::SRefPicMarking;
 
-pub use crate::decoder::slice::{SSliceHeader, SSliceHeaderExt};
-
-pub use crate::decoder::decoder_context::SLogContext;
+pub use crate::decoder::slice::SSliceHeader;
 
 pub use crate::decoder::decoder_context::SWelsDecoderContext;
 use crate::decoder::decoder_context::{
@@ -185,6 +165,8 @@ pub fn WelsResetRefPic(pCtx: &mut SWelsDecoderContext) {
 /// Clears reference list pointers and counts without invoking `SetUnRef`.
 ///
 /// Matches `void WelsResetRefPicWithoutUnRef (PWelsDecoderContext pCtx)` in `manage_dec_ref.cpp`.
+// Retained for future multi-threaded decoding.
+#[allow(dead_code)]
 pub fn WelsResetRefPicWithoutUnRef(pCtx: &mut SWelsDecoderContext) {
     let bTmpRefSet = false;
     ref_set(pCtx, bTmpRefSet).uiLongRefCount[LIST_0] = 0;
@@ -1461,7 +1443,8 @@ pub fn WelsReorderRefList(
     ERR_NONE
 }
 
-/// Alternative test implementation of reference picture list reordering.
+/// Reference picture list reordering used in production by `InitRefPicList` for
+/// non-Baseline CABAC slices (upstream `manage_dec_ref.cpp` still labels it "test code").
 ///
 /// Matches `int32_t WelsReorderRefList2 (PWelsDecoderContext pCtx)` in `manage_dec_ref.cpp`.
 pub fn WelsReorderRefList2(
@@ -1757,6 +1740,7 @@ pub fn WelsMarkAsRef(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decoder::slice::SRefPicListReorderSyn;
 
     #[test]
     fn test_set_unref_resets_fields() {

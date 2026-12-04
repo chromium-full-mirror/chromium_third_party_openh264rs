@@ -12,8 +12,8 @@
 //! they are all "which picture". With one owner and `Copy` handles the cyclic
 //! `pRefPic` graph is plain data.
 //!
-//! Identity is handle equality: `picture.rs`'s `same_picture` compares the slot each
-//! picture was allocated into.
+//! Identity is handle equality: each picture's `PicId` identifies the slot it was
+//! allocated into.
 //!
 //! Generic over `T`: the encoder needs the same shape for its own picture pool.
 //! `PicId` is an alias over [`Id`] (`pic_queue.rs`).
@@ -30,8 +30,8 @@ use std::num::NonZeroU32;
 ///
 /// Recycling can hand out a slot that an old handle still names, and in a release
 /// build the handle keeps working — it names the new occupant. In a debug build each
-/// slot carries a generation counter that [`Pool::replace`] bumps and every accessor
-/// checks, so stale use panics there.
+/// slot carries a generation counter that [`Pool::reorder_and_shrink`] bumps
+/// and every accessor checks, so stale use panics there.
 ///
 /// Equality never consults the generation, in either profile: a handle names a slot,
 /// and two handles to one slot are equal.
@@ -140,6 +140,7 @@ impl<T> Pool<T> {
     }
 
     /// Every slot with its handle.
+    #[cfg(test)]
     pub fn iter(&self) -> impl Iterator<Item = (Id, &T)> + '_ {
         self.slots
             .iter()
@@ -308,20 +309,6 @@ impl<T> Pool<T> {
         self.slots = kept;
         old.into_iter().flatten().collect()
     }
-
-    /// Replaces a slot's contents, invalidating every outstanding handle to it in
-    /// debug builds.
-    ///
-    /// The recycling operation (`alloc_picture`/`prefetch_free` slot reuse). In release it
-    /// is a plain assignment, so an old handle silently names the new occupant.
-    pub fn replace(&mut self, id: Id, value: T) -> T {
-        self.check(id);
-        #[cfg(debug_assertions)]
-        {
-            self.generations[id.index()] += 1;
-        }
-        std::mem::replace(&mut self.slots[id.index()], value)
-    }
 }
 
 /// Read access to every slot of a [`Pool`] except the one held mutably.
@@ -377,6 +364,7 @@ impl<'a, T> PoolRest<'a, T> {
     }
 
     /// Total number of slots in the pool this view came from.
+    #[cfg(test)]
     #[inline]
     pub fn pool_len(&self) -> usize {
         self.lo.len() + self.hi.len() + 1
@@ -586,34 +574,5 @@ mod tests {
     #[should_panic(expected = "outside a pool")]
     fn shrink_rejects_an_out_of_range_index() {
         pool_of(4).reorder_and_shrink(&[0, 9]);
-    }
-
-    #[test]
-    fn replace_returns_the_old_occupant() {
-        let mut p = pool_of(3);
-        let id = p.id(1);
-        assert_eq!(p.replace(id, 77), 10);
-        assert_eq!(*p.get(p.id(1)), 77);
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    #[should_panic(expected = "stale handle")]
-    fn debug_builds_catch_a_handle_to_a_recycled_slot() {
-        let mut p = pool_of(3);
-        let old = p.id(1);
-        p.replace(old, 77);
-        p.get(old);
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    fn a_stale_handle_still_compares_equal_to_a_fresh_one() {
-        // Release builds cannot tell these apart, and debug builds must not either, or
-        // identity semantics would differ between profiles.
-        let mut p = pool_of(3);
-        let old = p.id(1);
-        p.replace(old, 77);
-        assert_eq!(old, p.id(1));
     }
 }

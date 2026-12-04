@@ -31,7 +31,7 @@
 //!
 //! `wels_encoder_ext.rs` holds the parameter validation and the parameter-set NAL
 //! writers from the same file; this module holds the rest of the core encoder:
-//! `AcquireLayersNals`, `AllocStrideTables`, `InitMbListD`, `InitDqLayers`,
+//! `AcquireLayersNals`, `InitMbListD`, `InitDqLayers`,
 //! `RequestMemorySvc`, `GetMultipleThreadIdc`, `WelsInitEncoderExt` and
 //! `WelsEncoderEncodeExt`.
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
@@ -46,11 +46,11 @@ use crate::api::codec_api::SliceModeEnum::{SM_SINGLE_SLICE, SM_SIZELIMITED_SLICE
 use crate::api::codec_api::{ELevelIdc, EParameterSetStrategy, SliceModeEnum};
 use crate::decoder::nalu::g_ksLevelLimits;
 use crate::encoder::encoder_context::{
-    BASE_DEPENDENCY_ID, SDqIdc, SLogContext, SRefList, SStrideTables, SSubsetSps, SWelsSPS,
-    ctx_dq_idc_map, ctx_ltr_at, sWelsEncCtx,
+    BASE_DEPENDENCY_ID, SDqIdc, SLogContext, SRefList, SSubsetSps, SWelsSPS, ctx_dq_idc_map,
+    ctx_ltr_at, sWelsEncCtx,
 };
-use crate::encoder::param_svc::{MB_WIDTH_LUMA, SExistingParasetList, SWelsSvcCodingParam};
 use crate::encoder::param_svc::{PpsId, SpsId, SubsetSpsId};
+use crate::encoder::param_svc::{SExistingParasetList, SWelsSvcCodingParam};
 use crate::encoder::paraset_strategy::{PARA_SET_TYPE_AVCSPS, PARA_SET_TYPE_PPS, ParasetStrategy};
 use crate::encoder::slice_multi_threading::{
     MAX_DEPENDENCY_LAYER, MAX_SLICES_NUM, MAX_THREADS_NUM,
@@ -59,8 +59,8 @@ use crate::encoder::svc_enc_slice_segment::{GetInitialSliceNum, InitSlicePEncCtx
 use crate::encoder::svc_encode_slice::{
     FrameBsRealloc, FreeSliceBuffer, GetCurrentSliceNum, InitAllSlicesInThread, LayerSps,
     ReallocSliceBuffer, SetSliceBoundaryInfo, SliceLayerInfoUpdate, StampLayerIdrFlagForSliceType,
-    TakenFramePics, UpdateMbNeighbor, WelsCodeOneSlice, ctx_pic_ref, ctx_sps_ref,
-    current_layer_mut, set_current_layer, slice_in_layer_mut,
+    TakenFramePics, UpdateMbNeighbor, WelsCodeOneSlice, ctx_pic_ref, current_layer_mut,
+    set_current_layer, slice_in_layer_mut, with_sea_scratch,
 };
 use crate::encoder::svc_encode_slice::{InitSliceInLayer, WelsMbToSliceIdc, current_layer_ref};
 use crate::encoder::svc_encode_slice::{LayerIdx, SDqLayer, SMB};
@@ -70,7 +70,7 @@ use crate::encoder::svc_motion_estimate::{
     EXPANDED_MVD_RANGE,
 };
 use crate::encoder::svc_motion_estimate::{
-    FME_DEFAULT_FEATURE_INDEX, ME_DIA_CROSS, ME_DIA_CROSS_FME,
+    FME_DEFAULT_FEATURE_INDEX, ME_DIA_CROSS, ME_DIA_CROSS_FME, SeaScratch,
 };
 use crate::encoder::wels_encoder_ext::{
     ENC_RETURN_CORRECTED, ENC_RETURN_MEMALLOCERR, ENC_RETURN_SUCCESS, ENC_RETURN_UNEXPECTED,
@@ -94,8 +94,8 @@ use crate::encoder::deblocking::{
     DeblockingFilterSliceAvcbase, DeblockingFilterSliceAvcbaseNull, PerformDeblockingFilter,
 };
 use crate::encoder::encoder_context::{
-    DecideFrameType, InitBitStream, InitFrameCoding, LoadBackFrameNum, MAX_PPS_COUNT, ctx_vpp_mut,
-    ctx_vpp_ref, dq_layer_mut, with_vpp,
+    DecideFrameType, InitBitStream, InitFrameCoding, MAX_PPS_COUNT, ctx_vpp_mut, ctx_vpp_ref,
+    dq_layer_mut, with_vpp,
 };
 use crate::encoder::nal_encap::{
     SWelsEncoderOutput, WelsEncodeNal, WelsLoadNal, WelsUnloadNal, WelsWriteSVCPrefixNal,
@@ -108,13 +108,11 @@ use crate::encoder::paraset_strategy::{
 };
 use crate::encoder::rc::{
     GetTimestampForRc, RcTraceFrameBits, WelsRcCheckFrameStatus, WelsRcInitModule,
-    WelsRcPostFrameSkippedUpdate,
 };
 use crate::encoder::ref_list_mgr_svc::{
     LTR_MARKING_PROCESS_MODE, MAX_TEMPORAL_LAYER_NUM, RefStrategyKind, ResetLtrState, SLTRState,
     WelsUpdateRefSyntax,
 };
-use crate::encoder::set_mb_syn_cabac::WelsCabacInit;
 use crate::encoder::slice_multi_threading::{
     AppendSliceToFrameBs, DynamicDetectCpuCores, EncodeFixedSlicesForked,
     EncodeSizeLimitedSlicesForked, RequestMtResource, UpdateMbMapForked, fill_mb_map,
@@ -163,29 +161,10 @@ pub const MAX_MACROBLOCK_SIZE_IN_BYTE_x2: i32 = (MAX_MACROBLOCK_SIZE_IN_BYTE as 
 pub const MAX_NAL_UNITS_IN_LAYER: i32 = 128;
 /// `MAX_LAYER_NUM_OF_FRAME` — `codec_app_def.h`.
 pub const MAX_LAYER_NUM_OF_FRAME: i32 = 128;
-/// `PADDING_LENGTH` — `expand_pic.h:49`, reference extension.
-pub const PADDING_LENGTH: i32 = 32;
 /// `MB_BLOCK8x8_NUM` — `wels_const_common.h:58`.
 pub const MB_BLOCK8x8_NUM: usize = 4;
 
 pub use crate::common::macros::{WELS_ALIGN, WELS_ROUND_f};
-
-/// `WelsGetEncBlockStrideOffset` — `decode_mb_aux.cpp:235`.
-pub fn WelsGetEncBlockStrideOffset(pBlock: &mut [i32; 24], kiStrideY: i32, kiStrideUV: i32) {
-    for j in 0..4i32 {
-        let i = (j << 2) as usize;
-        let k = (j & 0x01) << 1;
-        let r = j & 0x02;
-        pBlock[i] = (k + r * kiStrideY) << 2;
-        pBlock[i + 1] = (1 + k + r * kiStrideY) << 2;
-        pBlock[i + 2] = (k + (1 + r) * kiStrideY) << 2;
-        pBlock[i + 3] = (1 + k + (1 + r) * kiStrideY) << 2;
-
-        let v = ((j & 0x01) + r * kiStrideUV) << 2;
-        pBlock[16 + j as usize] = v;
-        pBlock[20 + j as usize] = v;
-    }
-}
 
 /// `AcquireLayersNals` — encoder_ext.cpp:749.
 ///
@@ -267,237 +246,6 @@ pub fn AcquireLayersNals(
     0
 }
 
-/// `AllocStrideTables` — encoder_ext.cpp:1224.
-///
-/// # Panics
-/// Panics if the context's coding parameters have not been built yet: every
-/// dimension the tables are sized from is read through `ctx.param()`.
-pub fn AllocStrideTables(ctx: &mut sWelsEncCtx, kiNumSpatialLayers: i32) -> i32 {
-    #[derive(Clone, Copy, Default)]
-    struct SMbSizeMap {
-        iMbWidth: i32,
-        iCountMbNum: i32,
-        iSizeAllMbAlignCache: i32,
-    }
-    let mut sMbSizeMap = [SMbSizeMap::default(); MAX_DEPENDENCY_LAYER];
-    let mut iLineSizeY = [[0i32; 2]; MAX_DEPENDENCY_LAYER];
-    let mut iLineSizeUV = [[0i32; 2]; MAX_DEPENDENCY_LAYER];
-    let mut iMapSpatialIdx = [[0i32; 2]; MAX_DEPENDENCY_LAYER];
-    let mut iCountLayersNeedCs = [0i32; 2];
-    let mut iUnit2Size: i32 = 0;
-    let mut i: i32;
-    let mut iSpatialIdx: i32;
-    let mut iTemporalIdx: i32;
-
-    if kiNumSpatialLayers <= 0 || kiNumSpatialLayers > MAX_DEPENDENCY_LAYER as i32 {
-        return 1;
-    }
-
-    let iCntTid = if ctx.param().iTemporalLayerNum > 1 {
-        2
-    } else {
-        1
-    };
-
-    iSpatialIdx = 0;
-    while iSpatialIdx < kiNumSpatialLayers {
-        let kiTmpWidth = (ctx.param().sSpatialLayers[iSpatialIdx as usize].iVideoWidth + 15) >> 4;
-        let kiTmpHeight = (ctx.param().sSpatialLayers[iSpatialIdx as usize].iVideoHeight + 15) >> 4;
-        let mut iNumMb = kiTmpWidth * kiTmpHeight;
-
-        sMbSizeMap[iSpatialIdx as usize].iMbWidth = kiTmpWidth;
-        sMbSizeMap[iSpatialIdx as usize].iCountMbNum = iNumMb;
-
-        iNumMb *= 2; // sizeof(int16_t)
-        sMbSizeMap[iSpatialIdx as usize].iSizeAllMbAlignCache = iNumMb;
-        iUnit2Size += iNumMb;
-
-        iSpatialIdx += 1;
-    }
-
-    // Adaptive size_cs, size_fdec by implementation dependency
-    iTemporalIdx = 0;
-    while iTemporalIdx < iCntTid {
-        let kbBaseTemporalFlag = usize::from(iTemporalIdx == 0);
-
-        iSpatialIdx = 0;
-        while iSpatialIdx < kiNumSpatialLayers {
-            let fDlp = &ctx.param().sSpatialLayers[iSpatialIdx as usize];
-
-            let kiWidthPad = WELS_ALIGN(fDlp.iVideoWidth, 16) + (PADDING_LENGTH << 1);
-            iLineSizeY[iSpatialIdx as usize][kbBaseTemporalFlag] = WELS_ALIGN(kiWidthPad, 32);
-            iLineSizeUV[iSpatialIdx as usize][kbBaseTemporalFlag] = WELS_ALIGN(kiWidthPad >> 1, 16);
-
-            iMapSpatialIdx[iCountLayersNeedCs[kbBaseTemporalFlag] as usize][kbBaseTemporalFlag] =
-                iSpatialIdx;
-            iCountLayersNeedCs[kbBaseTemporalFlag] += 1;
-            iSpatialIdx += 1;
-        }
-        iTemporalIdx += 1;
-    }
-    // The dec and enc regions are counted in 24-`i32` blocks (`kiUnit1Size` is
-    // exactly one) and the coordinate tables in `i16`s (`iSizeAllMbAlignCache`
-    // is `iCountMbNum * sizeof(int16_t)`, so `iUnit2Size` bytes is
-    // `iUnit2Size / 2` entries per table).
-    let kiBlockCount =
-        (iCountLayersNeedCs[0] + iCountLayersNeedCs[1] + kiNumSpatialLayers).max(0) as usize;
-    let kiCoordLen = (iUnit2Size.max(0) as usize / 2) * 2;
-
-    ctx.pStrideTab = Some(Box::new(SStrideTables::new(kiBlockCount, kiCoordLen)));
-    let Some(pPtr) = ctx.pStrideTab.as_deref_mut() else {
-        return 1;
-    };
-
-    // Four cursors, as indices into the two typed stores, advanced region by region in
-    // the units the storage is made of.
-    let mut pBaseDec: u32 = 0; // iCountLayersNeedCs, in blocks
-    let mut pBaseEnc: u32 = (iCountLayersNeedCs[0] + iCountLayersNeedCs[1]).max(0) as u32;
-    let mut pBaseMbX: u32 = 0; // in i16 entries
-    let mut pBaseMbY: u32 = (iUnit2Size.max(0) as u32) / 2;
-
-    iTemporalIdx = 0;
-    while iTemporalIdx < iCntTid {
-        let kbBaseTemporalFlag = usize::from(iTemporalIdx == 0);
-
-        iSpatialIdx = 0;
-        while iSpatialIdx < iCountLayersNeedCs[kbBaseTemporalFlag] {
-            let kiActualSpatialIdx =
-                iMapSpatialIdx[iSpatialIdx as usize][kbBaseTemporalFlag] as usize;
-            let kiLumaWidth = iLineSizeY[kiActualSpatialIdx][kbBaseTemporalFlag];
-            let kiChromaWidth = iLineSizeUV[kiActualSpatialIdx][kbBaseTemporalFlag];
-
-            pPtr.pStrideDecBlockOffset[kiActualSpatialIdx][kbBaseTemporalFlag] = Some(pBaseDec);
-            WelsGetEncBlockStrideOffset(pPtr.i32_block24_mut(pBaseDec), kiLumaWidth, kiChromaWidth);
-            pBaseDec += 1;
-
-            iSpatialIdx += 1;
-        }
-        iTemporalIdx += 1;
-    }
-    iTemporalIdx = 0;
-    while iTemporalIdx < iCntTid {
-        let kbBaseTemporalFlag = usize::from(iTemporalIdx == 0);
-
-        iSpatialIdx = 0;
-        while iSpatialIdx < kiNumSpatialLayers {
-            let mut iMatchIndex: i32 = 0;
-            let mut bInMap = false;
-            let mut bMatchFlag = false;
-
-            i = 0;
-            while i < iCountLayersNeedCs[kbBaseTemporalFlag] {
-                let kiActualIdx = iMapSpatialIdx[i as usize][kbBaseTemporalFlag];
-                if kiActualIdx == iSpatialIdx {
-                    bInMap = true;
-                    break;
-                }
-                if !bMatchFlag {
-                    iMatchIndex = kiActualIdx;
-                    bMatchFlag = true;
-                }
-                i += 1;
-            }
-
-            if bInMap {
-                iSpatialIdx += 1;
-                continue;
-            }
-
-            // not in the spatial map: assign the matching one to it.
-            pPtr.pStrideDecBlockOffset[iSpatialIdx as usize][kbBaseTemporalFlag] =
-                pPtr.pStrideDecBlockOffset[iMatchIndex as usize][kbBaseTemporalFlag];
-
-            iSpatialIdx += 1;
-        }
-        iTemporalIdx += 1;
-    }
-
-    iSpatialIdx = 0;
-    while iSpatialIdx < kiNumSpatialLayers {
-        let kiAllocMbSize = sMbSizeMap[iSpatialIdx as usize].iSizeAllMbAlignCache;
-
-        pPtr.pStrideEncBlockOffset[iSpatialIdx as usize] = Some(pBaseEnc);
-
-        pPtr.pMbIndexX[iSpatialIdx as usize] = Some(pBaseMbX);
-        pPtr.pMbIndexY[iSpatialIdx as usize] = Some(pBaseMbY);
-
-        pBaseEnc += 1;
-        // `iSizeAllMbAlignCache` is bytes; the store counts `i16`s.
-        pBaseMbX += (kiAllocMbSize as u32) / 2;
-        pBaseMbY += (kiAllocMbSize as u32) / 2;
-
-        iSpatialIdx += 1;
-    }
-
-    while iSpatialIdx < MAX_DEPENDENCY_LAYER as i32 {
-        pPtr.pStrideDecBlockOffset[iSpatialIdx as usize][0] = None;
-        pPtr.pStrideDecBlockOffset[iSpatialIdx as usize][1] = None;
-        pPtr.pStrideEncBlockOffset[iSpatialIdx as usize] = None;
-        pPtr.pMbIndexX[iSpatialIdx as usize] = None;
-        pPtr.pMbIndexY[iSpatialIdx as usize] = None;
-
-        iSpatialIdx += 1;
-    }
-
-    // initialize pMbIndexX and pMbIndexY tables as below
-
-    let iMaxMbWidth = WELS_ALIGN(sMbSizeMap[(kiNumSpatialLayers - 1) as usize].iMbWidth, 4);
-    let iRowSize = iMaxMbWidth * 2;
-
-    let mut sTmpRow = vec![0i16; (iRowSize as usize).div_ceil(size_of::<i16>())];
-    // initialize the scratch row: 0, 1, 2, ...
-    for (idx, v) in sTmpRow.iter_mut().take(iMaxMbWidth as usize).enumerate() {
-        *v = idx as i16;
-    }
-
-    iSpatialIdx = kiNumSpatialLayers;
-    loop {
-        iSpatialIdx -= 1;
-        if iSpatialIdx < 0 {
-            break;
-        }
-        let kiMbWidth = sMbSizeMap[iSpatialIdx as usize].iMbWidth;
-        let kiMbHeight = sMbSizeMap[iSpatialIdx as usize].iCountMbNum / kiMbWidth;
-        if let Some(off) = pPtr.pMbIndexX[iSpatialIdx as usize] {
-            let kpRegion = pPtr.i16_region_mut(off, (kiMbWidth * kiMbHeight) as usize);
-            for row in kpRegion.chunks_exact_mut(kiMbWidth as usize) {
-                row.copy_from_slice(&sTmpRow[..kiMbWidth as usize]);
-            }
-        }
-    }
-
-    sTmpRow.fill(0);
-    let iMaxMbHeight = sMbSizeMap[(kiNumSpatialLayers - 1) as usize].iCountMbNum
-        / sMbSizeMap[(kiNumSpatialLayers - 1) as usize].iMbWidth;
-    i = 0;
-    loop {
-        iSpatialIdx = kiNumSpatialLayers - 1;
-        while iSpatialIdx >= 0 {
-            let kiMbWidth = sMbSizeMap[iSpatialIdx as usize].iMbWidth;
-            let kiMbHeight = sMbSizeMap[iSpatialIdx as usize].iCountMbNum / kiMbWidth;
-            if i < kiMbHeight {
-                if let Some(off) = pPtr.pMbIndexY[iSpatialIdx as usize] {
-                    let kpRegion = pPtr.i16_region_mut(off, (kiMbWidth * kiMbHeight) as usize);
-                    kpRegion[(i * kiMbWidth) as usize..][..kiMbWidth as usize]
-                        .copy_from_slice(&sTmpRow[..kiMbWidth as usize]);
-                }
-            }
-            iSpatialIdx -= 1;
-        }
-        i += 1;
-        if i >= iMaxMbHeight {
-            break;
-        }
-
-        // The scratch becomes a row of the value `i`.
-        sTmpRow[..iMaxMbWidth as usize].fill(i as i16);
-    }
-
-    drop(sTmpRow);
-
-    0
-}
-
 /// `GetMvMvdRange` — encoder_ext.cpp:1508.
 pub fn GetMvMvdRange(pParam: &SWelsSvcCodingParam, iMvRange: &mut i32, iMvdRange: &mut i32) {
     let mut iMinLevelIdc = ELevelIdc::LEVEL_5_2;
@@ -538,7 +286,7 @@ pub fn GetMvMvdRange(pParam: &SWelsSvcCodingParam, iMvRange: &mut i32, iMvdRange
 /// `InitMbInfo` — encoder_ext.cpp:835 (file-static).
 ///
 /// Computes every `SMB`'s position and neighbour-availability mask.
-fn InitMbInfo(kpMbIndexX: &[i16], kpMbIndexY: &[i16], pLayer: &mut SDqLayer) {
+fn InitMbInfo(pLayer: &mut SDqLayer) {
     let iMbWidth = pLayer.iMbWidth as i32;
     let iMbHeight = pLayer.iMbHeight as i32;
     let iMbNum = iMbWidth * iMbHeight;
@@ -553,8 +301,8 @@ fn InitMbInfo(kpMbIndexX: &[i16], kpMbIndexY: &[i16], pLayer: &mut SDqLayer) {
     for iIdx in 0..iMbNum as usize {
         let pMb = mbs.at_mut(iIdx);
 
-        pMb.iMbX = kpMbIndexX[iIdx];
-        pMb.iMbY = kpMbIndexY[iIdx];
+        pMb.iMbX = (iIdx as i32 % iMbWidth) as i16;
+        pMb.iMbY = (iIdx as i32 / iMbWidth) as i16;
         pMb.iMbXY = iIdx as i32;
 
         // [0..65535] > 36864 of LEVEL5.2
@@ -602,25 +350,14 @@ pub fn InitMbListD(ctx: &mut sWelsEncCtx) -> i32 {
     for i in 0..iNumDlayer as usize {
         let iMbWidth = (ctx.param().sSpatialLayers[i].iVideoWidth + 15) >> 4;
         let iMbHeight = (ctx.param().sSpatialLayers[i].iVideoHeight + 15) >> 4;
-        let sWelsEncCtx {
-            pStrideTab,
-            ppDqLayerList,
-            ..
-        } = &mut *ctx;
-        let Some(pLayer) = ppDqLayerList.get_mut(i).and_then(|l| l.as_deref_mut()) else {
+        let Some(pLayer) = ctx.ppDqLayerList.get_mut(i).and_then(|l| l.as_deref_mut()) else {
             return 1;
         };
         pLayer.sMbDataP = MbArray::new(
             MbDims::new(iMbWidth as usize, iMbHeight as usize),
             SMB::default(),
         );
-        let Some((kpMbIndexX, kpMbIndexY)) = pStrideTab
-            .as_ref()
-            .and_then(|tab| tab.MbIndexXY(i, (iMbWidth * iMbHeight) as usize))
-        else {
-            return 1;
-        };
-        InitMbInfo(kpMbIndexX, kpMbIndexY, pLayer);
+        InitMbInfo(pLayer);
     }
 
     0
@@ -692,24 +429,6 @@ pub fn InitDqLayers(
         let mut i: u32 = 0;
         let kiWidth = ctx.param().sSpatialLayers[iDlayerIndex as usize].iVideoWidth;
         let kiHeight = ctx.param().sSpatialLayers[iDlayerIndex as usize].iVideoHeight;
-        // with iWidth of horizon
-        let mut iPicWidth = WELS_ALIGN(kiWidth, MB_WIDTH_LUMA) + (PADDING_LENGTH << 1);
-        let mut iPicChromaWidth = iPicWidth >> 1;
-
-        // 32 (or 16 for chroma below) to match the original implementation here rather
-        // than iCacheLineSize
-        iPicWidth = WELS_ALIGN(iPicWidth, 32);
-        iPicChromaWidth = WELS_ALIGN(iPicChromaWidth, 16);
-
-        {
-            let Some(tab) = ctx.pStrideTab.as_deref_mut() else {
-                return 1;
-            };
-            let Some(kuiOff) = tab.pStrideEncBlockOffset[iDlayerIndex as usize] else {
-                return 1;
-            };
-            WelsGetEncBlockStrideOffset(tab.i32_block24_mut(kuiOff), iPicWidth, iPicChromaWidth);
-        }
 
         // Reference list.
         let mut pending: Vec<Box<SPicture>> = Vec::new();
@@ -756,7 +475,7 @@ pub fn InitDqLayers(
             pParamInternal.bEncCurFrmAsIdrFlag = true; // make sure the first frame is IDR
         }
 
-        let mut pDqLayerBox = Box::new(SDqLayer::new(LayerIdx(iDlayerIndex as u8)));
+        let mut pDqLayerBox = Box::new(SDqLayer::new());
 
         pDqLayerBox.iMbWidth = kiMbW as i16;
         pDqLayerBox.iMbHeight = kiMbH as i16;
@@ -988,7 +707,6 @@ pub fn RequestMemorySvc(
                 crate::encoder::svc_enc_slice_segment::AVERSLICENUM_CONSTRAINT as u32,
                 (iLayerBsSize as u32 / kuiSliceSizeConstraint) + 1,
             );
-            ctx.iMaxSliceCount = std::cmp::max(ctx.iMaxSliceCount, uiMaxSliceNumEstimation as i32);
             iSliceBufferSize = ((std::cmp::max(
                 kuiSliceSizeConstraint,
                 iLayerBsSize as u32 / uiMaxSliceNumEstimation,
@@ -997,7 +715,6 @@ pub fn RequestMemorySvc(
                 + MAX_MACROBLOCK_SIZE_IN_BYTE_x2;
             iMaxLayerBsSize = iSliceBufferSize * uiMaxSliceNumEstimation as i32;
         } else {
-            ctx.iMaxSliceCount = std::cmp::max(ctx.iMaxSliceCount, kuiSliceNum as i32);
             if ctx.param().bUseLoadBalancing {
                 iSliceBufferSize = iLayerBsSize + MAX_MACROBLOCK_SIZE_IN_BYTE_x2;
             } else {
@@ -1064,11 +781,6 @@ pub fn RequestMemorySvc(
         ResetLtrState(ctx_ltr_at(&mut *ctx, i));
     }
 
-    // stride tables
-    if AllocStrideTables(ctx, kiNumDependencyLayers) != 0 {
-        return 1;
-    }
-
     // Rate control module memory allocation; allocated once.
     ctx.pWelsSvcRc = (0..kiNumDependencyLayers as usize)
         .map(|_| crate::encoder::rc::SWelsSvcRc::default())
@@ -1076,6 +788,7 @@ pub fn RequestMemorySvc(
 
     // pVaa memory allocation — encoder_ext.cpp:1707-1718.
     let kbBgd = ctx.param().bEnableBackgroundDetection;
+    let kbAq = ctx.param().bEnableAdaptiveQuant;
     let kiMaxNumRef = ctx.param().iMaxNumRefFrame;
     if ctx.param().iUsageType == SCREEN_CONTENT_REAL_TIME {
         // `RequestMemoryVaaScreen` (encoder_ext.cpp:1478-1491): one allocation of
@@ -1086,7 +799,7 @@ pub fn RequestMemorySvc(
             .min(crate::encoder::wels_preprocess::SBlockStaticIdcStore::MAX_ROWS);
         let stride = (iCountMaxMbNum.max(0) as usize) << 2;
         let mut ext = SVAAFrameInfoExt {
-            sVaaFrameInfo: *SVAAFrameInfo::new(iCountMaxMbNum, kbBgd),
+            sVaaFrameInfo: *SVAAFrameInfo::new(iCountMaxMbNum, kbBgd, kbAq),
             ..Default::default()
         };
         ext.pVaaBlockStaticIdc.alloc(rows, stride);
@@ -1095,6 +808,7 @@ pub fn RequestMemorySvc(
         ctx.pVaa = Some(Box::new(VaaBlock::Base(*SVAAFrameInfo::new(
             iCountMaxMbNum,
             kbBgd,
+            kbAq,
         ))));
     }
 
@@ -1329,16 +1043,12 @@ pub fn WelsInitEncoderExt(
     }
 
     ctxBox.iActiveThreadsNum = pCodingParam.iMultipleThreadIdc as i16;
-    ctxBox.iMaxSliceCount = iSliceNum as i32;
     iRet = RequestMemorySvc(&mut ctxBox, pExistingParasetList);
     if iRet != 0 {
         WelsUninitEncoderExt(Some(ctxBox));
         return iRet;
     }
 
-    if pCodingParam.iEntropyCodingModeFlag != 0 {
-        WelsCabacInit(&mut ctxBox);
-    }
     let iRCMode = ctxBox.param().iRCMode;
     WelsRcInitModule(&mut ctxBox, iRCMode);
 
@@ -1511,70 +1221,6 @@ pub fn PrefetchReferencePicture(pCtx: &mut sWelsEncCtx, keFrameType: EVideoFrame
     }
 }
 
-/// Resets bitstream statistics and layer information in SFrameBSInfo for a new frame.
-pub fn ClearFrameBsInfo(pCtx: &mut sWelsEncCtx, pFbi: &mut SFrameBSInfo) {
-    pFbi.sLayerInfo[0].pBsBuf = pCtx.frame_bs();
-    {
-        // The frame's first layer starts at entry 0 of `pOut.sNalLen`.
-        let pOut = pCtx.out_mut();
-        pOut.iNalLenBase = 0;
-        pFbi.sLayerInfo[0].pNalLengthInByte = pOut.nal_len_ptr();
-    }
-
-    for i in 0..(pFbi.iLayerNum.max(0) as usize).min(pFbi.sLayerInfo.len()) {
-        pFbi.sLayerInfo[i].iNalCount = 0;
-        pFbi.sLayerInfo[i].eFrameType = EVideoFrameType::videoFrameTypeSkip;
-    }
-    pFbi.iLayerNum = 0;
-    pFbi.iFrameSizeInBytes = 0;
-}
-
-/// `encoder_ext.cpp:3341`. Roll the encoder state back one frame after the rate
-/// controller decides to drop it.
-pub fn StackBackEncoderStatus(pEncCtx: &mut sWelsEncCtx, keFrameType: EVideoFrameType) {
-    let kiDid = pEncCtx.uiDependencyId as usize;
-    let kiLog2MaxPocLsb = ctx_sps_ref(pEncCtx).map_or(0, |s| s.iLog2MaxPocLsb);
-
-    // for bitstream writing
-    pEncCtx.iPosBsBuffer = 0; // reset bs buffer position
-    pEncCtx.out_mut().iNalIndex = 0; // reset NAL index
-    pEncCtx.out_mut().iLayerBsIndex = 0; // reset index of Layer Bs
-
-    pEncCtx.out_mut().sBsWrite = BsWriter::new();
-
-    if keFrameType == EVideoFrameType::videoFrameTypeP
-        || keFrameType == EVideoFrameType::videoFrameTypeI
-    {
-        {
-            let pParamInternal = &mut pEncCtx.param_mut().sDependencyLayers[kiDid];
-            pParamInternal.iFrameIndex -= 1;
-            if pParamInternal.iPOC != 0 {
-                pParamInternal.iPOC -= 2;
-            } else {
-                pParamInternal.iPOC = (1 << kiLog2MaxPocLsb) - 2;
-            }
-        }
-
-        let iDid = pEncCtx.uiDependencyId as i32;
-        LoadBackFrameNum(pEncCtx, iDid);
-
-        pEncCtx.eNalType = EWelsNalUnitType::NAL_UNIT_CODED_SLICE;
-        pEncCtx.eSliceType = EWelsSliceType::P_SLICE;
-        // eNalPriority is not stacked back: it is updated at the start of coding a frame.
-    } else if keFrameType == EVideoFrameType::videoFrameTypeIDR {
-        pEncCtx.param_mut().sDependencyLayers[kiDid].uiIdrPicId -= 1;
-        // set the next frame to be IDR
-        let iDid = pEncCtx.uiDependencyId as i32;
-        ForceCodingIDR(pEncCtx, iDid);
-    } else {
-        // B pictures are not supported now
-        debug_assert!(false, "StackBackEncoderStatus: unsupported frame type");
-    }
-
-    // No need to stack back RC info -- it is still useful for later RQ model
-    // calculation -- nor MB slicing info for dynamic balancing.
-}
-
 /// `encoder_ext.cpp:2534`. Bind the current DQ layer to this frame's parameter sets,
 /// NAL header and picture buffers.
 pub fn WelsInitCurrentLayer(pCtx: &mut sWelsEncCtx, _kiWidth: i32, _kiHeight: i32) -> i32 {
@@ -1617,8 +1263,6 @@ pub fn WelsInitCurrentLayer(pCtx: &mut sWelsEncCtx, _kiWidth: i32, _kiHeight: i3
     let mut iIdx = 0;
     while iIdx < iSliceCount {
         if let Some(pSlice) = slice_in_layer_mut(&mut *pCurDq, iIdx) {
-            pSlice.sSliceHeaderExt.sSliceHeader.iPpsId = iCurPpsId;
-            pSlice.sSliceHeaderExt.sSliceHeader.iSpsId = iCurSpsId;
             pSlice.bSliceHeaderExtFlag = kbSliceHeaderExtFlag;
         }
         iIdx += 1;
@@ -1918,15 +1562,8 @@ pub fn PreprocessSliceCoding(pCtx: &mut sWelsEncCtx) {
             .take();
         let mut out = (false, false);
         if let Some(p) = prep.as_deref_mut() {
-            p.iHighFreMbCount = 0; // :2732
-            // `:2737-2739`. Both divisions are integer, and the first numerator is the
-            // zero just written, so the percentage is always 0.
-            p.bFMESwitchFlag = CalcFMESwitchFlag(
-                p.uiFMEGoodFrameCount,
-                p.iHighFreMbCount * 100 / kiMbSize,
-                kiFrameSad / kiMbSize,
-                kbScroll,
-            );
+            p.bFMESwitchFlag =
+                CalcFMESwitchFlag(p.uiFMEGoodFrameCount, 0, kiFrameSad / kiMbSize, kbScroll);
             let kbSwitch = p.bFMESwitchFlag;
 
             // `:2742`: the storage is the reconstruction's on every path — under LTR
@@ -2678,6 +2315,7 @@ struct SingleSliceGuard<'ctx> {
     out_bs_write: BsWriter,
     mb_data: MbArray<SMB>,
     restore_buf: Vec<u8>,
+    sea_scratch: SeaScratch,
     pics: TakenFramePics,
 }
 
@@ -2696,6 +2334,7 @@ impl<'ctx> SingleSliceGuard<'ctx> {
         // single-threaded encode names (`kiSliceIdx % iActiveThreadsNum` with one
         // thread). Empty means never allocated for this configuration.
         let restore_buf = std::mem::take(&mut pCtx.pDynamicBsBuffer[0]);
+        let sea_scratch = std::mem::take(&mut pCtx.sSeaScratch[0]);
         let pics = TakenFramePics::take(pCtx);
         Self {
             pCtx,
@@ -2705,6 +2344,7 @@ impl<'ctx> SingleSliceGuard<'ctx> {
             out_bs_write,
             mb_data,
             restore_buf,
+            sea_scratch,
             pics,
         }
     }
@@ -2713,6 +2353,7 @@ impl<'ctx> SingleSliceGuard<'ctx> {
 impl Drop for SingleSliceGuard<'_> {
     fn drop(&mut self) {
         self.pics.restore_mut(self.pCtx);
+        self.pCtx.sSeaScratch[0] = std::mem::take(&mut self.sea_scratch);
         self.pCtx.pDynamicBsBuffer[0] = std::mem::take(&mut self.restore_buf);
         let pCurLayer = current_layer_expect_mut(self.pCtx);
         pCurLayer.sMbDataP = std::mem::replace(&mut self.mb_data, MbArray::empty());
@@ -2755,6 +2396,7 @@ fn code_and_encapsulate_slice(
             out_bs_write,
             mb_data,
             restore_buf,
+            sea_scratch,
             pics,
             ..
         } = &mut guard;
@@ -2794,17 +2436,19 @@ fn code_and_encapsulate_slice(
             Some(restore_buf.as_mut_slice())
         };
         let mut sBands = pics.whole_bands();
-        WelsCodeOneSlice(
-            pCtx,
-            &mut *pCurSlice,
-            keNalType as i32,
-            out_bs_buf.as_mut_slice(),
-            &mut pCtxOutBs,
-            &mut sMbWindow,
-            &mut sBands,
-            pRestoreBuf,
-            pNextSlice,
-        )
+        with_sea_scratch(sea_scratch, pCurSlice, |pCurSlice| {
+            WelsCodeOneSlice(
+                pCtx,
+                pCurSlice,
+                keNalType as i32,
+                out_bs_buf.as_mut_slice(),
+                &mut pCtxOutBs,
+                &mut sMbWindow,
+                &mut sBands,
+                pRestoreBuf,
+                pNextSlice,
+            )
+        })
     };
     if iCodeRet != ENC_RETURN_SUCCESS {
         return Err(iCodeRet);
@@ -3479,23 +3123,6 @@ pub fn WelsEncoderEncodeExt(
                 return err;
             }
 
-            if pCtx
-                .func_list()
-                .pfRc
-                .WelsRcPostFrameSkipping(pCtx, iCurDid as i32, pFbi.uiTimeStamp)
-            {
-                StackBackEncoderStatus(pCtx, eFrameType);
-                ClearFrameBsInfo(pCtx, &mut *pFbi);
-
-                pCtx.func_list()
-                    .pfRc
-                    .WelsUpdateBufferWhenSkip(pCtx, iCurDid as i32);
-
-                WelsRcPostFrameSkippedUpdate(pCtx, iCurDid as i32);
-                pCtx.iEncoderError = ENC_RETURN_SUCCESS;
-                return ENC_RETURN_SUCCESS;
-            }
-
             // deblocking filter. ENABLE_FRAME_DUMP is not defined, so the temporal-id
             // clause is compiled in.
             if !current_layer_expect(pCtx).bDeblockingParallelFlag
@@ -3610,7 +3237,6 @@ pub fn WelsEncoderEncodeExt(
 
             let did = pCtx.uiDependencyId as usize;
             let pRc = pCtx.rc_at_mut(did);
-            pRc.iPaddingBitrateStat += pRc.iPaddingSize;
             pRc.iPaddingSize = 0;
 
             pFbi.sLayerInfo[iLbi].uiSpatialId = 0;
@@ -3809,7 +3435,6 @@ mod tests {
             ENC_RETURN_SUCCESS
         );
         ctxBox.iActiveThreadsNum = param.iMultipleThreadIdc as i16;
-        ctxBox.iMaxSliceCount = iSliceNum as i32;
 
         assert_eq!(RequestMemorySvc(&mut ctxBox, None), 0, "RequestMemorySvc");
         ctxBox
@@ -3886,7 +3511,6 @@ mod tests {
             Some(pCtx.ref_list(0).expect("just checked").pRef.at(0))
         );
 
-        assert!(pCtx.pStrideTab.is_some());
         assert!(!pCtx.mvd_cost_table().is_empty());
         assert_eq!(
             pCtx.eRefStrategy,
@@ -4136,7 +3760,9 @@ mod tests {
             .pSliceBuffer
             .len();
         let mb_len = current_layer_expect(&pCtx).sMbDataP.as_slice().len();
-        assert!(out_bs_len > 0 && bank_len > 0 && mb_len > 0);
+        pCtx.sSeaScratch[0].reserve_for_test(256);
+        let sea_cap = pCtx.sSeaScratch[0].capacity();
+        assert!(out_bs_len > 0 && bank_len > 0 && mb_len > 0 && sea_cap >= 256);
 
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = SingleSliceGuard::take(&mut pCtx, 0);
@@ -4144,6 +3770,7 @@ mod tests {
         }));
         assert!(res.is_err());
         assert_eq!(pCtx.out().sBsBuffer.len(), out_bs_len);
+        assert_eq!(pCtx.sSeaScratch[0].capacity(), sea_cap);
         assert_eq!(
             current_layer_expect(&pCtx).sSliceBufferInfo[0]
                 .pSliceBuffer

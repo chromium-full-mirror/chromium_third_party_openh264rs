@@ -37,10 +37,6 @@
  * intra prediction algorithms according to ITU-T H.264 / ISO/IEC 14496-10.
  */
 
-pub const I4x4_COUNT: usize = 4;
-pub const I8x8_COUNT: usize = 8;
-pub const I16x16_COUNT: usize = 16;
-
 use crate::safe::plane::{PlaneCursorMut, RefSamples};
 
 pub use crate::common::macros::WelsClip1;

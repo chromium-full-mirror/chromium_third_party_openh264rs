@@ -39,7 +39,7 @@ use openh264rs::encoder::get_intra_predictor as ipred;
 use openh264rs::encoder::sample as satd_ref;
 use openh264rs::processing::vaacalc as vaa_ref;
 use openh264rs::safe::plane::{PaddedPlane, PlaneCursor, PlaneCursorMut};
-#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[cfg(target_arch = "aarch64")]
 use openh264rs::simd::aarch64 as isa;
 #[cfg(target_arch = "x86_64")]
 use openh264rs::simd::x86_64 as isa;
@@ -131,9 +131,9 @@ where
 /// intrinsic module — a cfg-stripped statement takes its whole expression with it.
 macro_rules! row {
     ($rows:expr, $name:expr, $scalar:expr, $isa:expr) => {{
-        #[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri))))]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         run2(&mut $rows, $name, $scalar, Some($isa));
-        #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri)))))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         run2(&mut $rows, $name, $scalar, None::<fn(bool) -> u64>);
     }};
 }
@@ -786,20 +786,6 @@ fn dct_rows(rows: &mut Vec<Row>) {
     let span4x4 = 3 * STRIDE + 4;
     row!(
         *rows,
-        "idct t4 in place",
-        |c| {
-            r0.out[ANCHOR..ANCHOR + span4x4].copy_from_slice(&r0.a[ANCHOR..ANCHOR + span4x4]);
-            dec_aux::idct_t4_rec_in_place_c(&mut cur_mut(&mut r0.out), black_box(&res));
-            out_sum(&r0.out, c)
-        },
-        |c| {
-            r1.out[ANCHOR..ANCHOR + span4x4].copy_from_slice(&r1.a[ANCHOR..ANCHOR + span4x4]);
-            isa::dct::idct_t4_rec_in_place(&mut cur_mut(&mut r1.out), black_box(&res));
-            out_sum(&r1.out, c)
-        }
-    );
-    row!(
-        *rows,
         "idct res_add_pred (decoder)",
         |c| {
             r0.out[ANCHOR..ANCHOR + span4x4].copy_from_slice(&r0.a[ANCHOR..ANCHOR + span4x4]);
@@ -830,8 +816,8 @@ fn dct_rows(rows: &mut Vec<Row>) {
 }
 
 fn quant_rows(rows: &mut Vec<Row>) {
-    let ff = enc_aux::G_KI_QUANT_INTER_FF.0[22];
-    let mf = enc_aux::g_kiQuantMF[22];
+    let ff = openh264rs::common::common_tables::g_kiQuantInterFF[22];
+    let mf = openh264rs::common::common_tables::g_kiQuantMF[22];
     let in16: [i16; 16] = coeffs(11, 1500);
     let in64: [i16; 64] = coeffs(13, 1500);
     let sum16 = |d: &[i16; 16], c: bool| if c { fnv16(d) } else { d[0] as u16 as u64 };
@@ -1556,7 +1542,7 @@ fn deblock_rows(rows: &mut Vec<Row>) {
         if c {
             fnv(p.as_slice())
         } else {
-            p.at(0, 0) as u64
+            p.row(0, 0, 1)[0] as u64
         }
     };
     let reset = |dst: &mut PaddedPlane, src: &PaddedPlane| {

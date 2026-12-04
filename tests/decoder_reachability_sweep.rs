@@ -88,10 +88,9 @@ pub(crate) fn every_res_stream_under_every_concealment_mode_reaches_a_known_set_
         files.len()
     );
 
-    // Forked across the asset list: the decodes are independent — one decoder object
+    // Forked across the asset list: the decodes are independent — one `Decoder`
     // per (stream, mode, declaration), created and destroyed inside the thread that
-    // uses it, and no `*mut ISVCDecoder` ever crosses a thread. Nothing here relies on
-    // `Decoder` being `Send`, which it is not.
+    // uses it.
     let nthreads = std::thread::available_parallelism()
         .map_or(4, |n| n.get())
         .min(files.len().max(1));
@@ -108,9 +107,7 @@ pub(crate) fn every_res_stream_under_every_concealment_mode_reaches_a_known_set_
                     let name = path.file_name().unwrap().to_string_lossy().into_owned();
                     for &ec in &EC_MODES {
                         for &bs in &BS_TYPES {
-                            // The decode itself is the abort test: an `extern "C"`
-                            // thunk that panics kills this process and no assertion
-                            // below ever runs.
+                            // Any panic inside `decode` / `decode_no_delay` fails this test.
                             let bits = sweep_one(&data, ec, bs);
                             decodes += 1;
                             union_bits |= bits;

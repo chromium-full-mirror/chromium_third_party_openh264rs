@@ -13,10 +13,6 @@ mod common;
 
 use common::frame_gen::{fill_camera_frame, xorshift32};
 use openh264rs::api::codec_api::*;
-use openh264rs::encoder::ref_list_mgr_svc::{
-    IDR_RECOVERY_REQUEST, LTR_MARKING_FAILED, LTR_MARKING_SUCCESS, LTR_RECOVERY_REQUEST,
-    NO_RECOVERY_REQUSET,
-};
 
 #[derive(Clone, Copy)]
 struct LtrTestParam {

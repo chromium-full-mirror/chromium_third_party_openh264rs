@@ -45,97 +45,18 @@ use crate::safe::plane::PlaneCursorMut;
 // Constants & Defines
 // ---------------------------------------------------------------------------
 
-pub const MAX_PRED_MODE_ID_I16x16: usize = 3;
-pub const MAX_PRED_MODE_ID_CHROMA: usize = 3;
-pub const MAX_PRED_MODE_ID_I4x4: usize = 8;
-pub const WELS_QP_MAX: usize = 51;
-
 pub const IMinInt32: i32 = -0x7FFFFFFF;
-
-pub const NEW_CTX_OFFSET_MB_TYPE_I: usize = 3;
-pub const NEW_CTX_OFFSET_SKIP: usize = 11;
-pub const NEW_CTX_OFFSET_SUBMB_TYPE: usize = 21;
-pub const NEW_CTX_OFFSET_B_SUBMB_TYPE: usize = 36;
-pub const NEW_CTX_OFFSET_MVD: usize = 40;
-pub const NEW_CTX_OFFSET_REF_NO: usize = 54;
-pub const NEW_CTX_OFFSET_DELTA_QP: usize = 60;
-pub const NEW_CTX_OFFSET_IPR: usize = 68;
-pub const NEW_CTX_OFFSET_CIPR: usize = 64;
-pub const NEW_CTX_OFFSET_CBP: usize = 73;
-pub const NEW_CTX_OFFSET_CBF: usize = 85;
-pub const NEW_CTX_OFFSET_MAP: usize = 105;
-pub const NEW_CTX_OFFSET_LAST: usize = 166;
-pub const NEW_CTX_OFFSET_ONE: usize = 227;
-pub const NEW_CTX_OFFSET_ABS: usize = 232;
-pub const NEW_CTX_OFFSET_TS_8x8_FLAG: usize = 399;
-pub const CTX_NUM_MVD: usize = 7;
-pub const CTX_NUM_CBP: usize = 4;
-pub const NEW_CTX_OFFSET_TRANSFORM_SIZE_8X8_FLAG: usize = 399;
-pub const NEW_CTX_OFFSET_MAP_8x8: usize = 402;
-pub const NEW_CTX_OFFSET_LAST_8x8: usize = 417;
-pub const NEW_CTX_OFFSET_ONE_8x8: usize = 426;
-pub const NEW_CTX_OFFSET_ABS_8x8: usize = 431;
 
 pub const SPS_PPS_BS_SIZE: usize = 128;
 
-pub const OVERWRITE_NONE: i32 = 0;
-pub const OVERWRITE_PPS: i32 = 1;
-pub const OVERWRITE_SPS: i32 = 1 << 1;
-pub const OVERWRITE_SUBSETSPS: i32 = 1 << 2;
-
 pub const MAX_REF_PIC_COUNT: usize = 16;
-pub const MIN_REF_PIC_COUNT: usize = 1;
-pub const MAX_SHORT_REF_COUNT: usize = 16;
-pub const MAX_LONG_REF_COUNT: usize = 16;
 pub const MAX_DPB_COUNT: usize = MAX_REF_PIC_COUNT + 1; // 17
 pub const MAX_SPS_COUNT: usize = 32;
 pub const MAX_PPS_COUNT: usize = 256;
 pub const MAX_LAYER_NUM: usize = 8;
 pub const LIST_0: usize = 0;
-pub const LIST_1: usize = 1;
 pub const LIST_A: usize = 2;
-pub const MB_BLOCK4x4_NUM: usize = 16;
-pub const MV_A: usize = 2;
-pub const MB_COEFF_LIST_SIZE: usize = 256 + ((8 * 8) << 1); // 384
-pub const MB_PARTITION_SIZE: usize = 4;
-pub const MB_SUB_PARTITION_SIZE: usize = 4;
 pub const WELS_CONTEXT_COUNT: usize = 460;
-
-// Return & Error codes
-pub const ERR_NONE: i32 = 0;
-pub const ERR_INFO_INVALID_PARAM: i32 = 1;
-pub const ERR_INFO_OUT_OF_MEMORY: i32 = 2;
-pub const ERR_INFO_INVALID_PTR: i32 = 3;
-
-pub const dsErrorFree: i32 = 0x00;
-pub const dsFramePending: i32 = 0x01;
-pub const dsRefLost: i32 = 0x02;
-pub const dsBitstreamError: i32 = 0x04;
-pub const dsDepLayerLost: i32 = 0x08;
-pub const dsNoParamSets: i32 = 0x10;
-pub const dsDataErrorConcealed: i32 = 0x20;
-pub const dsRefListNullPtrs: i32 = 0x40;
-pub const dsInvalidArgument: i32 = 0x1000;
-pub const dsInitialOptExpected: i32 = 0x2000;
-pub const dsOutOfMemory: i32 = 0x4000;
-pub const dsDstBufNeedExpan: i32 = 0x8000;
-
-// Error Concealment Modes
-pub const ERROR_CON_DISABLE: i32 = 0;
-pub const ERROR_CON_FRAME_COPY: i32 = 1;
-pub const ERROR_CON_SLICE_COPY: i32 = 2;
-pub const ERROR_CON_FRAME_COPY_CROSS_IDR: i32 = 3;
-pub const ERROR_CON_SLICE_COPY_CROSS_IDR: i32 = 4;
-pub const ERROR_CON_SLICE_COPY_CROSS_IDR_FREEZE_RES_CHANGE: i32 = 5;
-pub const ERROR_CON_SLICE_MV_COPY_CROSS_IDR: i32 = 6;
-pub const ERROR_CON_SLICE_MV_COPY_CROSS_IDR_FREEZE_RES_CHANGE: i32 = 7;
-
-// Slice Types
-pub const P_SLICE: i32 = 0;
-pub const B_SLICE: i32 = 1;
-pub const I_SLICE: i32 = 2;
-pub const SP_SLICE: i32 = 3;
-pub const SI_SLICE: i32 = 4;
 
 // Prediction Mode Index Identifiers
 pub const I16_PRED_V: usize = 0;
@@ -155,23 +76,15 @@ pub const I4_PRED_VR: usize = 5;
 pub const I4_PRED_HD: usize = 6;
 pub const I4_PRED_VL: usize = 7;
 pub const I4_PRED_HU: usize = 8;
-pub const I4_PRED_DC_L: usize = 9;
-pub const I4_PRED_DC_T: usize = 10;
-pub const I4_PRED_DC_128: usize = 11;
-pub const I4_PRED_DDL_TOP: usize = 12;
-pub const I4_PRED_VL_TOP: usize = 13;
 
 pub const C_PRED_DC: usize = 0;
 pub const C_PRED_H: usize = 1;
 pub const C_PRED_V: usize = 2;
 pub const C_PRED_P: usize = 3;
-pub const C_PRED_DC_L: usize = 4;
 pub const C_PRED_DC_T: usize = 5;
-pub const C_PRED_DC_128: usize = 6;
 
-// `FEEDBACK_VCL_NAL_IN_AU` — `codec_app_def.h:190-194`, the three values
-// `DECODER_OPTION_VCL_NAL` reports.
-pub const FEEDBACK_NON_VCL_NAL: i32 = 0;
+// `FEEDBACK_VCL_NAL_IN_AU` — `codec_app_def.h:190-194`, values reported by
+// `DECODER_OPTION_VCL_NAL`.
 pub const FEEDBACK_VCL_NAL: i32 = 1;
 pub const FEEDBACK_UNKNOWN_NAL: i32 = 2;
 
@@ -262,7 +175,7 @@ pub use crate::decoder::parameter_sets::{SPps, SSps, SSubsetSps};
 
 pub use crate::decoder::nalu::{SNalUnit, SNalUnitHeader, SNalUnitHeaderExt};
 
-pub use crate::decoder::slice::{SRefBasePicMarking, SSliceHeader, SSliceHeaderExt};
+pub use crate::decoder::slice::SSliceHeader;
 
 /// Allocates `[val; N]` directly on the heap via `Vec`, avoiding an `N`-element
 /// temporary array on the caller's stack.
@@ -287,19 +200,9 @@ pub struct SWelsDecoderSpsPpsCTX {
     pub bSpsExistAheadFlag: bool,
     pub bSubspsExistAheadFlag: bool,
     pub bPpsExistAheadFlag: bool,
-    pub iSpsErrorIgnored: i32,
-    pub iSubSpsErrorIgnored: i32,
-    pub iPpsErrorIgnored: i32,
     pub bSpsAvailFlags: [bool; MAX_SPS_COUNT],
     pub bSubspsAvailFlags: [bool; MAX_SPS_COUNT],
     pub bPpsAvailFlags: [bool; MAX_PPS_COUNT],
-    pub iPPSLastInvalidId: i32,
-    pub iPPSInvalidNum: i32,
-    pub iSPSLastInvalidId: i32,
-    pub iSPSInvalidNum: i32,
-    pub iSubSPSLastInvalidId: i32,
-    pub iSubSPSInvalidNum: i32,
-    pub iSeqId: i32,
     pub iOverwriteFlags: i32,
     /// Monotonic counter bumped whenever an SPS, SubsetSPS, or PPS slot in
     /// `sSpsBuffer` / `sSubsetSpsBuffer` / `sPpsBuffer` is written or reset, so
@@ -314,8 +217,7 @@ impl SWelsDecoderSpsPpsCTX {
         self.uiParamSetGeneration = self.uiParamSetGeneration.wrapping_add(1);
     }
     /// The all-zero parameter-set context, distinct from
-    /// [`SWelsDecoderSpsPpsCTX::default`], where `bAvcBasedFlag` is `true` and the
-    /// five `i*LastInvalidId`/`iSeqId` fields are `-1`.
+    /// [`SWelsDecoderSpsPpsCTX::default`], where `bAvcBasedFlag` is `true`.
     pub fn memset_zero() -> Self {
         Self {
             sFrameCrop: SPosOffset::default(),
@@ -328,19 +230,9 @@ impl SWelsDecoderSpsPpsCTX {
             bSpsExistAheadFlag: false,
             bSubspsExistAheadFlag: false,
             bPpsExistAheadFlag: false,
-            iSpsErrorIgnored: 0,
-            iSubSpsErrorIgnored: 0,
-            iPpsErrorIgnored: 0,
             bSpsAvailFlags: [false; MAX_SPS_COUNT],
             bSubspsAvailFlags: [false; MAX_SPS_COUNT],
             bPpsAvailFlags: [false; MAX_PPS_COUNT],
-            iPPSLastInvalidId: 0,
-            iPPSInvalidNum: 0,
-            iSPSLastInvalidId: 0,
-            iSPSInvalidNum: 0,
-            iSubSPSLastInvalidId: 0,
-            iSubSPSInvalidNum: 0,
-            iSeqId: 0,
             iOverwriteFlags: 0,
             uiParamSetGeneration: 0,
         }
@@ -360,28 +252,18 @@ impl Default for SWelsDecoderSpsPpsCTX {
             bSpsExistAheadFlag: false,
             bSubspsExistAheadFlag: false,
             bPpsExistAheadFlag: false,
-            iSpsErrorIgnored: 0,
-            iSubSpsErrorIgnored: 0,
-            iPpsErrorIgnored: 0,
             bSpsAvailFlags: [false; MAX_SPS_COUNT],
             bSubspsAvailFlags: [false; MAX_SPS_COUNT],
             bPpsAvailFlags: [false; MAX_PPS_COUNT],
-            iPPSLastInvalidId: -1,
-            iPPSInvalidNum: 0,
-            iSPSLastInvalidId: -1,
-            iSPSInvalidNum: 0,
-            iSubSPSLastInvalidId: -1,
-            iSubSPSInvalidNum: 0,
-            iSeqId: -1,
             iOverwriteFlags: 0,
             uiParamSetGeneration: 0,
         }
     }
 }
 
-pub use crate::decoder::picture::{SPicture, SPicture as Picture};
+pub use crate::decoder::picture::SPicture;
 
-pub use crate::decoder::pic_queue::{PicId, PicPool, PicRefs, SPicBuff};
+pub use crate::decoder::pic_queue::{PicId, PicRefs, SPicBuff};
 
 /// The decoder picture buffer's three lists, as slot handles.
 ///
@@ -457,7 +339,6 @@ pub struct SWelsLastDecPicInfo {
     pub pPreviousDecodedPictureInDpb: Option<PicId>,
     pub iPrevFrameNum: i32,
     pub bLastHasMmco5: bool,
-    pub uiDecodingTimeStamp: u32,
 }
 
 impl Default for SWelsLastDecPicInfo {
@@ -483,12 +364,11 @@ impl Default for SWelsLastDecPicInfo {
             pPreviousDecodedPictureInDpb: None,
             iPrevFrameNum: -1,
             bLastHasMmco5: false,
-            uiDecodingTimeStamp: 0,
         }
     }
 }
 
-pub use crate::api::codec_api::{SBufferInfo, SBufferInfoUsrData, SSysMEMBuffer};
+pub use crate::api::codec_api::{SBufferInfo, SBufferInfoUsrData};
 
 /// Pictures waiting for output. The bumping process of C.4.5.3 keeps at most
 /// [`GetDpbSize`](crate::decoder::decoder_core::GetDpbSize) of them; twice the
@@ -541,7 +421,6 @@ pub struct SPictInfo {
     pub sFrameCrop: SPosOffset,
     pub iPOC: i32,
     pub iPicBuffIdx: i32,
-    pub uiDecodingTimeStamp: u32,
     pub iSeqNum: i32,
 }
 
@@ -552,7 +431,6 @@ impl Default for SPictInfo {
             sFrameCrop: SPosOffset::default(),
             iPOC: IMinInt32,
             iPicBuffIdx: -1,
-            uiDecodingTimeStamp: 0,
             iSeqNum: 0,
         }
     }
@@ -613,8 +491,8 @@ pub struct ParseOnlyBsBuffers {
     /// Per-NAL lengths, `iNalNum` used of `len()` allocated. `ExpandBsLenBuffer`
     /// grows it.
     pub pNalLenInByte: Vec<i32>,
-    /// The parse-only destination buffer, `MAX_ACCESS_UNIT_CAPACITY` zeroed bytes.
-    /// Allocation only: nothing reads or writes it.
+    /// The parse-only destination buffer, initialized to `MAX_ACCESS_UNIT_CAPACITY`
+    /// bytes and populated by `ParseOnly` decoding (`SParserBsInfo::dst_buf` reads it).
     pub pDstBuff: Vec<u8>,
     pub iSpsWidthInPixel: i32,
     pub iSpsHeightInPixel: i32,
@@ -626,11 +504,11 @@ pub use crate::api::codec_api::SDecoderStatistics;
 
 pub use crate::common::wels_trace::SLogContext;
 
-pub use crate::api::codec_api::{SVideoProperty, VIDEO_BITSTREAM_TYPE};
+pub use crate::api::codec_api::VIDEO_BITSTREAM_TYPE;
 
 pub use crate::api::codec_api::SDecodingParam;
 
-pub use crate::decoder::decoder_core::{DqLayerState, SLayerInfo};
+pub use crate::decoder::decoder_core::DqLayerState;
 
 pub use crate::decoder::nalu::SAccessUnit;
 
@@ -694,21 +572,6 @@ pub fn sps_of(ps: &SWelsDecoderSpsPpsCTX, r: Option<SpsRef>) -> Option<&SSps> {
 #[inline]
 pub fn sps_ref_of(ps: &SWelsDecoderSpsPpsCTX, r: Option<SpsRef>) -> Option<SpsRef> {
     if sps_of(ps, r).is_some() { r } else { None }
-}
-
-/// [`sps_of`]'s mutable form.
-#[inline]
-pub fn sps_of_mut(ps: &mut SWelsDecoderSpsPpsCTX, r: Option<SpsRef>) -> Option<&mut SSps> {
-    let r = r?;
-    if r.id < 0 || r.id as usize >= MAX_SPS_COUNT + 1 {
-        return None;
-    }
-    let i = r.id as usize;
-    Some(if r.subset {
-        &mut ps.sSubsetSpsBuffer[i].sSps
-    } else {
-        &mut ps.sSpsBuffer[i]
-    })
 }
 
 /// The PPS an id names, or `None` when there is none. [`sps_of`]'s shape.
@@ -784,12 +647,6 @@ pub fn ec_active_idc(pParam: &SDecodingParam) -> ERROR_CON_IDC {
     pParam.eEcActiveIdc
 }
 
-/// Returns a mutable reference to the current DQ layer state, or `None` if not decoding a layer.
-#[inline]
-pub fn cur_dq_layer(list: &mut Option<Box<DqLayerState>>) -> Option<&mut DqLayerState> {
-    list.as_deref_mut()
-}
-
 /// Returns a mutable reference to parse-only buffers, or `None` when not in parse-only mode.
 #[inline]
 pub fn parser_bs(bs: &mut Option<Box<ParseOnlyBsBuffers>>) -> Option<&mut ParseOnlyBsBuffers> {
@@ -800,13 +657,6 @@ pub fn parser_bs(bs: &mut Option<Box<ParseOnlyBsBuffers>>) -> Option<&mut ParseO
 #[inline]
 pub fn pic_pool_ptr(pool: &mut Option<Box<SPicBuff>>) -> Option<&mut SPicBuff> {
     pool.as_deref_mut()
-}
-
-/// The bracket top's pool borrow, handed down as a [`PicRefs`]. Below a bracket
-/// top, `pRefs.get(id)` is the only route back to a picture.
-#[inline]
-pub fn pic_refs(pool: &Option<Box<SPicBuff>>) -> PicRefs<'_> {
-    PicRefs::over(pool.as_deref())
 }
 
 /// The bracket top, both halves from one borrow. `None` arms: no pool, or no
@@ -882,16 +732,6 @@ pub fn short_ref_pic<'a>(
     pool_pic(pool, refs.pShortRefList[LIST_0][i])
 }
 
-/// [`short_ref_pic`]'s mutable form.
-#[inline]
-pub fn short_ref_pic_mut<'a>(
-    pool: &'a mut Option<Box<SPicBuff>>,
-    refs: &SRefPic,
-    i: usize,
-) -> Option<&'a mut SPicture> {
-    pool_pic_mut(pool, refs.pShortRefList[LIST_0][i])
-}
-
 /// Entry `i` of the long-term list — `sRefPic.pLongRefList[LIST_0][i]` resolved.
 #[inline]
 pub fn long_ref_pic<'a>(
@@ -959,9 +799,6 @@ pub struct SliceCtx<'a> {
     pub bMbRefConcealed: &'a mut bool,
     pub iErrorCode: &'a mut i32,
     pub iTotalNumMbRec: &'a mut i32,
-    /// The B-slice temporal-direct scratch picture, lazily allocated at the first B
-    /// macroblock.
-    pub pTempDec: &'a mut Option<Box<Picture>>,
     pub sSpsPpsCtx: &'a SWelsDecoderSpsPpsCTX,
     pub sFmoList: &'a [SFmo; MAX_PPS_COUNT],
     pub sRefPic: &'a SRefPic,
@@ -1089,7 +926,6 @@ macro_rules! slice_view {
             bMbRefConcealed: &mut $ctx.bMbRefConcealed,
             iErrorCode: &mut $ctx.iErrorCode,
             iTotalNumMbRec: &mut $ctx.iTotalNumMbRec,
-            pTempDec: &mut $ctx.pTempDec,
             sSpsPpsCtx: &$ctx.sSpsPpsCtx,
             sFmoList: &$ctx.sFmoList,
             sRefPic: &$ctx.sRefPic,
@@ -1121,6 +957,7 @@ macro_rules! slice_view {
 }
 
 /// The view alone, for the brackets that hold no picture.
+#[cfg(test)]
 #[inline]
 pub fn slice_ctx<'a>(pCtx: &'a mut SWelsDecoderContext, reader: Option<&BsReader>) -> SliceCtx<'a> {
     // Whole-context reads happen before the first field borrow.
@@ -1191,6 +1028,16 @@ pub(crate) fn test_slice_ctx<'a>(
 // Master Decoder Context
 // ---------------------------------------------------------------------------
 
+/// Identifies the most recently stamped output picture inside `pPicBuff` so safe Rust
+/// plane accessors (`SBufferInfo::{yuv_planes, y_rows, u_rows, v_rows}`) can resolve
+/// it in O(1) without scanning the pool or doing pointer subtraction.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct OutputPicRef {
+    pub id: PicId,
+    pub dst: [usize; 3],
+    pub offsets: [usize; 3],
+}
+
 #[repr(C)]
 pub struct SWelsDecoderContext {
     pub sLogCtx: SLogContext,
@@ -1224,20 +1071,15 @@ pub struct SWelsDecoderContext {
     /// The pool slot being decoded into, reached with [`dec_pic`]. `None` is no
     /// picture in flight.
     pub pDec: Option<PicId>,
-    /// The B-slice temporal-direct scratch picture, owned.
-    ///
-    /// Not a pool slot: allocated on its own at the first B macroblock by
-    /// [`pic_queue::alloc_picture`](crate::decoder::pic_queue::alloc_picture), so it
-    /// has no `PicId`. `None` means not allocated yet — the state the lazy
-    /// allocation tests for.
-    pub pTempDec: Option<Box<Picture>>,
+    /// O(1) pool identity + cropped slice offsets of the picture most recently stamped
+    /// into `pDstInfo.pDst` by `stamp_dst_planes`.
+    pub last_output_pic: Option<OutputPicRef>,
     pub sRefPic: SRefPic,
     pub sTmpRefPic: SRefPic,
     /// `CWelsDecoderImpl::sVlcTable`, owned. Filled by `WelsOpenDecoder`.
     pub pVlcTable: SVlcTable,
     pub sBs: BsReader,
     pub sSpsPpsCtx: SWelsDecoderSpsPpsCTX,
-    pub bHasNewSps: bool,
     pub sFrameCrop: SPosOffset,
     /// The decoded-picture pool, owned. Dropped by the context's drop glue;
     /// `DestroyPicBuff` also runs the reordering reset.
@@ -1249,16 +1091,11 @@ pub struct SWelsDecoderContext {
     /// first slice header; [`active_sps`] and [`active_pps`] resolve them.
     pub active_sps: Option<SpsRef>,
     pub active_pps: Option<i32>,
-    /// The one layer, owned, reached only through [`cur_dq_layer`]. `None` before
-    /// `InitialDqLayersContext` and after `UninitialDqLayersContext`.
+    /// The one layer, owned. `None` before `InitialDqLayersContext` and after
+    /// `UninitialDqLayersContext`.
     pub pDqLayersList: Option<Box<DqLayerState>>,
-    /// The NAL under decode, as its index in the access unit.
-    pub nal_cur: Option<usize>,
     /// The NAL whose slice header the decode loop last started on.
-    ///
-    /// Distinct from [`nal_cur`](Self::nal_cur), which is stamped when the
-    /// access-unit loop picks a NAL up; this one when `WelsDqLayerDecodeStart` starts
-    /// decoding it. `None` before the first slice decode.
+    /// `None` before the first slice decode.
     pub slice_hdr_nal: Option<usize>,
     pub uiNalRefIdc: u8,
     pub iPicWidthReq: i32,
@@ -1268,7 +1105,6 @@ pub struct SWelsDecoderContext {
     pub bInstantDecFlag: bool,
     pub bInitialDqLayersMem: bool,
     pub bOnlyOneLayerInCurAuFlag: bool,
-    pub bReferenceLostAtT0Flag: bool,
     pub iTotalNumMbRec: i32,
     pub bParamSetsLostFlag: bool,
     pub bCurAuContainLtrMarkSeFlag: bool,
@@ -1281,9 +1117,8 @@ pub struct SWelsDecoderContext {
     pub iSeqNum: i32,
     pub bFramePending: bool,
     pub bFrameFinish: bool,
-    pub iNalNum: i32,
     pub sSpsBsInfo: Box<[SSpsBsInfo; MAX_SPS_COUNT]>,
-    pub sSubsetSpsBsInfo: Box<[SSpsBsInfo; MAX_PPS_COUNT]>,
+    pub sSubsetSpsBsInfo: Box<[SSpsBsInfo; MAX_SPS_COUNT]>,
     pub sPpsBsInfo: Box<[SPpsBsInfo; MAX_PPS_COUNT]>,
     /// The parse-only descriptor, **owned** and reached through [`parser_bs`].
     /// `None` outside parse-only mode.
@@ -1299,7 +1134,7 @@ pub struct SWelsDecoderContext {
     pub iCurSeqIntervalTargetDependId: i32,
     pub iCurSeqIntervalMaxPicWidth: i32,
     pub iCurSeqIntervalMaxPicHeight: i32,
-    /// See [`IntraPredConstraint`](crate::decoder::decode_slice::IntraPredConstraint).
+    /// See [`IntraPredConstraint`].
     pub eIntraPredConstraint: IntraPredConstraint,
     pub iFeedbackVclNalInAu: i32,
     pub iFeedbackTidInAu: i32,
@@ -1310,7 +1145,6 @@ pub struct SWelsDecoderContext {
     /// `CWelsDecoderImpl::sLastDecPicInfo`, owned. Initialised at context
     /// construction to `SWelsLastDecPicInfo::default()`.
     pub pLastDecPicInfo: SWelsLastDecPicInfo,
-    pub bCabacInited: bool,
     pub pCabacCtx: [SWelsCabacCtx; WELS_CONTEXT_COUNT],
     /// The arithmetic decoding engine, by value.
     pub sCabacDecEngine: SWelsCabacDecEngine,
@@ -1328,13 +1162,11 @@ pub struct SWelsDecoderContext {
     /// `sRefPic.pRefList`.
     pub pECRefPic: [Option<PicId>; 16],
     pub uiTimeStamp: u64,
-    pub uiDecodingTimeStamp: u32,
     /// ITU-T H.264 8.5.9 / 8.5.12.1: `scaling_list (<= 255) * level_scale (<= 5888)`
     /// reaches 1,501,440 (21 bits), so this table uses `u32` rather than upstream's
     /// `uint16_t` (`decoder_context.h:506`).
     pub pDequant_coeff_buffer4x4: Box<[[[u32; 16]; 52]; 6]>,
     pub pDequant_coeff_buffer8x8: Box<[[[u16; 64]; 52]; 6]>,
-    pub iDequantCoeffPpsid: i32,
     pub dequant_cache_key: Option<(u64, i32, Option<SpsRef>)>,
     pub bDequantCoeff4x4Init: bool,
     pub bUseScalingList: bool,
@@ -1343,13 +1175,6 @@ pub struct SWelsDecoderContext {
     pub pPictInfoList: [SPictInfo; PICT_INFO_LIST_SIZE],
     /// `CWelsDecoderImpl::sReoderingStatus`, owned.
     pub pPictReoderingStatus: SPictReoderingStatus,
-    /// `CWelsDecoder::m_bIsBaseline` — reordering is bypassed entirely for baseline
-    /// profiles.
-    pub bIsBaseline: bool,
-    /// `CWelsDecoder::m_uiDecodeTimeStamp` — the monotonic counter stamped onto each
-    /// decoded picture as [`uiDecodingTimeStamp`](Self::uiDecodingTimeStamp); the
-    /// no-reorder release path orders buffered pictures by it.
-    pub uiDecodeTimeStamp: u32,
 }
 
 impl Default for SWelsDecoderContext {
@@ -1376,7 +1201,7 @@ impl Default for SWelsDecoderContext {
             fmo_id: None,
             iActiveFmoNum: 0,
             pDec: None,
-            pTempDec: None,
+            last_output_pic: None,
             sRefPic: SRefPic::memset_zero(),
             sTmpRefPic: SRefPic::memset_zero(),
             // Empty slices until `WelsOpenDecoder` fills the table.
@@ -1388,7 +1213,6 @@ impl Default for SWelsDecoderContext {
             },
             sBs: BsReader::default(),
             sSpsPpsCtx: SWelsDecoderSpsPpsCTX::memset_zero(),
-            bHasNewSps: false,
             sFrameCrop: SPosOffset::default(),
             pPicBuff: None,
             iPicQueueNumber: 0,
@@ -1396,7 +1220,6 @@ impl Default for SWelsDecoderContext {
             active_sps: None,
             active_pps: None,
             pDqLayersList: None,
-            nal_cur: None,
             slice_hdr_nal: None,
             uiNalRefIdc: 0,
             iPicWidthReq: 0,
@@ -1406,7 +1229,6 @@ impl Default for SWelsDecoderContext {
             bInstantDecFlag: false,
             bInitialDqLayersMem: false,
             bOnlyOneLayerInCurAuFlag: false,
-            bReferenceLostAtT0Flag: false,
             iTotalNumMbRec: 0,
             bParamSetsLostFlag: false,
             bCurAuContainLtrMarkSeFlag: false,
@@ -1418,7 +1240,6 @@ impl Default for SWelsDecoderContext {
             iSeqNum: 0,
             bFramePending: false,
             bFrameFinish: false,
-            iNalNum: 0,
             sSpsBsInfo: boxed_array(SSpsBsInfo::default()),
             sSubsetSpsBsInfo: boxed_array(SSpsBsInfo::default()),
             sPpsBsInfo: boxed_array(SPpsBsInfo::default()),
@@ -1443,7 +1264,6 @@ impl Default for SWelsDecoderContext {
             bPrintFrameErrorTraceFlag: false,
             iIgnoredErrorInfoPacketCount: 0,
             pLastDecPicInfo: SWelsLastDecPicInfo::default(),
-            bCabacInited: false,
             pCabacCtx: [SWelsCabacCtx::default(); WELS_CONTEXT_COUNT],
             // A zeroed engine is inert: `pos = 0` against an empty window takes the
             // error arm.
@@ -1458,10 +1278,8 @@ impl Default for SWelsDecoderContext {
             iECMVs: [[0; 2]; 16],
             pECRefPic: [None; 16],
             uiTimeStamp: 0,
-            uiDecodingTimeStamp: 0,
             pDequant_coeff_buffer4x4: boxed_array([[0; 16]; 52]),
             pDequant_coeff_buffer8x8: boxed_array([[0; 64]; 52]),
-            iDequantCoeffPpsid: 0,
             dequant_cache_key: None,
             // `WelsCalcDeqCoeffScalingList` writes both buffers and this flag
             // together.
@@ -1470,8 +1288,6 @@ impl Default for SWelsDecoderContext {
             lastReadyHeightOffset: [[0; MAX_REF_PIC_COUNT]; LIST_A],
             pPictInfoList: [SPictInfo::default(); PICT_INFO_LIST_SIZE],
             pPictReoderingStatus: SPictReoderingStatus::default(),
-            bIsBaseline: false,
-            uiDecodeTimeStamp: 0,
         }
     }
 }
@@ -1495,10 +1311,6 @@ mod tests {
 
     #[test]
     fn test_decoder_constants() {
-        assert_eq!(MAX_PRED_MODE_ID_I16x16, 3);
-        assert_eq!(MAX_PRED_MODE_ID_CHROMA, 3);
-        assert_eq!(MAX_PRED_MODE_ID_I4x4, 8);
-        assert_eq!(WELS_QP_MAX, 51);
         assert_eq!(IMinInt32, -0x7FFFFFFF);
         assert_eq!(MAX_DPB_COUNT, 17);
     }
@@ -1537,13 +1349,8 @@ mod tests {
 
     #[test]
     fn test_sps_pps_defaults() {
-        let mut sps_pps_ctx = SWelsDecoderSpsPpsCTX::default();
-        sps_pps_ctx.bAvcBasedFlag = true;
-        sps_pps_ctx.iPPSLastInvalidId = -1;
-        sps_pps_ctx.iSPSLastInvalidId = -1;
+        let sps_pps_ctx = SWelsDecoderSpsPpsCTX::default();
         assert!(sps_pps_ctx.bAvcBasedFlag);
-        assert_eq!(sps_pps_ctx.iPPSLastInvalidId, -1);
-        assert_eq!(sps_pps_ctx.iSPSLastInvalidId, -1);
     }
 
     #[test]

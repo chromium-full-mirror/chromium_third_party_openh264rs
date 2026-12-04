@@ -73,22 +73,16 @@
 pub const WELS_CABAC_HALF: u64 = 0x01FE;
 pub const WELS_CABAC_QUARTER: u64 = 0x0100;
 pub use crate::common::cabac_tables::{
-    CTX_NA, WELS_CONTEXT_COUNT, g_kiCabacGlobalContextIdx, g_kuiCabacRangeLps, g_kuiStateTransTable,
+    WELS_CONTEXT_COUNT, g_kiCabacGlobalContextIdx, g_kuiCabacRangeLps, g_kuiStateTransTable,
 };
 pub const WELS_QP_MAX: i32 = 51;
 
-pub const ERR_NONE: i32 = 0;
-pub const ERR_LEVEL_MB_DATA: i32 = 7;
-pub const ERR_INFO_INVALID_ACCESS: i32 = 2;
-pub const ERR_CABAC_NO_BS_TO_READ: i32 = 201;
-pub const ERR_CABAC_UNEXPECTED_VALUE: i32 = 202;
+use crate::decoder::error_code::{
+    ERR_CABAC_NO_BS_TO_READ, ERR_CABAC_UNEXPECTED_VALUE, ERR_INFO_INVALID_ACCESS,
+    ERR_LEVEL_MB_DATA, ERR_NONE, GENERATE_ERROR_NO,
+};
 
 pub const I_SLICE: u8 = 2;
-
-#[inline(always)]
-pub const fn GENERATE_ERROR_NO(iErrLevel: i32, iErrInfo: i32) -> i32 {
-    (iErrLevel << 16) | (iErrInfo & 0xFFFF)
-}
 
 pub use crate::common::macros::WELS_CLIP3_I32 as WELS_CLIP3;
 
@@ -138,8 +132,6 @@ pub struct SWelsCabacDecEngine {
 
 pub use crate::decoder::bit_stream::{BsReader, RawDataBuffer};
 
-pub use crate::decoder::decoder_context::SWelsDecoderContext;
-
 const fn build_cabac_model_tables() -> CabacModelTables {
     let mut contexts = [[[SWelsCabacCtx {
         uiState: 0,
@@ -174,15 +166,8 @@ const fn build_cabac_model_tables() -> CabacModelTables {
 
 pub static G_WELS_CABAC_CONTEXTS: CabacModelTables = build_cabac_model_tables();
 
-// 1. CABAC context initialization
-pub fn WelsCabacGlobalInit(contexts: &mut CabacModelTables, inited: &mut bool) {
-    *contexts = G_WELS_CABAC_CONTEXTS;
-    *inited = true;
-}
-
 #[inline]
 pub fn WelsCabacContextInit(
-    inited: &mut bool,
     active: &mut [SWelsCabacCtx; WELS_CONTEXT_COUNT],
     eSliceType: u8,
     iCabacInitIdc: i32,
@@ -193,7 +178,6 @@ pub fn WelsCabacContextInit(
     } else {
         (iCabacInitIdc + 1) as usize
     };
-    *inited = true;
     let qp_idx = iQp as usize;
     let model_idx = iIdx;
     *active = G_WELS_CABAC_CONTEXTS[model_idx][qp_idx];
@@ -692,6 +676,7 @@ pub fn DecodeUEGMvCabac(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decoder::decoder_context::SWelsDecoderContext;
 
     #[test]
     fn test_renorm_table_bounds() {
@@ -707,15 +692,12 @@ mod tests {
     fn test_cabac_global_init() {
         let mut ctx = SWelsDecoderContext::new_boxed();
         ctx.eSliceType = crate::decoder::slice::EWelsSliceType::I_SLICE;
-        ctx.bCabacInited = false;
         WelsCabacContextInit(
-            &mut ctx.bCabacInited,
             &mut ctx.pCabacCtx,
             crate::decoder::slice::EWelsSliceType::I_SLICE as u8,
             0,
             26,
         );
-        assert!(ctx.bCabacInited);
         // The active contexts *are* the model row the two indices select.
         assert_eq!(ctx.pCabacCtx, G_WELS_CABAC_CONTEXTS[0][26]);
     }

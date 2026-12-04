@@ -104,8 +104,6 @@ impl SStateCtx {
     }
 }
 
-pub type TagStateCtx = SStateCtx;
-
 /// Full runtime state of the CABAC binary arithmetic encoding engine.
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
@@ -160,8 +158,6 @@ impl SCabacCtx {
         self.m_bOverflow = overflow;
     }
 }
-
-pub type TagCabacCtx = SCabacCtx;
 
 // ============================================================================
 // Lookup Tables
@@ -244,17 +240,6 @@ const fn build_enc_cabac_contexts()
 
 pub static G_WELS_ENC_CABAC_CONTEXTS: [[[SStateCtx; WELS_CONTEXT_COUNT];
     (WELS_QP_MAX + 1) as usize]; 4] = build_enc_cabac_contexts();
-
-/// Precomputes the global CABAC context model lookup tables for all 4 models, 52 QPs, and 460 contexts.
-#[inline]
-pub fn WelsCabacInitContexts(
-    contexts: &mut [[[SStateCtx; WELS_CONTEXT_COUNT]; (WELS_QP_MAX + 1) as usize]; 4],
-) {
-    *contexts = G_WELS_ENC_CABAC_CONTEXTS;
-}
-
-/// `WelsCabacInit` — set_mb_syn_cabac.cpp:64. No-op because `G_WELS_ENC_CABAC_CONTEXTS` is precomputed at compile time.
-pub extern "C" fn WelsCabacInit(_pEncCtx: &mut sWelsEncCtx) {}
 
 /// Initializes the slice's active context models from a precomputed table.
 #[inline]

@@ -20,11 +20,36 @@
 )]
 
 pub mod api;
+#[cfg(not(feature = "bench-internals"))]
+pub(crate) mod common;
+#[cfg(not(feature = "bench-internals"))]
+pub(crate) mod decoder;
+#[cfg(not(feature = "bench-internals"))]
+pub(crate) mod encoder;
+#[cfg(not(feature = "bench-internals"))]
+pub(crate) mod processing;
+#[cfg(not(feature = "bench-internals"))]
+pub(crate) mod safe;
+#[cfg(not(feature = "bench-internals"))]
+pub(crate) mod simd;
+
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
 pub mod common;
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
 pub mod decoder;
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
 pub mod encoder;
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
 pub mod processing;
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
 pub mod safe;
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
 pub mod simd;
 
 pub use crate::api::codec_api::*;

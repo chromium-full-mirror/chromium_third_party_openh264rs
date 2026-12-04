@@ -61,7 +61,6 @@ pub const LIST_SIZE: usize = 0x10000;
 #[derive(Debug)]
 pub struct SScreenBlockFeatureStorage {
     pub iIs16x16: i32,
-    pub uiFeatureStrategyIndex: u8,
     /// Histogram: how many block positions carry each feature value. `iActualListSize`
     /// entries.
     pub pTimesOfFeatureValue: Vec<u32>,
@@ -84,7 +83,6 @@ impl Default for SScreenBlockFeatureStorage {
     fn default() -> Self {
         Self {
             iIs16x16: 0,
-            uiFeatureStrategyIndex: 0,
             pTimesOfFeatureValue: Vec::new(),
             pLocationOfFeature: Vec::new(),
             pLocationPointer: Vec::new(),
@@ -124,7 +122,6 @@ impl SScreenBlockFeatureStorage {
         };
         Self {
             iIs16x16: i32::from(!bIsBlock8x8),
-            uiFeatureStrategyIndex: kiFeatureStrategyIndex,
             pTimesOfFeatureValue: vec![0; kiListSize],
             pLocationOfFeature: vec![0; kiListSize],
             pLocationPointer: vec![0; 2 * kiFrameSize],
@@ -148,7 +145,6 @@ pub struct SPicture {
     pub iPictureType: i32,
     pub iFramePoc: i32,
 
-    pub fFrameRate: f32,
     pub iFrameNum: i32,
 
     /// The four per-macroblock side arrays, `kuiCountMbNum` entries each, or **empty**
@@ -230,7 +226,6 @@ impl SPicture {
             // zeroed, not -1: `AllocPicture` never writes `iFramePoc`.
             iFramePoc: 0,
 
-            fFrameRate: 0.0,
             // `picture_handle.cpp:99`.
             iFrameNum: -1,
 
@@ -254,21 +249,6 @@ impl SPicture {
             // `AllocPicture` attaches the storage after this.
             pScreenBlockFeatureStorage: None,
         })
-    }
-
-    /// `uiRefMbType` as a raw pointer to its **root**, or null where the picture
-    /// carries no macroblock info.
-    ///
-    /// The address is the `Vec`'s own root, never an index into it, so the pointer's
-    /// provenance covers the whole array. Its one consumer,
-    /// `SComplexityAnalysisParam.uiRefMbType`, tests it for null.
-    #[inline]
-    pub fn ref_mb_type_root(&mut self) -> *mut u32 {
-        if self.uiRefMbType.is_empty() {
-            std::ptr::null_mut()
-        } else {
-            self.uiRefMbType.as_mut_ptr()
-        }
     }
 
     /// Plane `i`'s stride — the C++'s `iLineSize[i]`.
@@ -349,14 +329,6 @@ impl SPicture {
     pub fn planes_mut3(&mut self) -> [&mut PaddedPlane; 3] {
         let [y, u, v] = &mut self.planes;
         [y, u, v]
-    }
-
-    /// Read cursor anchored at macroblock `(mb_x, mb_y)` in plane `plane`
-    /// (`0` = luma, `1` = Cb, `2` = Cr).
-    #[inline(always)]
-    pub fn mb_cursor(&self, plane: usize, mb_x: i32, mb_y: i32) -> PlaneCursor<'_> {
-        let shift = if plane == 0 { 4 } else { 3 };
-        self.planes[plane].cursor((mb_x as isize) << shift, (mb_y as isize) << shift)
     }
 
     /// `ExpandReferencingPicture` for a picture that owns its planes.
@@ -778,12 +750,6 @@ impl<'a> RecPicBand<'a> {
         &self.planes[i]
     }
 
-    /// Read-only [`PlaneBand`] for plane `i`.
-    #[inline(always)]
-    pub fn plane_band(&self, i: usize) -> PlaneBand<'_> {
-        self.planes[i].as_band()
-    }
-
     /// Read cursor anchored at macroblock `(mb_x, mb_y)` in plane `plane`.
     #[inline(always)]
     pub fn mb_cursor(&self, plane: usize, mb_x: i32, mb_y: i32) -> PlaneCursor<'_> {
@@ -794,19 +760,6 @@ impl<'a> RecPicBand<'a> {
     #[inline(always)]
     pub fn plane_mut(&mut self, i: usize) -> &mut PlaneBandMut<'a> {
         &mut self.planes[i]
-    }
-
-    #[inline(always)]
-    pub fn planes_mut3(&mut self) -> [&mut PlaneBandMut<'a>; 3] {
-        let [y, u, v] = &mut self.planes;
-        [y, u, v]
-    }
-
-    /// Write cursor anchored at macroblock `(mb_x, mb_y)` in plane `plane`.
-    #[inline(always)]
-    pub fn mb_cursor_mut(&mut self, plane: usize, mb_x: i32, mb_y: i32) -> PlaneCursorMut<'_> {
-        let shift = if plane == 0 { 4 } else { 3 };
-        self.planes[plane].cursor_mut((mb_x as isize) << shift, (mb_y as isize) << shift)
     }
 
     /// Three write cursors anchored at macroblock `(mb_x, mb_y)` across Y, Cb, and Cr.
@@ -830,11 +783,6 @@ impl<'a> RecPicBand<'a> {
     #[inline(always)]
     pub fn mb_skip_sad(&self) -> MbSlice<'_, i32> {
         MbSlice::new(self.pMbSkipSad, self.mb_base)
-    }
-
-    #[inline(always)]
-    pub fn has_mv_list(&self) -> bool {
-        !self.sMvList.is_empty()
     }
 
     #[inline(always)]
@@ -901,6 +849,7 @@ impl<'a> EncPicBand<'a> {
     }
 
     /// Wraps an entire [`SPicture`] as one source band (no separate VAA current picture).
+    #[cfg(test)]
     pub fn whole(pic: &'a mut SPicture, vaa_updates_enc: bool) -> Self {
         let [py, pu, pv] = &mut pic.planes;
         Self {
@@ -990,6 +939,7 @@ impl<'a> SlicePicBands<'a> {
     }
 
     /// Whole-frame bands directly borrowing `rec_pic` and `enc_pic`.
+    #[cfg(test)]
     pub fn whole(
         rec_pic: &'a mut SPicture,
         enc_pic: &'a mut SPicture,
@@ -1084,12 +1034,14 @@ macro_rules! pic_pool {
             }
 
             /// Number of slots.
+            #[allow(dead_code)] // Used by `RecPicPool`.
             #[inline]
             pub fn len(&self) -> usize {
                 self.0.len()
             }
 
             /// Whether the pool has no slots.
+            #[allow(dead_code)] // Used by `RecPicPool`.
             #[inline]
             pub fn is_empty(&self) -> bool {
                 self.0.is_empty()
@@ -1105,6 +1057,8 @@ macro_rules! pic_pool {
             }
 
             /// Handles to every slot, in order.
+            #[cfg(test)]
+            #[allow(dead_code)] // Used by `SrcPicPool` tests.
             pub fn ids(&self) -> impl Iterator<Item = $id> + '_ {
                 self.0.ids().map($id)
             }
@@ -1126,6 +1080,7 @@ macro_rules! pic_pool {
             ///
             /// # Panics
             /// If `a == b`.
+            #[allow(dead_code)] // Used by `SrcPicPool`.
             #[inline]
             pub fn pair_mut(&mut self, a: $id, b: $id) -> (&mut SPicture, &mut SPicture) {
                 let (x, y) = self.0.pair_mut(a.0, b.0);

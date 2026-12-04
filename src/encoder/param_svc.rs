@@ -56,17 +56,15 @@ pub const MAX_TEMPORAL_LEVEL: usize = 4;
 pub const MAX_GOP_SIZE: usize = 1 << (MAX_TEMPORAL_LEVEL - 1); // 8
 pub const MAX_DEPENDENCY_LAYER: usize = 4;
 pub const MAX_SPATIAL_LAYER_NUM: usize = 4;
-pub const MAX_FNAME_LEN: usize = 256;
 pub const MAX_SPS_COUNT: usize = 32;
-/// The encoder's PPS ceiling — `wels_const.h:51` sets `MAX_PPS_COUNT` to
-/// `MAX_PPS_COUNT_LIMITED` (57), not the standard's 256, "because of known
-/// limitation of receiver endpoints".
-pub use crate::encoder::encoder_context::MAX_PPS_COUNT;
-pub const MAX_SLICEGROUP_IDS: usize = 8;
 /// `codec_app_def.h:56` — `(MAX_NAL_UNITS_IN_LAYER - SAVED_NALUNIT_NUM_TMP) / 3`
 /// = (128 - 21) / 3 = 35. Both `ParamTranscode` and `FillDefault` compute
 /// `kiLesserSliceNum = min (MAX_SLICES_NUM, MAX_SLICES_NUM_TMP)` (param_svc.h:203).
 pub use crate::api::codec_api::MAX_SLICES_NUM_TMP;
+/// The encoder's PPS ceiling — `wels_const.h:51` sets `MAX_PPS_COUNT` to
+/// `MAX_PPS_COUNT_LIMITED` (57), not the standard's 256, "because of known
+/// limitation of receiver endpoints".
+pub use crate::encoder::encoder_context::MAX_PPS_COUNT;
 /// `svc_enc_slice_segment.h:62` — `(MAX_NAL_UNITS_IN_LAYER - SAVED_NALUNIT_NUM) / 3`
 /// = (128 - 21) / 3 = 35.
 pub use crate::encoder::wels_encoder_ext::MAX_SLICES_NUM;
@@ -153,8 +151,6 @@ pub struct SSpatialLayerInternal {
     pub iFrameNum: i32,
     pub iPOC: i32,
 }
-
-pub type TagDLayerParam = SSpatialLayerInternal;
 
 impl Default for SSpatialLayerInternal {
     fn default() -> Self {
@@ -246,8 +242,6 @@ pub struct SWelsSvcCodingParam {
     pub iMaxNumRefFrame: i32,
 }
 
-pub type TagWelsSvcCodingParam = SWelsSvcCodingParam;
-
 impl Default for SWelsSvcCodingParam {
     fn default() -> Self {
         let mut param = Self {
@@ -308,10 +302,6 @@ impl Default for SWelsSvcCodingParam {
 }
 
 impl SWelsSvcCodingParam {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     pub fn FillDefaultExt(param: &mut SEncParamExt) {
         param.uiIntraPeriod = 0;
         param.iNumRefFrame = AUTO_REF_PIC_COUNT;
@@ -794,6 +784,7 @@ impl SWelsSvcCodingParam {
     }
 
     /// Constructs the `SEncParamExt` public parameter subset from `self`.
+    #[allow(clippy::wrong_self_convention)]
     pub fn to_param_ext(&self) -> SEncParamExt {
         SEncParamExt {
             iUsageType: self.iUsageType,
@@ -1154,8 +1145,6 @@ pub struct SExistingParasetList {
     pub uiInUsePpsNum: u32,
 }
 
-pub type TagExistingParasetList = SExistingParasetList;
-
 impl Default for SExistingParasetList {
     fn default() -> Self {
         Self {
@@ -1196,7 +1185,7 @@ mod tests {
 
     #[test]
     fn test_param_defaults() {
-        let param = SWelsSvcCodingParam::new();
+        let param = SWelsSvcCodingParam::default();
         assert_eq!(param.uiGopSize, 1);
         // MAX_FRAME_RATE is 60 (wels_const.h:60).
         assert_eq!(param.fMaxFrameRate, 60.0);
@@ -1207,7 +1196,7 @@ mod tests {
 
     #[test]
     fn test_temporal_settings() {
-        let mut param = SWelsSvcCodingParam::new();
+        let mut param = SWelsSvcCodingParam::default();
         param.iTemporalLayerNum = 3;
         param.uiGopSize = 4;
         param.sDependencyLayers[0].fInputFrameRate = 30.0;

@@ -6,10 +6,12 @@
 
 //! Safe vocabulary types for the codec.
 //!
-//! Cursors are *positions*, not borrows: no type here stores a reference into a
-//! buffer, and buffers are passed in as parameters. The only lifetime-carrying
-//! types are the ephemeral views ([`plane::PlaneCursor`], [`plane::PlaneCursorMut`],
-//! [`pool::PoolRest`]).
+//! Index/position types (`BsCursor`, `MbIndex`, `PicId`, etc.) do not borrow buffers;
+//! buffers are passed in as parameters or wrapped in ephemeral lifetime-carrying views
+//! ([`plane::PlaneCursor`], [`plane::PlaneCursorMut`], [`plane::PlaneBand`],
+//! [`plane::PlaneBandMut`], [`plane::PlaneSpan`], [`plane::PlaneSpanMut`],
+//! [`mb_grid::MbWindow`], [`mb_grid::MbSplit`], [`mb_grid::MbSlice`],
+//! [`mvd_cost::MvdCostCursor`], [`pool::PoolRest`]).
 //!
 //! Bounds come from slice indexing: beyond validating their construction
 //! invariant these types add no checks of their own, they arrange for the
@@ -27,8 +29,12 @@ pub mod pool;
 #[path = "prng.rs"]
 pub(crate) mod prng;
 
-/// Tests for [`prng`] itself; they live here because `prng.rs` is included by
-/// path into integration-test crates, where `cfg(test)` is also on.
+#[cfg(test)]
+mod bits_differential_tests;
+#[cfg(test)]
+mod plane_differential_tests;
+
+/// Unit tests for [`prng`].
 #[cfg(test)]
 mod prng_tests {
     use super::prng::Prng;

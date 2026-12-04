@@ -4,18 +4,9 @@
 
 //! Differential tests for the kernel conversions.
 
-#[path = "common/mod.rs"]
-mod common;
-
-use common::prng::Prng;
-use openh264rs::decoder::decode_mb_aux as dec_aux;
-use openh264rs::safe::plane::PlaneCursorMut;
-
-/// PRNG sample counts shrink under Miri; the shapes covered — every stride, every
-/// boundary case — do not.
-fn scale(n: usize) -> usize {
-    if cfg!(miri) { (n / 100).max(2) } else { n }
-}
+use crate::decoder::decode_mb_aux as dec_aux;
+use crate::safe::plane::PlaneCursorMut;
+use crate::safe::prng::Prng;
 
 /// A destination surface of `stride`-byte rows filled with noise, plus a legal anchor
 /// offset for a `bw` x `bh` block inside it.
@@ -39,11 +30,11 @@ fn surface(rng: &mut Prng, stride: usize, bw: usize, bh: usize) -> (Vec<u8>, usi
 /// second half of that disjunction is what makes 16x16 intra macroblocks decode
 /// correctly.
 #[test]
-pub(crate) fn idct_four_res_add_pred_transforms_a_dc_only_block_with_zero_nzc() {
+fn idct_four_res_add_pred_transforms_a_dc_only_block_with_zero_nzc() {
     let mut rng = Prng::new(0x2DC7_0004);
 
     for &stride in &[8usize, 21, 240] {
-        for _ in 0..scale(50) {
+        for _ in 0..50 {
             for k in 0..4usize {
                 let (before, center) = surface(&mut rng, stride, 8, 8);
                 let mut rs = [0i16; 64];
@@ -86,14 +77,8 @@ pub(crate) fn idct_four_res_add_pred_transforms_a_dc_only_block_with_zero_nzc() 
 /// Strides worth driving: the minimum legal one, where an off-by-one in the span
 /// arithmetic shows up first, and two larger ones.
 ///
-/// Under Miri only the minimum survives; the selector sweeps stay exhaustive instead,
-/// since a selector chooses which span a kernel declares while a larger stride only
-/// re-runs the same arithmetic.
 fn strides(min: usize) -> Vec<usize> {
     let min = min.max(1);
-    if cfg!(miri) {
-        return vec![min];
-    }
     let mut v: Vec<usize> = [min, min + 7, 32, 240]
         .into_iter()
         .filter(|&s| s >= min)
@@ -107,8 +92,8 @@ fn strides(min: usize) -> Vec<usize> {
 // `common/sad_common.rs` + `common/intra_pred_common.rs`
 // ===========================================================================
 
-use openh264rs::common::sad_common as sad;
-use openh264rs::safe::plane::PlaneCursor;
+use crate::common::sad_common as sad;
+use crate::safe::plane::PlaneCursor;
 
 /// Dispatches the const-generic safe kernel for a runtime shape, so the tables below
 /// can stay tables.
@@ -148,7 +133,7 @@ fn safe_sad_four(
 /// against the same content in a padded surface. The four-point arms must also score
 /// four *distinct* points inside their own block bound.
 #[test]
-pub(crate) fn sad_kernels_stay_inside_the_spans_they_declare() {
+fn sad_kernels_stay_inside_the_spans_they_declare() {
     let mut rng = Prng::new(0x5AD0_0501);
 
     const SAD_SHAPES: &[(usize, usize)] =
@@ -234,8 +219,8 @@ pub(crate) fn sad_kernels_stay_inside_the_spans_they_declare() {
 // `processing/vaacalc.rs` + `processing/adaptive_quantization.rs`
 // ---------------------------------------------------------------------------
 
-use openh264rs::processing::adaptive_quantization as aq;
-use openh264rs::processing::vaacalc as vaa;
+use crate::processing::adaptive_quantization as aq;
+use crate::processing::vaacalc as vaa;
 
 /// Macroblocks of slack allocated past the end of every output array, filled with
 /// noise that the kernel may not disturb.
@@ -247,7 +232,7 @@ const SLACK_MBS: usize = 3;
 ///
 /// * one macroblock at the minimum legal stride, and the two geometries whose span
 ///   lands *exactly* on the end of the plane (`16x16@16` and `64x48@64`), where an
-///   off-by-one in `vaa_span` is an immediate Miri report rather than a silent
+///   off-by-one in `vaa_span` panics immediately rather than silently
 ///   over-read into slack;
 /// * strides wider than the width, and strides that are not multiples of 16;
 /// * **widths that are not multiples of 16**, which is where the walk's step quirk
@@ -256,11 +241,6 @@ const SLACK_MBS: usize = 3;
 ///   macroblock row starting eight bytes *before* the row it looks like it should;
 /// * heights that are not multiples of 16, where the last partial row is dropped.
 fn pictures() -> Vec<(i32, i32, i32)> {
-    if cfg!(miri) {
-        // Miri cannot walk the larger pictures; the two kept are a tight-span geometry
-        // and the step quirk.
-        return vec![(16, 16, 16), (40, 32, 64)];
-    }
     vec![
         (16, 16, 16),
         (16, 16, 24),
@@ -309,13 +289,13 @@ fn noise_quads_u8(rng: &mut Prng, len: usize) -> Vec<[u8; 4]> {
 }
 
 /// **Span size.** Every plane is allocated to exactly `vaa_span`, so a claim of one
-/// byte more is UB Miri reports at the `from_raw_parts` and one byte less panics inside
+/// byte less panics inside
 /// the safe walk; the output arrays carry a noise tail that must stay untouched.
 ///
 /// All five walkers run: they compute the same span from the same helper, but each
 /// writes a different set of output arrays.
 #[test]
-pub(crate) fn vaa_shims_stay_inside_the_spans_they_declare() {
+fn vaa_shims_stay_inside_the_spans_they_declare() {
     let mut rng = Prng::new(0x7A08_5AA5);
     for &(w, h, stride) in &pictures() {
         let span = vaa::vaa_span(w, h, stride);
@@ -438,7 +418,7 @@ pub(crate) fn vaa_shims_stay_inside_the_spans_they_declare() {
 /// row or column off, one that mixed up two quadrants, or one that dropped the step
 /// quirk names the quadrant it went wrong on.
 #[test]
-pub(crate) fn vaa_shim_reads_each_quadrant_where_its_contract_says_it_does() {
+fn vaa_shim_reads_each_quadrant_where_its_contract_says_it_does() {
     for &(w, h, stride) in &pictures() {
         let span = vaa::vaa_span(w, h, stride);
         let mbs = ((w >> 4) * (h >> 4)) as usize;
@@ -487,7 +467,7 @@ pub(crate) fn vaa_shim_reads_each_quadrant_where_its_contract_says_it_does() {
 /// **65280** and the `uint32_t` squares at **16 646 400** — both short of wrapping, so
 /// the `wrapping_add`s cannot wrap.
 #[test]
-pub(crate) fn sample_variance_16x16_accumulators_cannot_wrap() {
+fn sample_variance_16x16_accumulators_cannot_wrap() {
     for (refv, srcv) in [(255u8, 0u8), (0, 255), (255, 255), (0, 0)] {
         let refy = vec![refv; aq::mb_span(16)];
         let srcy = vec![srcv; aq::mb_span(16)];
@@ -509,7 +489,7 @@ pub(crate) fn sample_variance_16x16_accumulators_cannot_wrap() {
 // `common/deblocking_common.rs`, in-loop deblocking
 // ===========================================================================
 
-use openh264rs::common::deblocking_common as deb;
+use crate::common::deblocking_common as deb;
 
 // ===========================================================================
 // border expansion (`common/expand_pic.rs`)
@@ -520,10 +500,10 @@ use openh264rs::common::deblocking_common as deb;
 // * **Slack columns stay untouched** at a wider-than-minimal stride, which is
 //   what an aligned real allocation has.
 
-use openh264rs::common::expand_pic as exp;
+use crate::common::expand_pic as exp;
 
 #[test]
-pub(crate) fn expand_picture_writes_every_padding_byte_and_reads_none() {
+fn expand_picture_writes_every_padding_byte_and_reads_none() {
     let mut rng = Prng::new(0xE8_9A2D_0016);
     // The two border widths both codecs allocate: `PADDING_LENGTH` for luma and
     // `PADDING_LENGTH >> 1` for chroma.
@@ -532,7 +512,7 @@ pub(crate) fn expand_picture_writes_every_padding_byte_and_reads_none() {
             for &slack in &[0usize, 13] {
                 let stride = w + 2 * pad + slack;
                 let rows = h + 2 * pad;
-                for _ in 0..scale(3) {
+                for _ in 0..3 {
                     // `a` and `b` share the picture rectangle; everything
                     // outside it is noised independently.
                     let before_a = rng.bytes(rows * stride);
@@ -584,11 +564,11 @@ pub(crate) fn expand_picture_writes_every_padding_byte_and_reads_none() {
 // Two spans in this family are exact reaches over strided reads: the 2x2 Hadamard's
 // `[i16; 49]` (DC raster positions 0/16/32/48 of the chroma group) and the
 // DC-Hadamard's `[i16; 241]` (block 15's DC at index 240 of the 256-element luma
-// buffer). Each probe allocates exactly that size — an over-claim is UB Miri reports,
+// buffer). Each probe allocates exactly that size — an over-claim panics,
 // an under-claim panics in the safe kernel — runs the safe kernel directly at the
 // contract's own geometry to pin the anchor, and asserts which bytes stay untouched.
 
-use openh264rs::encoder::encode_mb_aux as ema;
+use crate::encoder::encode_mb_aux as ema;
 
 /// Full-range random coefficients.
 fn coeffs<const N: usize>(rng: &mut Prng) -> [i16; N] {
@@ -596,7 +576,7 @@ fn coeffs<const N: usize>(rng: &mut Prng) -> [i16; N] {
 }
 
 #[test]
-pub(crate) fn encode_mb_aux_shims_stay_inside_the_spans_they_declare() {
+fn encode_mb_aux_shims_stay_inside_the_spans_they_declare() {
     let mut rng = Prng::new(0xE4C0_59A9);
 
     // --- The two DCTs: exact pixel spans (3*stride + 4 / 7*stride + 8, the
@@ -644,9 +624,9 @@ pub(crate) fn encode_mb_aux_shims_stay_inside_the_spans_they_declare() {
     // --- Quantizers. The relations *between* the kernels: `quant_four_4x4` is
     // `quant_4x4` on each quadrant, and `quant_four_4x4_max` is `quant_four_4x4`
     // plus a per-quadrant maximum.
-    let ff = &ema::g_kiQuantInterFF[26];
-    let mf = &ema::g_kiQuantMF[26];
-    for _ in 0..scale(20) {
+    let ff = &crate::common::common_tables::g_kiQuantInterFF[26];
+    let mf = &crate::common::common_tables::g_kiQuantMF[26];
+    for _ in 0..20 {
         let base: [i16; 64] = coeffs(&mut rng);
 
         let mut four = base;
@@ -693,13 +673,13 @@ pub(crate) fn encode_mb_aux_shims_stay_inside_the_spans_they_declare() {
     }
 
     // --- The 2x2 Hadamard pair: allocations of exactly 49 i16 (the declared
-    // reach — a shim materializing 64 would be UB Miri reports), the touch
+    // reach — a shim materializing 64 would panic), the touch
     // set pinned to {0, 16, 32, 48}, and the skip variant read-only.
-    for _ in 0..scale(20) {
+    for _ in 0..20 {
         let base: [i16; 49] = coeffs(&mut rng);
         let (ff, mf) = (
-            ema::g_kiQuantInterFF[30][0] << 1,
-            ema::g_kiQuantMF[30][0] >> 1,
+            crate::common::common_tables::g_kiQuantInterFF[30][0] << 1,
+            crate::common::common_tables::g_kiQuantMF[30][0] >> 1,
         );
 
         // **The two kernels are deliberately not cross-asserted**: `skip` thresholds on
@@ -736,7 +716,7 @@ pub(crate) fn encode_mb_aux_shims_stay_inside_the_spans_they_declare() {
 
     // --- The DC Hadamard: source allocation of exactly 241 i16 (block 15's
     // DC at index 240 is the declared reach), source untouched.
-    for _ in 0..scale(20) {
+    for _ in 0..20 {
         let base: [i16; 241] = coeffs(&mut rng);
         let mut g = [0i16; 16];
         ema::hadamard_t4_dc(&mut g, &base);
@@ -752,15 +732,12 @@ pub(crate) fn encode_mb_aux_shims_stay_inside_the_spans_they_declare() {
     }
 
     // --- Scans and scorers: exact 16-element views, sources untouched.
-    for _ in 0..scale(20) {
+    for _ in 0..20 {
         let dct: [i16; 16] = coeffs(&mut rng);
         let src = dct;
 
         let mut g = [0i16; 16];
         ema::scan_4x4_dc_ac(&mut g, &dct);
-        let mut a = [0i16; 16];
-        ema::WelsScan4x4Dc(&mut a, &src);
-        assert_eq!(a, g, "Scan4x4Dc and Scan4x4DcAc disagree");
 
         // The AC scan is the DC/AC scan shifted by one zigzag position.
         let mut ac = [0i16; 16];
@@ -787,17 +764,12 @@ pub(crate) fn encode_mb_aux_shims_stay_inside_the_spans_they_declare() {
         assert_eq!(src, dct, "a scan wrote through a read-only contract");
     }
 
-    // --- The seven copies: exact spans both sides ((H-1)*stride + W), every
+    // --- The two live block copies: exact spans both sides ((H-1)*stride + W), every
     // block byte equal to its source row (write-every-byte), bytes outside
     // the block untouched, source untouched.
     type BlockCopy = fn(&mut PlaneCursorMut<'_>, &PlaneCursor<'_>);
     let kernels: &[(&str, usize, usize, BlockCopy)] = &[
-        ("Copy4x4", 4, 4, ema::WelsCopy4x4_c),
-        ("Copy8x4", 8, 4, ema::WelsCopy8x4_c),
-        ("Copy4x8", 4, 8, ema::WelsCopy4x8_c),
         ("Copy8x8", 8, 8, ema::WelsCopy8x8_c),
-        ("Copy16x8", 16, 8, ema::WelsCopy16x8_c),
-        ("Copy8x16", 8, 16, ema::WelsCopy8x16_c),
         ("Copy16x16", 16, 16, ema::WelsCopy16x16_c),
     ];
     for &(name, w, h, raw) in kernels {
@@ -838,8 +810,8 @@ pub(crate) fn encode_mb_aux_shims_stay_inside_the_spans_they_declare() {
 // `encoder/decode_mb_aux.rs`: the encoder's recon IDCT and dequantisation family
 // ===========================================================================
 
-use openh264rs::encoder::decode_mb_aux as eda;
-use openh264rs::encoder::svc_encode_mb::g_kuiDequantCoeff;
+use crate::encoder::decode_mb_aux as eda;
+use crate::encoder::svc_encode_mb::g_kuiDequantCoeff;
 
 /// Coefficients bounded to `+-bound`.
 fn bounded_coeffs<const N: usize>(rng: &mut Prng, bound: i32) -> [i16; N] {
@@ -847,11 +819,11 @@ fn bounded_coeffs<const N: usize>(rng: &mut Prng, bound: i32) -> [i16; N] {
 }
 
 #[test]
-pub(crate) fn encoder_recon_shims_stay_inside_the_spans_they_declare() {
+fn encoder_recon_shims_stay_inside_the_spans_they_declare() {
     let mut rng = Prng::new(0xEDA0_59A9);
 
     // Fixed-array shims: exact allocations, golden direct run.
-    for _ in 0..scale(20) {
+    for _ in 0..20 {
         let mf_row = &g_kuiDequantCoeff[usize::from(rng.below(52) as u16)];
         let base: [i16; 64] = coeffs(&mut rng);
         let sub: &[i16; 16] = (&base[..16]).try_into().unwrap();
@@ -882,26 +854,26 @@ pub(crate) fn encoder_recon_shims_stay_inside_the_spans_they_declare() {
 
         let mut a4: [i16; 4] = coeffs(&mut rng);
         let mut g4 = a4;
-        eda::WelsDequantIHadamard2x2Dc(&mut a4, mf_row[0]);
+        crate::encoder::svc_encode_mb::WelsDequantIHadamard2x2Dc(&mut a4, mf_row[0]);
         eda::dequant_ihadamard_2x2_dc(&mut g4, mf_row[0]);
         assert_eq!(a4, g4, "DequantIHadamard2x2Dc shim vs direct");
 
         let qp = rng.below(12) as i32;
         let mut a = *sub;
         let mut g = *sub;
-        eda::WelsDequantLumaDc4x4(&mut a, qp);
+        crate::encoder::svc_encode_mb::WelsDequantLumaDc4x4(&mut a, qp);
         eda::dequant_luma_dc_4x4(&mut g, qp);
         assert_eq!(a, g, "DequantLumaDc4x4 shim vs direct qp={qp}");
 
         let mut a: [i16; 16] = bounded_coeffs(&mut rng, 2047);
         let mut g = a;
-        eda::WelsIHadamard4x4Dc(&mut a);
+        crate::encoder::svc_encode_mb::WelsIHadamard4x4Dc(&mut a);
         eda::ihadamard_4x4_dc(&mut g);
         assert_eq!(a, g, "IHadamard4x4Dc shim vs direct");
     }
 
     // The recon IDCTs: exact spans on both surfaces ((H-1)*stride + W — an
-    // over-claim is UB Miri reports), golden direct run pinning the anchor,
+    // over-claim panics), golden direct run pinning the anchor,
     // prediction and coefficients untouched, bytes outside the block
     // untouched.
     fn probe_rec<const N: usize>(
@@ -946,12 +918,12 @@ pub(crate) fn encoder_recon_shims_stay_inside_the_spans_they_declare() {
     }
 
     for &(rs, ps) in &[(4usize, 16usize), (21, 4), (240, 25)] {
-        for _ in 0..scale(10) {
+        for _ in 0..10 {
             probe_rec::<16>("IDctT4Rec", &mut rng, 4, 4, rs, ps, eda::idct_t4_rec);
         }
     }
     for &(rs, ps) in &[(8usize, 16usize), (21, 8), (240, 25)] {
-        for _ in 0..scale(10) {
+        for _ in 0..10 {
             probe_rec::<64>(
                 "IDctFourT4Rec",
                 &mut rng,
@@ -964,7 +936,7 @@ pub(crate) fn encoder_recon_shims_stay_inside_the_spans_they_declare() {
         }
     }
     for &(rs, ps) in &[(16usize, 16usize), (21, 16), (240, 25)] {
-        for _ in 0..scale(10) {
+        for _ in 0..10 {
             probe_rec::<16>(
                 "IDctRecI16x16Dc",
                 &mut rng,
@@ -982,7 +954,7 @@ pub(crate) fn encoder_recon_shims_stay_inside_the_spans_they_declare() {
 // `encoder/sample.rs`, the SATD family
 // ===========================================================================
 
-use openh264rs::encoder::sample as satd;
+use crate::encoder::sample as satd;
 
 type SafeSatd = fn(&PlaneCursor<'_>, &PlaneCursor<'_>) -> i32;
 
@@ -1002,13 +974,13 @@ const SATD_SHAPES: &[(&str, usize, usize, SafeSatd)] = &[
 /// a padded copy of the same content proves the values do not depend on
 /// anything outside the span.
 #[test]
-pub(crate) fn satd_kernels_stay_inside_the_spans_they_declare() {
+fn satd_kernels_stay_inside_the_spans_they_declare() {
     let mut rng = Prng::new(0x5A7D_59A9);
 
     for &(name, w, h, safe) in SATD_SHAPES {
         for &(s1, s2) in &[(0usize, 0usize), (21, 25)] {
             let (s1, s2) = (s1.max(w), s2.max(w));
-            for _ in 0..scale(20) {
+            for _ in 0..20 {
                 let exact1 = rng.bytes((h - 1) * s1 + w);
                 let exact2 = rng.bytes((h - 1) * s2 + w);
 
@@ -1037,14 +1009,14 @@ pub(crate) fn satd_kernels_stay_inside_the_spans_they_declare() {
 // `encoder/deblocking.rs`'s duplicate deblocking kernels
 // ===========================================================================
 
-use openh264rs::encoder::deblocking as encdeb;
+use crate::encoder::deblocking as encdeb;
 
 /// `encoder/deblocking.rs`'s `WelsNonZeroCount_c` against the safe kernel it
 /// duplicates.
 #[test]
-pub(crate) fn nonzero_count_duplicates_agree() {
+fn nonzero_count_duplicates_agree() {
     let mut rng = Prng::new(0x0E0F_0003);
-    for _ in 0..scale(50) {
+    for _ in 0..50 {
         let seed: Vec<i8> = (0..24).map(|_| rng.range_i32(-128, 127) as i8).collect();
         let mut a: [i8; 24] = seed.clone().try_into().unwrap();
         let mut c: [i8; 24] = seed.try_into().unwrap();

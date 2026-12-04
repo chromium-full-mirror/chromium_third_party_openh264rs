@@ -9,14 +9,11 @@
 //! NEON is part of the AArch64 baseline, so no runtime feature test guards these
 //! kernels. Each body is a `#[target_feature(enable = "neon")]` function: inside one
 //! the value-only intrinsics are ordinary safe calls, loads and stores go through
-//! [`lanes`], and the entry points enter `#[target_feature]` contexts safely via
+//! `lanes`, and the entry points enter `#[target_feature]` contexts safely via
 //! [`crate::simd::tokens::NeonToken`] and [`crate::simd::simd_entry`].
 //!
 //! Every kernel is byte-exact with the scalar beside it, which in `quant.rs`,
 //! `dct.rs` and `mc.rs` means widening an intermediate the asm holds at 16 bits.
-//!
-//! The module is compiled out under `cfg(miri)`, whose NEON shims stop short of the
-//! byte-difference instructions used here; that lane takes the scalar forwards.
 
 #![deny(unsafe_code)]
 

@@ -70,47 +70,8 @@ pub use crate::decoder::decode_slice::{
 };
 
 // Error Codes
-pub const ERR_NONE: i32 = 0;
-pub const ERR_INFO_INVALID_PTR: i32 = 1;
-pub const ERR_INFO_OUT_OF_MEMORY: i32 = 2;
-pub const ERR_INFO_INVALID_ACCESS: i32 = 3;
-pub const ERR_INFO_INVALID_PARAM: i32 = 4;
-pub const ERR_INFO_MB_NUM_INADEQUATE: i32 = 5;
-pub const ERR_INFO_PARSEONLY_PENDING: i32 = 6;
-pub const ERR_INFO_PARSEONLY_ERROR: i32 = 7;
-pub const ERR_INFO_REFERENCE_PIC_LOST: i32 = 8;
-pub const ERR_INFO_DUPLICATE_FRAME_NUM: i32 = 9;
-pub const ERR_LEVEL_SLICE_HEADER: i32 = 0x0001;
-pub const ERR_INFO_INVALID_FIRST_MB_IN_SLICE: i32 = 10;
-pub const ERR_INFO_INVALID_SLICE_TYPE: i32 = 11;
-pub const ERR_INFO_PPS_ID_OVERFLOW: i32 = 12;
-pub const ERR_INFO_INVALID_PPS_ID: i32 = 13;
-pub const ERR_INFO_NO_PARAM_SETS: i32 = 14;
-pub const ERR_INFO_INVALID_SPS_ID: i32 = 15;
-pub const ERR_INFO_UNSUPPORTED_MBAFF: i32 = 16;
-pub const ERR_INFO_INVALID_FRAME_NUM: i32 = 17;
-pub const ERR_INFO_INVALID_IDR_PIC_ID: i32 = 18;
-pub const ERR_INFO_INVALID_REDUNDANT_PIC_CNT: i32 = 19;
-pub const ERR_INFO_INVALID_NUM_REF_IDX_L0_ACTIVE_MINUS1: i32 = 20;
-pub const ERR_INFO_INVALID_NUM_REF_IDX_L1_ACTIVE_MINUS1: i32 = 21;
-pub const ERR_INFO_REF_COUNT_OVERFLOW: i32 = 22;
-pub const ERR_INFO_INVALID_REF_REORDERING: i32 = 23;
-pub const ERR_INFO_INVALID_REF_MARKING: i32 = 24;
-pub const ERR_INFO_INVALID_CABAC_INIT_IDC: i32 = 25;
-pub const ERR_INFO_INVALID_QP: i32 = 26;
-pub const ERR_INFO_INVALID_DBLOCKING_IDC: i32 = 28;
-pub const ERR_INFO_INVALID_SLICE_ALPHA_C0_OFFSET_DIV2: i32 = 29;
-pub const ERR_INFO_INVALID_SLICE_BETA_OFFSET_DIV2: i32 = 30;
-pub const ERR_INFO_UNSUPPORTED_ILP: i32 = 31;
-pub const ERR_INFO_UNSUPPORTED_MGS: i32 = 32;
-pub const ERR_INFO_UNSUPPORTED_SLICESKIP: i32 = 33;
-pub const ERR_INFO_FMO_INIT_FAIL: i32 = 34;
-pub const ERR_INFO_INVALID_LUMA_LOG2_WEIGHT_DENOM: i32 = 35;
-pub const ERR_INFO_INVALID_CHROMA_LOG2_WEIGHT_DENOM: i32 = 36;
-pub const ERR_INFO_INVALID_LUMA_WEIGHT: i32 = 37;
-pub const ERR_INFO_INVALID_LUMA_OFFSET: i32 = 38;
-pub const ERR_INFO_INVALID_CHROMA_WEIGHT: i32 = 39;
-pub const ERR_INFO_INVALID_CHROMA_OFFSET: i32 = 40;
+pub use crate::decoder::error_code::ERR_NONE;
+use crate::decoder::error_code::*;
 
 // Bitmask Error Status Flags
 pub const dsErrorFree: i32 = 0x00;
@@ -145,11 +106,6 @@ pub use crate::common::wels_trace::{
 };
 
 pub const videoFormatI420: i32 = 23;
-
-#[inline]
-pub fn GENERATE_ERROR_NO(level: i32, info: i32) -> i32 {
-    (level << 16) | info
-}
 
 pub use crate::common::macros::{WELS_ABS, WELS_MIN};
 
@@ -232,22 +188,11 @@ pub struct DqLayerState {
     /// [`InitialDqLayersContext`] and dropped with the layer.
     pub grid: MbGrid,
     pub sLayerInfo: SLayerInfo,
-    pub iLumaStride: i32,
-    pub iChromaStride: i32,
     pub iMbX: i32,
     pub iMbY: i32,
     pub iMbXyIndex: i32,
     pub iMbWidth: i32,
     pub iMbHeight: i32,
-
-    /* Common syntax elements across all slices of a DQLayer */
-    pub iSliceIdcBackup: i32,
-    pub uiSpsId: u32,
-    pub uiPpsId: u32,
-    pub uiDisableInterLayerDeblockingFilterIdc: u32,
-    pub iInterLayerSliceAlphaC0Offset: i32,
-    pub iInterLayerSliceBetaOffset: i32,
-    pub iSliceGroupChangeCycle: i32,
 
     pub sRefPicListReordering: Option<SRefPicListReorderSyn>,
     pub sPredWeightTable: Option<SPredWeightTable>,
@@ -259,25 +204,17 @@ pub struct DqLayerState {
 
     pub bUseWeightPredictionFlag: bool,
     pub bUseWeightedBiPredIdc: bool,
-    pub bStoreRefBasePicFlag: bool,
-    pub bTCoeffLevelPredFlag: bool,
-    pub bConstrainedIntraResamplingFlag: bool,
-    pub uiRefLayerDqId: u8,
-    pub uiRefLayerChromaPhaseXPlus1Flag: u8,
-    pub uiRefLayerChromaPhaseYPlus1: u8,
     pub uiLayerDqId: u8,
-    pub bUseRefBasePicFlag: bool,
+    /// 16-byte-aligned 384-byte scratchpad for B-slice LIST_1 bi-prediction.
+    pub bi_pred_scratch: crate::decoder::decode_slice::BiPredScratch,
 }
 
 impl DqLayerState {
-    /// A layer whose [`grid`](Self::grid) covers `dims`, every other field zeroed,
-    /// and `uiRefLayerDqId = 255`, `uiRefLayerChromaPhaseYPlus1 = 1`.
+    /// A layer whose [`grid`](Self::grid) covers `dims`, every other field zeroed.
     pub fn for_grid(dims: MbDims) -> Self {
         Self {
             grid: MbGrid::new(dims),
             sLayerInfo: SLayerInfo::default(),
-            iLumaStride: 0,
-            iChromaStride: 0,
             iMbX: 0,
             iMbY: 0,
             iMbXyIndex: 0,
@@ -285,13 +222,6 @@ impl DqLayerState {
             // `InitDqLayerInfo` writes them.
             iMbWidth: 0,
             iMbHeight: 0,
-            iSliceIdcBackup: 0,
-            uiSpsId: 0,
-            uiPpsId: 0,
-            uiDisableInterLayerDeblockingFilterIdc: 0,
-            iInterLayerSliceAlphaC0Offset: 0,
-            iInterLayerSliceBetaOffset: 0,
-            iSliceGroupChangeCycle: 0,
             sRefPicListReordering: None,
             sPredWeightTable: None,
             sRefPicMarking: None,
@@ -300,14 +230,8 @@ impl DqLayerState {
             iColocIntra: [0; 16],
             bUseWeightPredictionFlag: false,
             bUseWeightedBiPredIdc: false,
-            bStoreRefBasePicFlag: false,
-            bTCoeffLevelPredFlag: false,
-            bConstrainedIntraResamplingFlag: false,
-            uiRefLayerDqId: 255,
-            uiRefLayerChromaPhaseXPlus1Flag: 0,
-            uiRefLayerChromaPhaseYPlus1: 1,
             uiLayerDqId: 0,
-            bUseRefBasePicFlag: false,
+            bi_pred_scratch: crate::decoder::decode_slice::BiPredScratch::new(),
         }
     }
 }
@@ -795,13 +719,14 @@ fn DerivePictureOrderCountForNal(pCtx: &mut SWelsDecoderContext, nal_idx: Option
 /// VUI carries `max_dec_frame_buffering`, which replaces it; then never below
 /// `max_num_ref_frames`, and never below one frame.
 ///
-/// The Table A-1 row is resolved here by [`GetLevelLimits`], which maps `level_idc` 9
-/// — and 11 with `constraint_set3_flag` — to level 1b. `ParseSps` rejects an unknown
-/// `level_idc`, so the `None` arm (the 16-frame maximum) is unreachable in decoding.
+/// The Table A-1 row is resolved here by [`crate::decoder::nalu::GetLevelLimits`], which
+/// maps `level_idc` 9 — and 11 with `constraint_set3_flag` — to level 1b. `ParseSps`
+/// rejects an unknown `level_idc`, so the `None` arm (the 16-frame maximum) is
+/// unreachable in decoding.
 pub fn GetDpbSize(kpSps: &SSps) -> i32 {
     let mut iDpbFrames = MAX_REF_PIC_COUNT as i32;
     if let Some(kpLevelLimits) =
-        crate::decoder::nalu::GetLevelLimits(kpSps.uiLevelIdc as i32, kpSps.bConstraintSet3Flag)
+        crate::decoder::nalu::GetLevelLimits(kpSps.uiLevelIdc as i32, kpSps.bLevel1b)
     {
         if kpSps.uiTotalMbCount > 0 {
             iDpbFrames = (kpLevelLimits.uiMaxDPBMbs / kpSps.uiTotalMbCount) as i32;
@@ -863,7 +788,7 @@ pub fn SyncPictureResolutionExt(pCtx: &mut SWelsDecoderContext, iWidth: u32, iHe
             let pool = pCtx.pPicBuff.take();
             crate::decoder::pic_queue::DestroyPicBuff(pCtx, pool);
             pCtx.pLastDecPicInfo.pPreviousDecodedPictureInDpb = None;
-            pCtx.pTempDec = None;
+            pCtx.last_output_pic = None;
         }
 
         if pCtx.pPicBuff.is_none() {
@@ -1004,28 +929,41 @@ pub(crate) fn stamp_dst_planes(
     sFrameCrop: &crate::decoder::parameter_sets::SPosOffset,
     ppDst: &mut [*mut u8; 3],
     pDstInfo: &mut SBufferInfo,
-) {
+) -> Option<crate::decoder::decoder_context::OutputPicRef> {
     let stride0 = pDec.linesize(0);
     let stride1 = pDec.linesize(1);
+    let crop0 = (sFrameCrop.iTopOffset * 2 * stride0 + sFrameCrop.iLeftOffset * 2) as usize;
+    let crop1 = (sFrameCrop.iTopOffset * stride1 + sFrameCrop.iLeftOffset) as usize;
+
     ppDst[0] = pDec.data_ptr(0);
     ppDst[1] = pDec.data_ptr(1);
     ppDst[2] = pDec.data_ptr(2);
 
     if !ppDst[0].is_null() {
-        ppDst[0] = ppDst[0].wrapping_add(
-            (sFrameCrop.iTopOffset * 2 * stride0 + sFrameCrop.iLeftOffset * 2) as usize,
-        );
+        ppDst[0] = ppDst[0].wrapping_add(crop0);
     }
     if !ppDst[1].is_null() {
-        ppDst[1] = ppDst[1]
-            .wrapping_add((sFrameCrop.iTopOffset * stride1 + sFrameCrop.iLeftOffset) as usize);
+        ppDst[1] = ppDst[1].wrapping_add(crop1);
     }
     if !ppDst[2].is_null() {
-        ppDst[2] = ppDst[2]
-            .wrapping_add((sFrameCrop.iTopOffset * stride1 + sFrameCrop.iLeftOffset) as usize);
+        ppDst[2] = ppDst[2].wrapping_add(crop1);
     }
 
     pDstInfo.pDst[..3].copy_from_slice(&ppDst[..3]);
+
+    let id = pDec.pic_id()?;
+    if ppDst[0].is_null() {
+        return None;
+    }
+    Some(crate::decoder::decoder_context::OutputPicRef {
+        id,
+        dst: pDstInfo.pDst.map(|p| p as usize),
+        offsets: [
+            pDec.plane(0).origin().checked_add(crop0)?,
+            pDec.plane(1).origin().checked_add(crop1)?,
+            pDec.plane(2).origin().checked_add(crop1)?,
+        ],
+    })
 }
 
 pub fn DecodeFrameConstruction(
@@ -1060,8 +998,7 @@ pub fn DecodeFrameConstruction(
         if let Some(sFrameCrop) = sFrameCrop {
             pCtx.sFrameCrop = sFrameCrop;
         }
-        // With `LONG_TERM_REF` enabled it is `bParamSetsLostFlag` that clears here;
-        // `bReferenceLostAtT0Flag` is left alone.
+        // Clear `bParamSetsLostFlag` once an IDR or complete picture is reconstructed.
         pCtx.bParamSetsLostFlag = false;
         if pCtx.iTotalNumMbRec == kiTotalNumMbInCurLayer {
             pCtx.bPrintFrameErrorTraceFlag = true;
@@ -1312,7 +1249,8 @@ pub fn DecodeFrameConstruction(
     pDstInfo.UsrData.sys_mut().iStride[0] = pic.linesize(0);
     pDstInfo.UsrData.sys_mut().iStride[1] = pic.linesize(1);
     let sFrameCrop = pCtx.sFrameCrop;
-    stamp_dst_planes(pic, &sFrameCrop, ppDst, pDstInfo);
+    let out_ref = stamp_dst_planes(pic, &sFrameCrop, ppDst, pDstInfo);
+    pCtx.last_output_pic = out_ref;
     pDstInfo.iBufferStatus = 1;
 
     let bOutResChange = pCtx.iLastImgWidthInPixel != pDstInfo.UsrData.sys().iWidth
@@ -1383,36 +1321,24 @@ fn nal_hdr(pCtx: &SWelsDecoderContext, i: Option<usize>) -> Option<&SNalUnitHead
 }
 
 #[inline]
-pub fn HandleReferenceLostL0(pCtx: &mut SWelsDecoderContext, pCurNal: Option<&SNalUnitHeaderExt>) {
-    {
-        if pCurNal.is_some_and(|h| h.uiTemporalId == 0) {
-            pCtx.bReferenceLostAtT0Flag = true;
-        }
-        pCtx.iErrorCode |= dsBitstreamError;
-    }
+pub fn HandleReferenceLostL0(pCtx: &mut SWelsDecoderContext) {
+    pCtx.iErrorCode |= dsBitstreamError;
 }
 
 #[inline]
-pub fn HandleReferenceLost(pCtx: &mut SWelsDecoderContext, pCurNal: Option<&SNalUnitHeaderExt>) {
-    {
-        if pCurNal.is_some_and(|h| h.uiTemporalId == 0 || h.uiTemporalId == 1) {
-            pCtx.bReferenceLostAtT0Flag = true;
-        }
-        pCtx.iErrorCode |= dsRefLost;
-    }
+pub fn HandleReferenceLost(pCtx: &mut SWelsDecoderContext) {
+    pCtx.iErrorCode |= dsRefLost;
 }
 
 #[inline]
 pub fn WelsDecodeConstructSlice(
     pCtx: &mut SWelsDecoderContext,
     pCurDqLayer: Option<&mut DqLayerState>,
-    pCurNal: Option<usize>,
 ) -> i32 {
     {
         let iRet = WelsTargetSliceConstruction(pCtx, pCurDqLayer);
         if iRet != ERR_NONE {
-            let h = nal_hdr(pCtx, pCurNal).copied();
-            HandleReferenceLostL0(pCtx, h.as_ref());
+            HandleReferenceLostL0(pCtx);
         }
         iRet
     }
@@ -1896,7 +1822,7 @@ pub fn WelsInitDecoderFuncs(pCtx: &mut SWelsDecoderContext) {
         let cpu_flag = pCtx.uiCpuFlag;
 
         // 3. IDCT Inverse Transform
-        pCtx.pIdctResAddPredFunc = Some(crate::decoder::decode_mb_aux::idct_res_add_pred);
+        pCtx.pIdctResAddPredFunc = Some(crate::decoder::decode_mb_aux::idct_res_add_pred_c);
         pCtx.pIdctResAddPredFunc8x8 = Some(idct_res_add_pred8x8);
         pCtx.pIdctFourResAddPredFunc = Some(idct_four_res_add_pred);
 
@@ -2025,7 +1951,6 @@ pub fn WelsDecoderDefaults(pCtx: &mut SWelsDecoderContext, pLogCtx: Option<&SLog
     pCtx.bHaveGotMemory = false;
     pCtx.uiCpuFlag = 0;
     pCtx.bAuReadyFlag = false;
-    pCtx.bCabacInited = false;
     pCtx.uiCpuFlag = WelsCPUFeatureDetect(&mut iCpuCores);
     pCtx.iImgWidthInPixel = 0;
     pCtx.iImgHeightInPixel = 0;
@@ -2039,7 +1964,7 @@ pub fn WelsDecoderDefaults(pCtx: &mut SWelsDecoderContext, pLogCtx: Option<&SLog
     }
     pCtx.iErrorCode = ERR_NONE;
     pCtx.pDec = None;
-    pCtx.pTempDec = None;
+    pCtx.last_output_pic = None;
     WelsResetRefPic(pCtx);
     pCtx.iActiveFmoNum = 0;
     pCtx.pPicBuff = None;
@@ -2083,16 +2008,6 @@ pub fn WelsDecoderSpsPpsDefaults(
     sSpsPpsCtx.bSubspsExistAheadFlag = false;
     sSpsPpsCtx.bPpsExistAheadFlag = false;
     sSpsPpsCtx.bAvcBasedFlag = true;
-    sSpsPpsCtx.iSpsErrorIgnored = 0;
-    sSpsPpsCtx.iSubSpsErrorIgnored = 0;
-    sSpsPpsCtx.iPpsErrorIgnored = 0;
-    sSpsPpsCtx.iPPSInvalidNum = 0;
-    sSpsPpsCtx.iPPSLastInvalidId = -1;
-    sSpsPpsCtx.iSPSInvalidNum = 0;
-    sSpsPpsCtx.iSPSLastInvalidId = -1;
-    sSpsPpsCtx.iSubSPSInvalidNum = 0;
-    sSpsPpsCtx.iSubSPSLastInvalidId = -1;
-    sSpsPpsCtx.iSeqId = -1;
     sSpsPpsCtx.bump_generation();
 }
 
@@ -2119,7 +2034,6 @@ pub fn WelsDecoderLastDecPicInfoDefaults(
     sLastDecPicInfo.pPreviousDecodedPictureInDpb = None;
     sLastDecPicInfo.iPrevFrameNum = -1;
     sLastDecPicInfo.bLastHasMmco5 = false;
-    sLastDecPicInfo.uiDecodingTimeStamp = 0;
 }
 
 /// Resets the picture reordering buffer list. `ResetReorderingPictureBuffers` in
@@ -2246,7 +2160,7 @@ pub fn WelsFreeDynamicMemory(pCtx: &mut SWelsDecoderContext) {
         crate::decoder::pic_queue::DestroyPicBuff(pCtx, pool);
     }
 
-    pCtx.pTempDec = None;
+    pCtx.last_output_pic = None;
 
     pCtx.iImgWidthInPixel = 0;
     pCtx.iImgHeightInPixel = 0;
@@ -3038,24 +2952,16 @@ pub fn UninitialDqLayersContext(pCtx: &mut SWelsDecoderContext) {
     pCtx.bInitialDqLayersMem = false;
 }
 
-/// Swaps two access-unit nodes, carrying [`SWelsDecoderContext::nal_cur`] and
-/// [`SWelsDecoderContext::slice_hdr_nal`] with them: those hold node *indices*, which
-/// the swap moves even though the boxed nodes stay put.
+/// Swaps two access-unit nodes, carrying [`SWelsDecoderContext::slice_hdr_nal`]
+/// with them: it holds a node *index*, which the swap moves even though the boxed
+/// nodes stay put.
 #[inline]
-fn swap_au_nodes(
-    pAu: &mut SAccessUnit,
-    nal_cur: &mut Option<usize>,
-    slice_hdr_nal: &mut Option<usize>,
-    a: usize,
-    b: usize,
-) {
+fn swap_au_nodes(pAu: &mut SAccessUnit, slice_hdr_nal: &mut Option<usize>, a: usize, b: usize) {
     pAu.nal_units.swap(a, b);
-    for idx in [nal_cur, slice_hdr_nal] {
-        match *idx {
-            Some(i) if i == a => *idx = Some(b),
-            Some(i) if i == b => *idx = Some(a),
-            _ => {}
-        }
+    match *slice_hdr_nal {
+        Some(i) if i == a => *slice_hdr_nal = Some(b),
+        Some(i) if i == b => *slice_hdr_nal = Some(a),
+        _ => {}
     }
 }
 
@@ -3063,7 +2969,6 @@ pub fn ResetCurrentAccessUnit(pCtx: &mut SWelsDecoderContext) {
     pCtx.bAuReadyFlag = false;
     let SWelsDecoderContext {
         access_unit,
-        nal_cur,
         slice_hdr_nal,
         ..
     } = pCtx;
@@ -3092,13 +2997,7 @@ pub fn ResetCurrentAccessUnit(pCtx: &mut SWelsDecoderContext) {
         let cap = pCurAu.nal_units.len();
         for iIdx in 0..kuiSwapLimit as usize {
             if kuiActualNum as usize + iIdx < cap {
-                swap_au_nodes(
-                    pCurAu,
-                    nal_cur,
-                    slice_hdr_nal,
-                    kuiActualNum as usize + iIdx,
-                    iIdx,
-                );
+                swap_au_nodes(pCurAu, slice_hdr_nal, kuiActualNum as usize + iIdx, iIdx);
             }
         }
         pCurAu.uiActualUnitsNum = kuiSwapLimit;
@@ -3106,23 +3005,13 @@ pub fn ResetCurrentAccessUnit(pCtx: &mut SWelsDecoderContext) {
     }
 }
 
-/// Takes the two node indices, not just the access unit, because the rotation moves
-/// them (see `swap_au_nodes`).
-pub fn ForceResetCurrentAccessUnit(
-    pAu: &mut SAccessUnit,
-    nal_cur: &mut Option<usize>,
-    slice_hdr_nal: &mut Option<usize>,
-) {
+/// Takes the slice-header node index alongside the access unit, because the
+/// rotation moves it (see `swap_au_nodes`).
+pub fn ForceResetCurrentAccessUnit(pAu: &mut SAccessUnit, slice_hdr_nal: &mut Option<usize>) {
     let mut uiSucAuIdx = pAu.uiEndPos + 1;
     let mut uiCurAuIdx = 0;
     while uiSucAuIdx < pAu.uiAvailUnitsNum {
-        swap_au_nodes(
-            pAu,
-            nal_cur,
-            slice_hdr_nal,
-            uiSucAuIdx as usize,
-            uiCurAuIdx as usize,
-        );
+        swap_au_nodes(pAu, slice_hdr_nal, uiSucAuIdx as usize, uiCurAuIdx as usize);
         uiSucAuIdx += 1;
         uiCurAuIdx += 1;
     }
@@ -3293,6 +3182,10 @@ pub fn CheckIntegrityNalUnitsList(pCtx: &mut SWelsDecoderContext) -> bool {
             return false;
         }
 
+        // TODO: upstream `decoder_core.cpp` also has an `else` branch for non-IDR
+        // multi-layer SVC P-frames that updates `au.uiStartPos` using
+        // `iCurSeqIntervalTargetDependId`; currently only the `bNewSeqBegin` (IDR)
+        // branch is implemented.
         if pCtx.bNewSeqBegin {
             pCurAu.uiStartPos = 0;
             let mut iIdxNoInterLayerPred = kiEndPos;
@@ -3566,12 +3459,11 @@ pub fn WelsDecodeInitAccessUnitStart(
     if iErr != ERR_NONE {
         let SWelsDecoderContext {
             access_unit,
-            nal_cur,
             slice_hdr_nal,
             ..
         } = &mut *pCtx;
         if let Some(au) = cur_au(access_unit) {
-            ForceResetCurrentAccessUnit(au, nal_cur, slice_hdr_nal);
+            ForceResetCurrentAccessUnit(au, slice_hdr_nal);
         }
         if !pCtx.pParam.bParseOnly {
             pDstInfo.iBufferStatus = 0;
@@ -3890,24 +3782,6 @@ pub fn InitDqLayerInfo(
         pDqLayer.sLayerInfo = *pLayerInfo;
         pDqLayer.iMbWidth = pSh.iMbWidth;
         pDqLayer.iMbHeight = pSh.iMbHeight;
-        pDqLayer.iSliceIdcBackup = (pSh.iFirstMbInSlice << 7)
-            | ((pNalHdrExt.uiDependencyId as i32) << 4)
-            | (pNalHdrExt.uiQualityId as i32);
-
-        if let Some(iPpsId) = pLayerInfo.pps_id {
-            pDqLayer.uiPpsId = iPpsId as u32;
-        }
-        pDqLayer.uiDisableInterLayerDeblockingFilterIdc =
-            pShExt.uiDisableInterLayerDeblockingFilterIdc;
-        pDqLayer.iInterLayerSliceAlphaC0Offset = pShExt.iInterLayerSliceAlphaC0Offset;
-        pDqLayer.iInterLayerSliceBetaOffset = pShExt.iInterLayerSliceBetaOffset;
-        pDqLayer.iSliceGroupChangeCycle = pSh.iSliceGroupChangeCycle;
-        pDqLayer.bStoreRefBasePicFlag = pShExt.bStoreRefBasePicFlag;
-        pDqLayer.bTCoeffLevelPredFlag = pShExt.bTCoeffLevelPredFlag;
-        pDqLayer.bConstrainedIntraResamplingFlag = pShExt.bConstrainedIntraResamplingFlag;
-        pDqLayer.uiRefLayerDqId = pShExt.uiRefLayerDqId;
-        pDqLayer.uiRefLayerChromaPhaseXPlus1Flag = pShExt.uiRefLayerChromaPhaseXPlus1Flag;
-        pDqLayer.uiRefLayerChromaPhaseYPlus1 = pShExt.uiRefLayerChromaPhaseYPlus1;
         pDqLayer.bUseWeightPredictionFlag = false;
         pDqLayer.bUseWeightedBiPredIdc = false;
 
@@ -3928,7 +3802,6 @@ pub fn InitDqLayerInfo(
             }
         }
         pDqLayer.uiLayerDqId = pNalHdrExt.uiLayerDqId;
-        pDqLayer.bUseRefBasePicFlag = pNalHdrExt.bUseRefBasePicFlag;
     }
 }
 
@@ -4016,7 +3889,6 @@ pub fn DecodeCurrentAccessUnit(
         return ERR_INFO_INVALID_PTR;
     }
     let pNalCur: Option<usize> = Some(iIdx as usize);
-    pCtx.nal_cur = pNalCur;
 
     // The layer is moved out of the context so the calls below can take `pCtx` beside
     // it. The labelled block guarantees the restore: every exit, including the five
@@ -4081,7 +3953,7 @@ pub fn DecodeCurrentAccessUnit(
                 }
                 if pCtx.pDec.is_none() {
                     pCtx.iErrorCode |= dsOutOfMemory;
-                    return ERR_INFO_REF_COUNT_OVERFLOW;
+                    break 'au ERR_INFO_REF_COUNT_OVERFLOW;
                 }
                 let _ = DerivePictureOrderCountForNal(pCtx, pNalCur);
                 let bNewSeqBegin = pCtx.bNewSeqBegin;
@@ -4093,12 +3965,10 @@ pub fn DecodeCurrentAccessUnit(
             let uiTimeStamp = pNalCur
                 .and_then(|i| pCtx.access_unit.as_deref().and_then(|au| au.node(i)))
                 .map(|nal| nal.uiTimeStamp);
-            let uiDecodingTimeStamp = pCtx.uiDecodingTimeStamp;
-            if let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec) {
-                if let Some(uiTimeStamp) = uiTimeStamp {
-                    pDec.uiTimeStamp = uiTimeStamp;
-                }
-                pDec.uiDecodingTimeStamp = uiDecodingTimeStamp;
+            if let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec)
+                && let Some(uiTimeStamp) = uiTimeStamp
+            {
+                pDec.uiTimeStamp = uiTimeStamp;
             }
 
             if pCtx.iTotalNumMbRec == 0 {
@@ -4205,7 +4075,6 @@ pub fn DecodeCurrentAccessUnit(
                 pLayerInfo.sSliceInLayer.eSliceType = pSh.eSliceType as u8;
 
                 pLayerInfo.sSliceInLayer.iLastMbQp = pSh.iSliceQp;
-                pCtx.nal_cur = Some(iIdx as usize);
 
                 pCtx.uiNalRefIdc = hdr_ext.sNalUnitHeader.uiNalRefIdc;
                 let iPpsId = pSh.iPpsId;
@@ -4338,9 +4207,9 @@ pub fn DecodeCurrentAccessUnit(
                         if iRet != ERR_NONE {
                             pCtx.bRPLRError = true;
                             bAllRefComplete = false;
-                            let h = nal_hdr(pCtx, pNalCur).copied();
-                            HandleReferenceLost(pCtx, h.as_ref());
+                            HandleReferenceLost(pCtx);
                             if pCtx.sLogCtx.is_enabled(WELS_LOG_DEBUG) {
+                                let h = nal_hdr(pCtx, pNalCur).copied();
                                 WelsLog(
                                     pCtx.sLogCtx,
                                     WELS_LOG_DEBUG,
@@ -4368,8 +4237,7 @@ pub fn DecodeCurrentAccessUnit(
 
                     if iRet != ERR_NONE {
                         bAllRefComplete = false;
-                        let h = nal_hdr(pCtx, pNalCur).copied();
-                        HandleReferenceLostL0(pCtx, h.as_ref());
+                        HandleReferenceLostL0(pCtx);
                         if pCtx.pParam.eEcActiveIdc == ERROR_CON_DISABLE {
                             if pCtx.iTotalNumMbRec == 0 {
                                 pCtx.pDec = None;
@@ -4379,7 +4247,7 @@ pub fn DecodeCurrentAccessUnit(
                     }
 
                     if iThreadCount <= 1 && bReconstructSlice {
-                        iRet = WelsDecodeConstructSlice(pCtx, dq_cur.as_deref_mut(), pNalCur);
+                        iRet = WelsDecodeConstructSlice(pCtx, dq_cur.as_deref_mut());
                         if iRet != ERR_NONE {
                             if let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec) {
                                 pDec.bIsComplete = false;
@@ -4499,10 +4367,11 @@ pub fn DecodeCurrentAccessUnit(
                         }
                         if !pCtx.pParam.bParseOnly && pCtx.pDec.is_some() {
                             let sFrameCrop = pCtx.sFrameCrop;
-                            if let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec) {
+                            let out_ref = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec).and_then(|pDec| {
                                 pDec.expand_as_reference();
-                                stamp_dst_planes(pDec, &sFrameCrop, ppDst, pDstInfo);
-                            }
+                                stamp_dst_planes(pDec, &sFrameCrop, ppDst, pDstInfo)
+                            });
+                            pCtx.last_output_pic = out_ref;
                         }
                     }
                 }
@@ -4643,9 +4512,10 @@ pub fn CheckAndFinishLastPic(
                         }
                         if !pCtx.pParam.bParseOnly {
                             let sFrameCrop = pCtx.sFrameCrop;
-                            if let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, dec) {
-                                stamp_dst_planes(pDec, &sFrameCrop, ppDst, pDstInfo);
-                            }
+                            let out_ref = dec_pic(&mut pCtx.pPicBuff, dec).and_then(|pDec| {
+                                stamp_dst_planes(pDec, &sFrameCrop, ppDst, pDstInfo)
+                            });
+                            pCtx.last_output_pic = out_ref;
                         }
                     }
                 }
@@ -4841,13 +4711,10 @@ mod tests {
     fn mb_grid_list_count_matches_list_a() {
         assert_eq!(LIST_COUNT, LIST_A);
         let g = MbGrid::new(MbDims::new(2, 2));
-        assert_eq!(g.mv.len(), LIST_A);
         assert_eq!(g.mvd.len(), LIST_A);
-        assert_eq!(g.ref_index.len(), LIST_A);
     }
 
-    /// The grid is fully sized, `uiRefLayerDqId`/`uiRefLayerChromaPhaseYPlus1` carry
-    /// their non-zero defaults, and every other field reads zero.
+    /// The grid is fully sized and every other field reads zero.
     #[test]
     fn for_grid_constructs_a_layer_whose_grid_is_valid_and_whose_rest_is_zero() {
         {
@@ -4855,7 +4722,7 @@ mod tests {
             let layer = DqLayerState::for_grid(dims);
 
             assert_eq!(layer.grid.dims(), dims);
-            assert_eq!(layer.grid.mb_type.as_slice().len(), dims.count());
+            assert_eq!(layer.grid.slice_idc.as_slice().len(), dims.count());
             assert!(
                 layer
                     .grid
@@ -4865,15 +4732,9 @@ mod tests {
                     .all(|mb| mb.iter().all(|&c| c == 0))
             );
 
-            // the two non-zero defaults
-            assert_eq!(layer.uiRefLayerDqId, 255);
-            assert_eq!(layer.uiRefLayerChromaPhaseYPlus1, 1);
-
-            // and a sample of the zeroed rest
             assert_eq!(layer.iMbWidth, 0);
             assert_eq!(layer.iMbHeight, 0);
             assert!(!layer.bUseWeightPredictionFlag);
-            assert_eq!(layer.uiRefLayerChromaPhaseXPlus1Flag, 0);
         }
     }
 
@@ -4888,7 +4749,7 @@ mod tests {
             layer.iMbWidth = 11;
             layer.iMbHeight = 9;
             assert_eq!(
-                layer.grid.mb_type.as_slice().len(),
+                layer.grid.slice_idc.as_slice().len(),
                 120 * 68,
                 "the grid is the allocation's, not the slice's"
             );
@@ -4954,12 +4815,9 @@ mod tests {
                 assert_eq!(WelsDecodeSlice(pCtx, None, true, None), ERR_NONE);
                 assert_eq!(WelsInitRefList(pCtx, None, 0), ERR_NONE);
                 assert_eq!(WelsInitBSliceRefList(pCtx, None, 0), ERR_NONE);
-                // The three shims below forward into `manage_dec_ref`, whose
-                // `ERR_INFO_INVALID_PTR` is 3 where this module's own constant is 1.
-                const MDR_INVALID_PTR: i32 = crate::decoder::manage_dec_ref::ERR_INFO_INVALID_PTR;
-                assert_eq!(WelsReorderRefList(pCtx, None), MDR_INVALID_PTR);
-                assert_eq!(WelsReorderRefList2(pCtx, None), MDR_INVALID_PTR);
-                assert_eq!(WelsMarkAsRef(pCtx, None), MDR_INVALID_PTR);
+                assert_eq!(WelsReorderRefList(pCtx, None), ERR_INFO_INVALID_PTR);
+                assert_eq!(WelsReorderRefList2(pCtx, None), ERR_INFO_INVALID_PTR);
+                assert_eq!(WelsMarkAsRef(pCtx, None), ERR_INFO_INVALID_PTR);
                 WelsResetRefPic(pCtx);
             }
         }
@@ -5064,7 +4922,6 @@ mod tests {
             au.uiActualUnitsNum = 1;
             au.uiAvailUnitsNum = 2;
         }
-        ctx.nal_cur = Some(0);
         ctx.slice_hdr_nal = Some(0);
 
         ResetCurrentAccessUnit(&mut ctx);
@@ -5075,7 +4932,6 @@ mod tests {
             "the decoded slice's header, not the successor AU's"
         );
         assert_eq!(ctx.slice_hdr_nal, Some(1), "the index followed its node");
-        assert_eq!(ctx.nal_cur, Some(1), "and so did the NAL under decode");
         assert_eq!(
             cur_au(&mut ctx.access_unit)
                 .and_then(|au| au.node(0))
@@ -5103,20 +4959,17 @@ mod tests {
             au.uiEndPos = 1;
             au.uiAvailUnitsNum = 3;
         }
-        ctx.nal_cur = Some(2);
         ctx.slice_hdr_nal = Some(0);
 
         let SWelsDecoderContext {
             access_unit,
-            nal_cur,
             slice_hdr_nal,
             ..
         } = &mut *ctx;
-        ForceResetCurrentAccessUnit(cur_au(access_unit).unwrap(), nal_cur, slice_hdr_nal);
+        ForceResetCurrentAccessUnit(cur_au(access_unit).unwrap(), slice_hdr_nal);
 
         // The one swap is (2, 0): `uiSucAuIdx` starts at `uiEndPos + 1` = 2 and
         // `uiCurAuIdx` at 0, and the loop stops at `uiAvailUnitsNum` = 3.
-        assert_eq!(ctx.nal_cur, Some(0));
         assert_eq!(ctx.slice_hdr_nal, Some(2));
         assert_eq!(
             cur_au(&mut ctx.access_unit)
@@ -5288,17 +5141,6 @@ mod tests {
         // Node 1 swapped to 0 (idc 2), Node 2 swapped to 1 (idc 3)
         assert_eq!(au.nal_units[0].sNalHeaderExt.sNalUnitHeader.uiNalRefIdc, 2);
         assert_eq!(au.nal_units[1].sNalHeaderExt.sNalUnitHeader.uiNalRefIdc, 3);
-    }
-
-    #[test]
-    fn test_sync_picture_resolution_resets_temp_dec() {
-        let mut ctx = SWelsDecoderContext::new_boxed();
-        assert_eq!(SyncPictureResolutionExt(&mut ctx, 1, 1), 0);
-        ctx.pTempDec = crate::decoder::pic_queue::alloc_picture(false, 16, 16);
-        assert!(ctx.pTempDec.is_some());
-
-        assert_eq!(SyncPictureResolutionExt(&mut ctx, 4, 4), 0);
-        assert!(ctx.pTempDec.is_none());
     }
 
     #[test]

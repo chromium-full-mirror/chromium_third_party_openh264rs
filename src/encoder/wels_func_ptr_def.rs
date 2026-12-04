@@ -40,21 +40,17 @@ use crate::encoder::encode_mb_aux::{
     PQuantizationSkipFunc, PScanFunc, PTransformHadamard4x4Func,
 };
 use crate::encoder::encode_mb_aux::{
-    WelsCopy4x4_c, WelsCopy4x8_c, WelsCopy8x4_c, WelsCopy8x8_c, WelsCopy8x16_c, WelsCopy16x8_c,
-    WelsCopy16x16_c, WelsDctFourT4_c, WelsDctT4_c, calculate_single_ctr_4x4, get_none_zero_count,
-    hadamard_quant_2x2, hadamard_quant_2x2_skip, hadamard_t4_dc, quant_4x4, quant_4x4_dc,
-    quant_four_4x4, quant_four_4x4_max, scan_4x4_ac, scan_4x4_dc_ac,
+    WelsCopy8x8_c, WelsCopy16x16_c, WelsDctFourT4_c, WelsDctT4_c, calculate_single_ctr_4x4,
+    get_none_zero_count, hadamard_quant_2x2, hadamard_quant_2x2_skip, hadamard_t4_dc, quant_4x4,
+    quant_4x4_dc, quant_four_4x4, quant_four_4x4_max, scan_4x4_ac, scan_4x4_dc_ac,
 };
-use crate::encoder::encoder_context::{
-    BLOCK_STATIC_IDC_ALL, C_PRED_A, I4_PRED_A, I16_PRED_DC_A, sWelsEncCtx,
+use crate::encoder::encoder_context::{BLOCK_STATIC_IDC_ALL, I4_PRED_A, sWelsEncCtx};
+use crate::encoder::md::{
+    FillNeighborCacheInterWithoutBGD, MdInterAnalysisVaaInfo_c, SMbCache, UpdateMbMv_c,
 };
 use crate::encoder::md::{
-    AnalysisVaaInfoIntra_c, FillNeighborCacheInterWithoutBGD, MdInterAnalysisVaaInfo_c, SMbCache,
-    UpdateMbMv_c,
-};
-use crate::encoder::md::{
-    PFillInterNeighborCacheFunc, PGetMbSignFromInterVaaFunc, PGetVarianceFromIntraVaaFunc,
-    PUpdateMbMvFunc, SMB, SSampleDealingFunc, SWelsMD,
+    PFillInterNeighborCacheFunc, PGetMbSignFromInterVaaFunc, PUpdateMbMvFunc, SMB,
+    SSampleDealingFunc, SWelsMD,
 };
 use crate::encoder::paraset_strategy::CWelsParametersetIdStrategyObj;
 use crate::encoder::picture::{RecPicBand, SlicePicBands};
@@ -71,8 +67,8 @@ use crate::encoder::svc_motion_estimate::{
 };
 use crate::encoder::svc_set_mb_syn_cabac::WelsSpatialWriteMbSynCabac;
 use crate::encoder::svc_set_mb_syn_cavlc::{
-    CavlcParamCal_c, GetBsPosCabac, GetBsPosCavlc, StashMBStatusCabac, StashMBStatusCavlc,
-    StashPopMBStatusCabac, StashPopMBStatusCavlc,
+    GetBsPosCabac, GetBsPosCavlc, StashMBStatusCabac, StashMBStatusCavlc, StashPopMBStatusCabac,
+    StashPopMBStatusCavlc,
 };
 use crate::encoder::wels_preprocess::SVAAFrameInfoExt;
 use crate::safe::mb_grid::{MbSplit, MbWindow};
@@ -82,14 +78,9 @@ use crate::safe::plane::PlaneCursor;
 // Function pointer typedefs
 // ============================================================================
 
-/// Intra predictor for the 4x4 luma prediction block. There is one type per block
-/// size — 16, 64 or 256 bytes — so a predictor cannot be installed into the wrong
-/// table. `rec` is the reconstruction picture, read and never written.
+/// Intra predictor for the 4x4 luma prediction block. `rec` is the reconstruction
+/// picture, read and never written.
 pub type PGetLumaI4x4PredFunc = fn(pred: &mut [u8; 16], rec: &PlaneCursor<'_>);
-/// [`PGetLumaI4x4PredFunc`] for the 8x8 chroma prediction block.
-pub type PGetChromaPredFunc = fn(pred: &mut [u8; 64], rec: &PlaneCursor<'_>);
-/// [`PGetLumaI4x4PredFunc`] for the 16x16 luma prediction block.
-pub type PGetLumaI16x16PredFunc = fn(pred: &mut [u8; 256], rec: &PlaneCursor<'_>);
 
 pub type PIntraFineMdFunc = fn(
     pEncCtx: &sWelsEncCtx,
@@ -167,19 +158,6 @@ pub type PInterMdFunc = for<'a> fn(
 
 pub type PDeQuantizationHadamardFunc = fn(pRes: &mut [i16; 16], kuiMF: u16);
 
-/// `pCoff` is a slice, not a fixed array, because the two call families walk different
-/// extents: luma steps `sDct.iLumaBlock` in sixteens with `iEndIdx = 15`, chroma DC
-/// steps `sDct.iChromaDc` (`[[i16; 4]; 2]`) in fours with `iEndIdx = 3`, where a
-/// `&[i16; 16]` would reach twelve elements past the end. The backward scan starts at
-/// `iEndIdx` inside the slice.
-pub type PCavlcParamCalFunc = fn(
-    pCoff: &[i16],
-    pRun: &mut [u8; 16],
-    pLevel: &mut [i16; 16],
-    pTotalCoeffs: &mut i32,
-    iEndIdx: i32,
-) -> i32;
-
 // ============================================================================
 // Entropy-coder dispatch
 // ============================================================================
@@ -209,14 +187,6 @@ impl EntropyCoder {
         } else {
             EntropyCoder::Cavlc
         }
-    }
-
-    /// True for CABAC, for the call sites that branch on the mode itself rather than on
-    /// what it dispatches to (the CAVLC-only stash before a re-encode,
-    /// `WelsInitSliceCabac`).
-    #[inline]
-    pub fn is_cabac(self) -> bool {
-        self == EntropyCoder::Cabac
     }
 
     /// `pfWelsSpatialWriteMbSyn` — writes one macroblock's syntax elements.
@@ -311,7 +281,6 @@ impl EntropyCoder {
 pub struct SWelsFuncPtrList {
     pub pfFillInterNeighborCache: PFillInterNeighborCacheFunc,
 
-    pub pfGetVarianceFromIntraVaa: PGetVarianceFromIntraVaaFunc,
     pub pfGetMbSignFromInterVaa: PGetMbSignFromInterVaaFunc,
     pub pfUpdateMbMv: PUpdateMbMvFunc,
     pub pfFirstIntraMode: Option<PInterMdFirstIntraModeFunc>,
@@ -326,9 +295,7 @@ pub struct SWelsFuncPtrList {
     pub pfSetScrollingMv: Option<PSetScrollingMv>,
 
     pub sSampleDealingFuncs: SSampleDealingFunc,
-    pub pfGetLumaI16x16Pred: [Option<PGetLumaI16x16PredFunc>; I16_PRED_DC_A],
     pub pfGetLumaI4x4Pred: [Option<PGetLumaI4x4PredFunc>; I4_PRED_A],
-    pub pfGetChromaPred: [Option<PGetChromaPredFunc>; C_PRED_A],
 
     pub pfMotionSearch: [Option<PMotionSearchFunc>; BLOCK_STATIC_IDC_ALL],
     /// The slots the search family reaches — see [`SMeFuncs`].
@@ -341,13 +308,7 @@ pub struct SWelsFuncPtrList {
     pub pfUpdateFMESwitch: Option<PUpdateFMESwitch>,
 
     pub pfCopy16x16Aligned: PCopyFunc,
-    pub pfCopy16x16NotAligned: PCopyFunc,
     pub pfCopy8x8Aligned: PCopyFunc,
-    pub pfCopy16x8NotAligned: PCopyFunc,
-    pub pfCopy8x16Aligned: PCopyFunc,
-    pub pfCopy4x4: PCopyFunc,
-    pub pfCopy8x4: PCopyFunc,
-    pub pfCopy4x8: PCopyFunc,
 
     pub pfDctT4: PDctFunc,
     pub pfDctFourT4: PDctFunc,
@@ -377,8 +338,6 @@ pub struct SWelsFuncPtrList {
 
     pub pfRc: SWelsRcFunc,
 
-    pub pfCavlcParamCal: PCavlcParamCalFunc,
-
     /// Dispatches `pfWelsSpatialWriteMbSyn`, `pfGetBsPosition`, `pfStashMBStatus` and
     /// `pfStashPopMBStatus`.
     pub eEntropyCoder: EntropyCoder,
@@ -389,8 +348,6 @@ pub struct SWelsFuncPtrList {
     /// explicitly calls `take()` on this field so the `Box` is dropped and deallocated.
     pub pParametersetStrategy: Option<Box<CWelsParametersetIdStrategyObj>>,
 }
-
-pub type TagWelsFuncPointerList = SWelsFuncPtrList;
 
 impl Default for SWelsFuncPtrList {
     /// The kernel slots are plain `fn`, not `Option<fn>`: every one is written
@@ -414,7 +371,6 @@ impl Default for SWelsFuncPtrList {
     fn default() -> Self {
         Self {
             pfFillInterNeighborCache: FillNeighborCacheInterWithoutBGD,
-            pfGetVarianceFromIntraVaa: AnalysisVaaInfoIntra_c,
             pfGetMbSignFromInterVaa: MdInterAnalysisVaaInfo_c,
             pfUpdateMbMv: UpdateMbMv_c,
             pfFirstIntraMode: None,
@@ -426,9 +382,7 @@ impl Default for SWelsFuncPtrList {
             pfSCDPSkipDecision: WelsMdInterJudgeSCDPskipFalse,
             pfSetScrollingMv: None,
             sSampleDealingFuncs: SSampleDealingFunc::default(),
-            pfGetLumaI16x16Pred: [None; I16_PRED_DC_A],
             pfGetLumaI4x4Pred: [None; I4_PRED_A],
-            pfGetChromaPred: [None; C_PRED_A],
             pfMotionSearch: [None; BLOCK_STATIC_IDC_ALL],
             sMeFuncs: SMeFuncs::default(),
             pfInitializeHashforFeature: None,
@@ -436,13 +390,7 @@ impl Default for SWelsFuncPtrList {
             pfCalculateBlockFeatureOfFrame: [None; 2],
             pfUpdateFMESwitch: None,
             pfCopy16x16Aligned: WelsCopy16x16_c,
-            pfCopy16x16NotAligned: WelsCopy16x16_c,
             pfCopy8x8Aligned: WelsCopy8x8_c,
-            pfCopy16x8NotAligned: WelsCopy16x8_c,
-            pfCopy8x16Aligned: WelsCopy8x16_c,
-            pfCopy4x4: WelsCopy4x4_c,
-            pfCopy8x4: WelsCopy8x4_c,
-            pfCopy4x8: WelsCopy4x8_c,
             pfDctT4: WelsDctT4_c,
             pfDctFourT4: WelsDctFourT4_c,
             pfCalculateSingleCtr4x4: calculate_single_ctr_4x4,
@@ -461,7 +409,6 @@ impl Default for SWelsFuncPtrList {
             pfDequantizationIHadamard4x4: dequant_ihadamard_4x4,
             pfDeblocking: DeblockingFunc::default(),
             pfRc: SWelsRcFunc::default(),
-            pfCavlcParamCal: CavlcParamCal_c,
             eEntropyCoder: EntropyCoder::default(),
             pParametersetStrategy: None,
         }

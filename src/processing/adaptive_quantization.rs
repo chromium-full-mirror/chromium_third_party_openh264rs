@@ -83,6 +83,7 @@ use crate::common::macros::WELS_DIV_ROUND64;
 /// Sixteen rows of sixteen samples reaching forward only, so the last sample sits
 /// `15 * stride + 15` past the origin and the block needs no padding in any
 /// direction.
+#[cfg(test)]
 pub fn mb_span(stride: usize) -> usize {
     15 * stride + 16
 }

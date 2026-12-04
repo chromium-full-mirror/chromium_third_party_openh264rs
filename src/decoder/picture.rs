@@ -52,20 +52,11 @@ pub const MB_BLOCK4x4_NUM: usize = 16;
 /// Motion vector coordinate dimension (X and Y components).
 pub const MV_A: usize = 2;
 
-/// Reference picture list index 0.
-pub const LIST_0: usize = 0;
-
-/// Reference picture list index 1.
-pub const LIST_1: usize = 1;
-
 /// Total number of reference picture lists (LIST_0 and LIST_1).
 pub const LIST_A: usize = 2;
 
 /// Standard border padding width/height in pixels for SIMD memory alignment and FIR filtering.
 pub const PADDING_LENGTH: i32 = 32;
-
-/// Memory resolution alignment boundary in bytes.
-pub const PICTURE_RESOLUTION_ALIGNMENT: i32 = 32;
 
 /// Base H.264 slice types matching `EWelsSliceType` in `wels_common_defs.h`.
 pub use crate::decoder::slice::EWelsSliceType;
@@ -170,26 +161,20 @@ pub struct SPicture {
     /// Presentation timestamp (PTS) in microseconds / clock ticks.
     pub uiTimeStamp: u64,
 
-    /// Monotonic relative decoding timestamp counter.
-    pub uiDecodingTimeStamp: u32,
-
     /// Index of this picture node inside the parent `SPicBuff` buffer pool.
     pub iPicBuffIdx: i32,
 
     /// The pool slot this picture occupies, or `None` for a picture that is not in
-    /// the pool at all (`pCtx->pTempDec`, and every test fixture).
+    /// the pool at all (e.g., standalone test fixtures).
     ///
     /// Not `iPicBuffIdx`: that one is written in `PrefetchPic`, so it reads as slot 0 for
-    /// a picture that has never been prefetched and cannot serve as an identity. This is
-    /// written once, by [`PicPool`](crate::decoder::pic_queue::PicPool) at construction,
-    /// and a picture never moves between slots.
+    /// a picture that has never been prefetched and cannot serve as an identity. Maintained
+    /// by [`PicPool`](crate::decoder::pic_queue::PicPool) at construction and across
+    /// `IncreasePicBuff` / `DecreasePicBuff` resizes.
     slot: Option<PicId>,
 
     /// Primary slice type of the picture (`I_SLICE`, `P_SLICE`, `B_SLICE`, etc.).
     pub eSliceType: EWelsSliceType,
-
-    /// Multi-slice picture flag where each slice group contains exactly one slice.
-    pub bIsUngroupedMultiSlice: bool,
 
     /// Flag indicating that this picture begins a new video sequence.
     pub bNewSeqBegin: bool,
@@ -206,9 +191,6 @@ pub struct SPicture {
     // =========================================================================
     // Macroblock Level Metadata & Direct Mode Caches
     // =========================================================================
-    /// Clean-decode flag per macroblock — `[iMbNum]` in the C.
-    pub pMbCorrectlyDecodedFlag: MbArray<bool>,
-
     /// Macroblock coding types (`MB_TYPE_*`), read by direct-mode derivation.
     pub pMbType: MbArray<u32>,
 
@@ -234,9 +216,6 @@ pub struct SPicture {
     /// later B slice uses temporal direct mode.
     pub pRefPic: [[Option<PicId>; 17]; LIST_A],
 }
-
-/// Pointer typedef for reconstructed pictures matching `typedef struct SPicture* PPicture;`.
-pub type PPicture = *mut SPicture;
 
 impl Default for SPicture {
     fn default() -> Self {
@@ -268,17 +247,14 @@ impl Default for SPicture {
             iSpsId: 0,
             iPpsId: 0,
             uiTimeStamp: 0,
-            uiDecodingTimeStamp: 0,
             iPicBuffIdx: 0,
             slot: None,
             eSliceType: EWelsSliceType::UNKNOWN_SLICE,
-            bIsUngroupedMultiSlice: false,
             bNewSeqBegin: false,
             iMbEcedNum: 0,
             iMbEcedPropNum: 0,
             iMbNum: 0,
             // A picture that has not been through `AllocPicture` covers no macroblocks.
-            pMbCorrectlyDecodedFlag: MbArray::empty(),
             pMbType: MbArray::empty(),
             pMv: [MbArray::empty(), MbArray::empty()],
             pRefIndex: [MbArray::empty(), MbArray::empty()],
@@ -289,12 +265,6 @@ impl Default for SPicture {
 }
 
 impl SPicture {
-    /// Constructs a new zeroed [`SPicture`] instance.
-    #[inline]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// A picture carrying the three planes `AllocPicture` builds and fills.
     ///
     /// `eSliceType` is `P_SLICE`, not [`Default`]'s `UNKNOWN_SLICE`: the allocation zeroes
@@ -304,7 +274,6 @@ impl SPicture {
             planes,
             eSliceType: EWelsSliceType::P_SLICE,
             // The per-macroblock families are sized from `uiMbWidth * uiMbHeight`.
-            pMbCorrectlyDecodedFlag: MbArray::new(dims, false),
             pMbType: MbArray::new(dims, 0),
             pMv: [
                 MbArray::new(dims, [[0; MV_A]; MB_BLOCK4x4_NUM]),
@@ -359,39 +328,14 @@ impl SPicture {
         self.slot
     }
 
-    /// Records the slot this picture was allocated into.
+    /// Records the slot this picture occupies in the pool.
     ///
-    /// The pool is the only caller and it calls once, from `CreatePicBuff`, before
-    /// the pool is reachable from anything else.
+    /// Called by [`PicPool`](crate::decoder::pic_queue::PicPool) at construction
+    /// (`CreatePicBuff` / `PicPool::over`), on newly appended slots in `IncreasePicBuff`,
+    /// and on surviving slots after reorder/shrink in `DecreasePicBuff`.
     #[inline]
     pub(crate) fn set_pic_id(&mut self, id: PicId) {
         self.slot = Some(id);
-    }
-}
-
-/// The slot a picture names, or `None` for an absent picture or one outside the pool.
-///
-/// Total: an absent picture and a pool-less one are both "no slot".
-#[inline]
-pub fn pic_slot(p: Option<&SPicture>) -> Option<PicId> {
-    match p {
-        None => None,
-        Some(p) => p.pic_id(),
-    }
-}
-
-/// Are these two the same picture? Slot equality wherever both have a slot — which differs
-/// from "the same POC", because the DPB can hold two pictures with a duplicate POC. A
-/// picture with no slot (`pCtx->pTempDec`, test fixtures) is the same picture only as
-/// itself, compared by address.
-#[inline]
-pub fn same_picture(a: Option<&SPicture>, b: Option<&SPicture>) -> bool {
-    let (Some(a), Some(b)) = (a, b) else {
-        return a.is_none() && b.is_none();
-    };
-    match (a.pic_id(), b.pic_id()) {
-        (Some(x), Some(y)) => x == y,
-        _ => std::ptr::eq(a, b),
     }
 }
 
@@ -494,7 +438,7 @@ mod tests {
 
     #[test]
     fn test_picture_initialization() {
-        let mut pic = SPicture::new();
+        let mut pic = SPicture::default();
         assert!(pic.is_free());
         assert!(!pic.bUsedAsRef);
         assert_eq!(pic.iRefCount, 0);
@@ -618,7 +562,7 @@ mod tests {
     /// The recycling predicate `PrefetchPic` scans on.
     #[test]
     fn test_picture_is_free_predicate() {
-        let mut pic = SPicture::new();
+        let mut pic = SPicture::default();
         assert!(pic.is_free());
 
         pic.bUsedAsRef = true;

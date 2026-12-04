@@ -92,8 +92,6 @@ pub const I4_PRED_HU: i8 = 8;
 pub const I4_PRED_DC_L: i8 = 9;
 pub const I4_PRED_DC_T: i8 = 10;
 pub const I4_PRED_DC_128: i8 = 11;
-pub const I4_PRED_DDL_TOP: i8 = 12;
-pub const I4_PRED_VL_TOP: i8 = 13;
 
 pub const C_PRED_INVALID: i8 = -1;
 pub const C_PRED_DC: i8 = 0;
@@ -1470,13 +1468,6 @@ pub fn WelsMdPSkipEnc(
     let mut n: i32;
 
     let mut pEncMb = cEncLuma;
-    let Some(kpEncBlockOffset) = pEncCtx
-        .pStrideTab
-        .as_ref()
-        .and_then(|tab| tab.EncBlockOffsets(pEncCtx.uiDependencyId as usize))
-    else {
-        return false;
-    };
 
     let iSadCostLuma: i32;
     let mut iSadCostChroma: i32;
@@ -1586,20 +1577,12 @@ pub fn WelsMdPSkipEnc(
         pEncMb = cEncCb;
 
         let pDstCb = PlaneCursor::new(&pMbCache.sSkipMb, 256, 8);
-        (pFunc.pfDctFourT4)(
-            &mut pMbCache.sCoeffLevel[256..],
-            &pEncMb.advance(kpEncBlockOffset[16] as isize, 0),
-            &pDstCb,
-        );
+        (pFunc.pfDctFourT4)(&mut pMbCache.sCoeffLevel[256..], &pEncMb, &pDstCb);
         if WelsTryPUVskip(pEncCtx, pCurMb, pMbCache, 1) {
             pEncMb = cEncCr;
 
             let pDstCr = PlaneCursor::new(&pMbCache.sSkipMb, 320, 8);
-            (pFunc.pfDctFourT4)(
-                &mut pMbCache.sCoeffLevel[320..],
-                &pEncMb.advance(kpEncBlockOffset[20] as isize, 0),
-                &pDstCr,
-            );
+            (pFunc.pfDctFourT4)(&mut pMbCache.sCoeffLevel[320..], &pEncMb, &pDstCr);
             if WelsTryPUVskip(pEncCtx, pCurMb, pMbCache, 2) {
                 //update motion info to current MB
                 AcceptPskip(
@@ -2170,6 +2153,8 @@ mod tests {
         assert_eq!(g_kiMapModeI4x4[I4_PRED_DC_L as usize], I4_PRED_DC);
         assert_eq!(g_kiMapModeI4x4[I4_PRED_DC_T as usize], I4_PRED_DC);
         assert_eq!(g_kiMapModeI4x4[I4_PRED_DC_128 as usize], I4_PRED_DC);
+        const I4_PRED_DDL_TOP: i8 = 12;
+        const I4_PRED_VL_TOP: i8 = 13;
         assert_eq!(g_kiMapModeI4x4[I4_PRED_DDL_TOP as usize], I4_PRED_DDL);
         assert_eq!(g_kiMapModeI4x4[I4_PRED_VL_TOP as usize], I4_PRED_VL);
     }

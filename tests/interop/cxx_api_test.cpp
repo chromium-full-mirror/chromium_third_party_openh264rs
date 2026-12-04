@@ -130,8 +130,15 @@ void TestVersionAndCapability() {
   SDecoderCapability cap{};
   EXPECT_EQ(static_cast<int32_t>(CM_RETURN::cmResultSuccess),
             WelsGetDecoderCapability(&cap));
-  EXPECT_EQ(66, cap.iProfileIdc);
-  EXPECT_EQ(32, cap.iLevelIdc);
+  EXPECT_EQ(100, cap.iProfileIdc);
+  EXPECT_EQ(0x08, cap.iProfileIop);
+  EXPECT_EQ(52, cap.iLevelIdc);
+  EXPECT_EQ(2073600, cap.iMaxMbps);
+  EXPECT_EQ(36864, cap.iMaxFs);
+  EXPECT_EQ(300000, cap.iMaxCpb);
+  EXPECT_EQ(184320, cap.iMaxDpb);
+  EXPECT_EQ(300000, cap.iMaxBr);
+  EXPECT_EQ(false, cap.bRedPicCap);
 }
 
 void TestEncoderLifecycleAndMethods() {

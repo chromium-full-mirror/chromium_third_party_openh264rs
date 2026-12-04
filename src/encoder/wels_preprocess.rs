@@ -49,47 +49,32 @@ use crate::{EUsageType, SourcePicture, VideoFormat};
 
 pub const MAX_REF_PIC_COUNT: usize = 16;
 // From `wels_const.h`.
-pub use crate::encoder::encoder_context::SLTRState;
-pub use crate::encoder::encoder_context::SLogContext;
 pub use crate::encoder::encoder_context::SRefList;
 use crate::encoder::encoder_context::ctx_ltr_at;
 pub use crate::encoder::encoder_context::{MAX_GOP_SIZE, MAX_SHORT_REF_COUNT, MAX_TEMPORAL_LEVEL};
-pub use crate::encoder::param_svc::SSpatialLayerInternal;
 pub use crate::encoder::param_svc::SWelsSvcCodingParam;
 pub use crate::encoder::picture::SPicture;
-pub use crate::encoder::rc::SWelsSvcRc;
 pub const INVALID_TEMPORAL_ID: u8 = 0xff;
 pub const STATIC_SCENE_MOTION_RATIO: f32 = 0.01;
-pub const g_kiPixMapSizeInBits: i32 = u8::BITS as i32;
 
 /// `rc.h:57`. Only `SComplexityAnalysisScreenParam` uses it:
 /// `CComplexityAnalysisScreen` divides the frame into GOM buckets `GOM_H_SCC`
 /// macroblock rows tall.
 pub use crate::encoder::rc::GOM_H_SCC;
-pub const MAX_MBS_PER_FRAME: i32 = 36864;
 
 pub const I_SLICE: i32 = 2;
 pub const P_SLICE: i32 = 0;
-pub const B_SLICE: i32 = 1;
 
 pub const RC_QUALITY_MODE: i32 = 0;
 pub const RC_BITRATE_MODE: i32 = 1;
-pub const RC_BUFFERBASED_MODE: i32 = 2;
 pub const RC_TIMESTAMP_MODE: i32 = 3;
-pub const RC_OFF_MODE: i32 = -1;
 
-pub const ENC_RETURN_SUCCESS: i32 = 0;
-pub const ENC_RETURN_INVALIDINPUT: i32 = 0x10;
-pub const ENC_RETURN_MEMALLOCERR: i32 = 0x01;
-pub const ENC_RETURN_UNEXPECTED: i32 = 0x02;
+use crate::encoder::wels_encoder_ext::{
+    ENC_RETURN_INVALIDINPUT, ENC_RETURN_MEMALLOCERR, ENC_RETURN_SUCCESS, ENC_RETURN_UNEXPECTED,
+};
 
-pub const WELSVP_MAJOR_VERSION: i32 = 1;
-pub const WELSVP_MINOR_VERSION: i32 = 1;
-pub const WELSVP_VERSION: i32 = (WELSVP_MAJOR_VERSION << 8) + WELSVP_MINOR_VERSION;
-pub const WELSVP_INTERFACE_VERSION: i32 = 0x8000 + (WELSVP_VERSION & 0x7fff);
-
-/// `wels_const.h:152-153` — RECIEVE_SUCCESS = 1, RECIEVE_FAILED = **2**.
-pub use crate::encoder::picture::{RECIEVE_FAILED, RECIEVE_SUCCESS};
+/// `wels_const.h:152` — RECIEVE_SUCCESS = 1.
+pub use crate::encoder::picture::RECIEVE_SUCCESS;
 
 /// Look-up table mapping the frame coding index within a GOP to its temporal reference index.
 pub const g_kuiRefTemporalIdx: [[u8; MAX_GOP_SIZE]; MAX_TEMPORAL_LEVEL] = [
@@ -120,43 +105,6 @@ pub enum EStaticBlockIdc {
     COLLOCATED_STATIC = 1,
     SCROLLED_STATIC = 2,
     BLOCK_STATIC_IDC_ALL = 3,
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
-pub enum EMethods {
-    #[default]
-    METHOD_NULL = 0,
-    METHOD_COLORSPACE_CONVERT = 1,
-    METHOD_DENOISE = 2,
-    METHOD_SCENE_CHANGE_DETECTION_VIDEO = 3,
-    METHOD_SCENE_CHANGE_DETECTION_SCREEN = 4,
-    METHOD_DOWNSAMPLE = 5,
-    METHOD_VAA_STATISTICS = 6,
-    METHOD_BACKGROUND_DETECTION = 7,
-    METHOD_ADAPTIVE_QUANT = 8,
-    METHOD_COMPLEXITY_ANALYSIS = 9,
-    METHOD_COMPLEXITY_ANALYSIS_SCREEN = 10,
-    METHOD_IMAGE_ROTATE = 11,
-    METHOD_SCROLL_DETECTION = 12,
-    METHOD_MASK = 13,
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
-pub enum EComplexityAnalysisMode {
-    #[default]
-    FRAME_SAD = 0,
-    GOM_SAD = -1,
-    GOM_VAR = -2,
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
-pub enum EPixMapBufferProperty {
-    #[default]
-    BUFFER_HOSTMEM = 0,
-    BUFFER_SURFACE = 1,
 }
 
 // ============================================================================
@@ -236,25 +184,10 @@ pub struct SRect {
 }
 
 #[repr(C)]
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, Default)]
 pub struct SPixMap {
-    pub iSizeInBits: i32,
     pub iStride: [i32; 3],
     pub sRect: SRect,
-    pub eFormat: VideoFormat,
-    pub eProperty: EPixMapBufferProperty,
-}
-
-impl Default for SPixMap {
-    fn default() -> Self {
-        Self {
-            iSizeInBits: g_kiPixMapSizeInBits,
-            iStride: [0; 3],
-            sRect: SRect::default(),
-            eFormat: VideoFormat::videoFormatI420,
-            eProperty: EPixMapBufferProperty::BUFFER_HOSTMEM,
-        }
-    }
 }
 
 #[repr(C)]
@@ -342,20 +275,6 @@ impl Default for SVAACalcParam {
             iCalcBgd: false,
             iCalcSsd: false,
             iReserved: 0,
-        }
-    }
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct SBGDInterface {
-    pub pBackgroundMbFlag: *mut i8,
-}
-
-impl Default for SBGDInterface {
-    fn default() -> Self {
-        Self {
-            pBackgroundMbFlag: std::ptr::null_mut(),
         }
     }
 }
@@ -465,14 +384,21 @@ impl SVAAFrameInfo {
     /// The per-frame result arrays are each sized `iCountMaxMbNum`.
     ///
     /// `pSumOfDiff8x8` and `pMad8x8` are allocated only under
-    /// `bEnableBackgroundDetection`, and stay empty otherwise.
-    pub fn new(iCountMaxMbNum: i32, bEnableBackgroundDetection: bool) -> Box<SVAAFrameInfo> {
+    /// `bEnableBackgroundDetection`, and `pMotionTextureUnit` /
+    /// `pMotionTextureIndexToDeltaQp` only under `bEnableAdaptiveQuant`.
+    pub fn new(
+        iCountMaxMbNum: i32,
+        bEnableBackgroundDetection: bool,
+        bEnableAdaptiveQuant: bool,
+    ) -> Box<SVAAFrameInfo> {
         let n = iCountMaxMbNum.max(0) as usize;
         let mut p = Box::new(SVAAFrameInfo::default());
         p.pVaaBackgroundMbFlag = vec![0i8; n];
-        // `encoder_ext.cpp:1721-1726`.
-        p.pMotionTextureUnit = vec![SMotionTextureUnit::default(); n];
-        p.pMotionTextureIndexToDeltaQp = vec![0i8; n];
+        if bEnableAdaptiveQuant {
+            // `encoder_ext.cpp:1721-1726`.
+            p.pMotionTextureUnit = vec![SMotionTextureUnit::default(); n];
+            p.pMotionTextureIndexToDeltaQp = vec![0i8; n];
+        }
         p.sVaaCalcInfo.pSad8x8 = vec![[0i32; 4]; n];
         p.sVaaCalcInfo.pSsd16x16 = vec![0i32; n];
         p.sVaaCalcInfo.pSum16x16 = vec![0i32; n];
@@ -675,19 +601,9 @@ impl VaaBlock {
 // Core Structures: SPicture, Parameters, Context, and Plugins
 // ============================================================================
 
-#[repr(C)]
-#[derive(Debug, Copy, Clone, Default)]
-pub struct SPosOffset {
-    pub iLeft: i32,
-    pub iTop: i32,
-    pub iWidth: i32,
-    pub iHeight: i32,
-}
-
-// `SSpatialPicIndex` — `encoder_context.h:198`.
 pub use crate::common::wels_common_defs::EWelsSliceType;
 use crate::common::wels_trace::{WELS_LOG_DEBUG, WELS_LOG_ERROR, WelsLog};
-pub use crate::encoder::encoder_context::{SSpatialPicIndex, sWelsEncCtx};
+pub use crate::encoder::encoder_context::sWelsEncCtx;
 use crate::encoder::picture::SScreenBlockFeatureStorage;
 use crate::processing::SWelsVpContext;
 use crate::processing::background_detection::BgdPlanes;
@@ -908,17 +824,8 @@ pub enum SrcPicRef {
 }
 
 impl CWelsPreProcess {
-    /// The source-side picture `which` names, or `None` if `which` is
+    /// Mutable form of the source-side picture `which` names, or `None` if `which` is
     /// [`SrcPicRef::Scaled`] and no scaled picture was allocated.
-    #[inline]
-    pub fn src(&self, which: SrcPicRef) -> Option<&SPicture> {
-        match which {
-            SrcPicRef::Pooled(id) => Some(self.m_pSpatialPicPool.get(id)),
-            SrcPicRef::Scaled => self.m_sScaledPicture.pScaledInputPicture.as_deref(),
-        }
-    }
-
-    /// Mutable form of [`src`](Self::src).
     #[inline]
     pub fn src_mut(&mut self, which: SrcPicRef) -> Option<&mut SPicture> {
         match which {
@@ -1679,17 +1586,13 @@ impl CWelsPreProcess {
         let mut sRefPixMap = SPixMap::default();
         let mut calc_param = SVAACalcParam::default();
 
-        sCurPixMap.iSizeInBits = g_kiPixMapSizeInBits;
         sCurPixMap.sRect.iRectWidth = kpCur.iWidthInPixel;
         sCurPixMap.sRect.iRectHeight = kpCur.iHeightInPixel;
         sCurPixMap.iStride[0] = kpCur.stride(0);
-        sCurPixMap.eFormat = VideoFormat::videoFormatI420;
 
-        sRefPixMap.iSizeInBits = g_kiPixMapSizeInBits;
         sRefPixMap.sRect.iRectWidth = kpRef.iWidthInPixel;
         sRefPixMap.sRect.iRectHeight = kpRef.iHeightInPixel;
         sRefPixMap.iStride[0] = kpRef.stride(0);
-        sRefPixMap.eFormat = VideoFormat::videoFormatI420;
 
         calc_param.iCalcVar = bCalculateVar;
         calc_param.iCalcBgd = bCalculateBGD;
@@ -1737,26 +1640,18 @@ impl CWelsPreProcess {
 
                 let mut sSrcPixMap = SPixMap::default();
                 let mut sRefPixMap = SPixMap::default();
-                let BGDParam = SBGDInterface::default();
-
-                sSrcPixMap.iSizeInBits = g_kiPixMapSizeInBits;
                 sSrcPixMap.iStride[0] = kpCur.stride(0);
                 sSrcPixMap.iStride[1] = kpCur.stride(1);
                 sSrcPixMap.iStride[2] = kpCur.stride(2);
                 sSrcPixMap.sRect.iRectWidth = kpCur.iWidthInPixel;
                 sSrcPixMap.sRect.iRectHeight = kpCur.iHeightInPixel;
-                sSrcPixMap.eFormat = VideoFormat::videoFormatI420;
 
-                sRefPixMap.iSizeInBits = g_kiPixMapSizeInBits;
                 sRefPixMap.iStride[0] = kpRef.stride(0);
                 sRefPixMap.iStride[1] = kpRef.stride(1);
                 sRefPixMap.iStride[2] = kpRef.stride(2);
                 sRefPixMap.sRect.iRectWidth = kpRef.iWidthInPixel;
                 sRefPixMap.sRect.iRectHeight = kpRef.iHeightInPixel;
-                sRefPixMap.eFormat = VideoFormat::videoFormatI420;
 
-                // The flag array reaches `Process` as a slice; `Set` does not stash it.
-                m_vp.sBackgroundDetection.Set(&BGDParam);
                 let SVAAFrameInfo {
                     sVaaCalcInfo,
                     pVaaBackgroundMbFlag,
@@ -1821,17 +1716,13 @@ impl CWelsPreProcess {
             let mut pSrc = SPixMap::default();
             let mut pRef = SPixMap::default();
 
-            pSrc.iSizeInBits = g_kiPixMapSizeInBits;
             pSrc.iStride[0] = kpCur.stride(0);
             pSrc.sRect.iRectWidth = kpCur.iWidthInPixel;
             pSrc.sRect.iRectHeight = kpCur.iHeightInPixel;
-            pSrc.eFormat = VideoFormat::videoFormatI420;
 
-            pRef.iSizeInBits = g_kiPixMapSizeInBits;
             pRef.iStride[0] = kpRef.stride(0);
             pRef.sRect.iRectWidth = kpRef.iWidthInPixel;
             pRef.sRect.iRectHeight = kpRef.iHeightInPixel;
-            pRef.eFormat = VideoFormat::videoFormatI420;
 
             // METHOD_ADAPTIVE_QUANT.
             m_vp.sAdaptiveQuant.Set(&pVaaInfo.sAdaptiveQuantParam);
@@ -2188,11 +2079,9 @@ impl CWelsPreProcess {
         let mut sSceneChangeDetectResult = SSceneChangeResult::default();
         let mut sSrcPixMap = SPixMap::default();
 
-        sSrcPixMap.iSizeInBits = g_kiPixMapSizeInBits;
         sSrcPixMap.iStride[0] = cur_y.stride() as i32;
         sSrcPixMap.sRect.iRectWidth = cur_w;
         sSrcPixMap.sRect.iRectHeight = cur_h;
-        sSrcPixMap.eFormat = VideoFormat::videoFormatI420;
 
         let planes = ScdPlanes {
             cur: &cur_y.as_slice()[cur_y.origin()..],
@@ -2494,14 +2383,10 @@ impl CWelsPreProcess {
     }
 
     fn InitPixMap(pPicture: &PicPlanes, pPixMap: &mut SPixMap) {
-        {
-            pPixMap.iSizeInBits = size_of::<u8>() as i32;
-            pPixMap.iStride[0] = pPicture.iLineSize[0];
-            pPixMap.iStride[1] = pPicture.iLineSize[1];
-            pPixMap.sRect.iRectWidth = pPicture.iWidthInPixel;
-            pPixMap.sRect.iRectHeight = pPicture.iHeightInPixel;
-            pPixMap.eFormat = VideoFormat::videoFormatI420;
-        }
+        pPixMap.iStride[0] = pPicture.iLineSize[0];
+        pPixMap.iStride[1] = pPicture.iLineSize[1];
+        pPixMap.sRect.iRectWidth = pPicture.iWidthInPixel;
+        pPixMap.sRect.iRectHeight = pPicture.iHeightInPixel;
     }
 
     fn InitRefJudgement(&self, pRefJudgement: &mut SRefJudgement) {
@@ -2752,7 +2637,6 @@ impl CWelsPreProcess {
 
             let kiGomNumInFrame = {
                 let pWelsSvcRc = pCtx.rc_at_mut(kiDependencyId as usize);
-                pWelsSvcRc.pGomForegroundBlockNum.fill(0);
                 pWelsSvcRc.pCurrentFrameGomSad.fill(0);
                 pWelsSvcRc.iGomSize
             };
@@ -2794,20 +2678,16 @@ impl CWelsPreProcess {
             let mut sSrcPixMap = SPixMap::default();
             let mut sRefPixMap = SPixMap::default();
 
-            sSrcPixMap.iSizeInBits = g_kiPixMapSizeInBits;
             sSrcPixMap.iStride[0] = sCur.iLineSize[0];
             sSrcPixMap.sRect.iRectWidth = sCur.iWidthInPixel;
             sSrcPixMap.sRect.iRectHeight = sCur.iHeightInPixel;
-            sSrcPixMap.eFormat = VideoFormat::videoFormatI420;
 
             // The map is built only when there is a reference.
             let bHasRef = sRefPic.is_some();
             if bHasRef {
-                sRefPixMap.iSizeInBits = g_kiPixMapSizeInBits;
                 sRefPixMap.iStride[0] = sRef.iLineSize[0];
                 sRefPixMap.sRect.iRectWidth = sRef.iWidthInPixel;
                 sRefPixMap.sRect.iRectHeight = sRef.iHeightInPixel;
-                sRefPixMap.eFormat = VideoFormat::videoFormatI420;
             }
 
             // The luma planes, by field on both sides. The source is a spatial source
@@ -2906,7 +2786,6 @@ impl CWelsPreProcess {
             sComplexityAnalysisParam.iCalcBgd = bCalculateBGD;
             sComplexityAnalysisParam.iFrameComplexity = 0;
 
-            pWelsSvcRc.pGomForegroundBlockNum.fill(0);
             if iComplexityAnalysisMode != FRAME_SAD {
                 pWelsSvcRc.pCurrentFrameGomSad.fill(0);
             }
@@ -2917,18 +2796,14 @@ impl CWelsPreProcess {
             let mut sSrcPixMap = SPixMap::default();
             let mut sRefPixMap = SPixMap::default();
 
-            sSrcPixMap.iSizeInBits = g_kiPixMapSizeInBits;
             sSrcPixMap.iStride[0] = sCur.iLineSize[0];
             sSrcPixMap.sRect.iRectWidth = sCur.iWidthInPixel;
             sSrcPixMap.sRect.iRectHeight = sCur.iHeightInPixel;
-            sSrcPixMap.eFormat = VideoFormat::videoFormatI420;
 
             if sRefPic.is_some() {
-                sRefPixMap.iSizeInBits = g_kiPixMapSizeInBits;
                 sRefPixMap.iStride[0] = sRef.iLineSize[0];
                 sRefPixMap.sRect.iRectWidth = sRef.iWidthInPixel;
                 sRefPixMap.sRect.iRectHeight = sRef.iHeightInPixel;
-                sRefPixMap.eFormat = VideoFormat::videoFormatI420;
             }
 
             self.m_vp.sComplexityAnalysis.Set(sComplexityAnalysisParam);
@@ -2940,7 +2815,6 @@ impl CWelsPreProcess {
                 &sRefPixMap,
                 &pVaaInfo.sVaaCalcInfo,
                 &mut pWelsSvcRc.pCurrentFrameGomSad,
-                &mut pWelsSvcRc.pGomForegroundBlockNum,
                 &pVaaInfo.pVaaBackgroundMbFlag,
                 uiRefMbType,
             );
@@ -3014,11 +2888,9 @@ impl CWelsPreProcess {
         // Only `sRect` reaches the screen scene-change plugin, which takes its pixels as
         // slices, so the map is built from geometry rather than through `InitPixMap`.
         let mut sSrcMap = SPixMap::default();
-        sSrcMap.iSizeInBits = g_kiPixMapSizeInBits;
         sSrcMap.iStride[0] = src_y.stride() as i32;
         sSrcMap.sRect.iRectWidth = src_pic.iWidthInPixel;
         sSrcMap.sRect.iRectHeight = src_pic.iHeightInPixel;
-        sSrcMap.eFormat = VideoFormat::videoFormatI420;
 
         // No reference map is built: it only carried `pPixel[0]` and `iStride[0]` to the
         // screen scene-change detector, which are `refp` and `ref_stride` here, and its
@@ -3157,7 +3029,6 @@ mod tests {
         let pic = AllocPicture(320, 192, true, 0x0307).expect("storage for 8x8 FME");
         let storage = pic.pScreenBlockFeatureStorage.as_deref().expect("attached");
         assert_eq!(storage.iIs16x16, 0);
-        assert_eq!(storage.uiFeatureStrategyIndex, 0);
         assert_eq!(
             storage.iActualListSize,
             crate::encoder::svc_motion_estimate::LIST_SIZE_SUM_8x8 as i32
@@ -3175,7 +3046,6 @@ mod tests {
     fn test_vaa_enum_defaults() {
         assert_eq!(ESceneChangeIdc::default(), ESceneChangeIdc::SIMILAR_SCENE);
         assert_eq!(EStaticBlockIdc::default(), EStaticBlockIdc::NO_STATIC);
-        assert_eq!(EMethods::default(), EMethods::METHOD_NULL);
     }
 
     /// The pre-processor is constructed with its plugins in place.

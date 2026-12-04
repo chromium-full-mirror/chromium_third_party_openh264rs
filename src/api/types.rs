@@ -1595,7 +1595,10 @@ pub struct SBitrateInfo {
     pub iBitrate: i32,
 }
 
-pub use crate::encoder::ref_list_mgr_svc::{SLTRMarkingFeedback, SLTRRecoverRequest};
+pub use crate::encoder::ref_list_mgr_svc::{
+    IDR_RECOVERY_REQUEST, LTR_MARKING_FAILED, LTR_MARKING_SUCCESS, LTR_RECOVERY_REQUEST,
+    NO_LTR_MARKING_FEEDBACK, NO_RECOVERY_REQUSET, SLTRMarkingFeedback, SLTRRecoverRequest,
+};
 pub use crate::encoder::wels_encoder_ext::{SDeliveryStatus, SLTRConfig, SLevelInfo, SProfileInfo};
 
 /// Logging trace callback prototype (`WelsTraceCallback`) — `codec_api.h:129`.

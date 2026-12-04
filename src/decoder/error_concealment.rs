@@ -46,28 +46,20 @@ use crate::decoder::decoder_context::{active_sps, dec_pic, prev_dpb_id};
 pub use crate::api::codec_api::ERROR_CON_IDC;
 
 // Error status bitmask flags
-pub const ERR_NONE: i32 = 0;
-pub const dsRefLost: i32 = 0x02;
+use crate::decoder::error_code::ERR_NONE;
 pub const dsBitstreamError: i32 = 0x04;
 pub const dsDataErrorConcealed: i32 = 0x20;
 
 // Reference picture list index
 pub const LIST_0: usize = 0;
-pub const LIST_1: usize = 1;
-pub const MAX_REF_PIC_COUNT: usize = 16;
 
 // Macroblock type flags
-pub const MB_TYPE_INTRA4x4: u32 = 0x00000001;
-pub const MB_TYPE_INTRA16x16: u32 = 0x00000002;
-pub const MB_TYPE_INTRA8x8: u32 = 0x00000004;
 pub const MB_TYPE_16x16: u32 = 0x00000008;
 pub const MB_TYPE_16x8: u32 = 0x00000010;
 pub const MB_TYPE_8x16: u32 = 0x00000020;
 pub const MB_TYPE_8x8: u32 = 0x00000040;
 pub const MB_TYPE_8x8_REF0: u32 = 0x00000080;
 pub const MB_TYPE_SKIP: u32 = 0x00000100;
-pub const MB_TYPE_INTRA_PCM: u32 = 0x00000200;
-pub const MB_TYPE_INTRA_BL: u32 = 0x00000400;
 pub const MB_TYPE_DIRECT: u32 = 0x00000800;
 
 pub const MB_TYPE_INTER: u32 = MB_TYPE_16x16
@@ -129,16 +121,14 @@ pub use crate::common::copy_mb::{copy_8x8, copy_16x16};
 // Core Decoder Context Structs
 // ============================================================================
 
+pub use crate::decoder::decoder_context::SPicture;
 use crate::decoder::decoder_context::ec_active_idc;
 pub use crate::decoder::decoder_context::pic_and_refs_mut;
-pub use crate::decoder::decoder_context::{Picture, SDecodingParam, SPicture};
 pub use crate::decoder::pic_queue::{PicId, RefSlot};
-pub use crate::decoder::picture::{pic_slot, same_picture};
-pub use crate::safe::plane::PaddedPlane;
 
-pub use crate::decoder::decoder_context::{SRefPic, SWelsDecoderContext};
-pub use crate::decoder::decoder_core::{DqLayerState, MbDims, SLayerInfo};
-pub use crate::decoder::parameter_sets::{SPosOffset as SFrameCrop, SSps};
+pub use crate::decoder::decoder_context::SWelsDecoderContext;
+pub use crate::decoder::decoder_core::DqLayerState;
+pub use crate::decoder::parameter_sets::SPosOffset as SFrameCrop;
 
 // ============================================================================
 // Core Error Concealment Functions
@@ -953,12 +943,14 @@ pub extern "C" fn ImplementErrorCon(
 // Unit Tests
 // ============================================================================
 
-pub use crate::common::cpu_core::{WELS_CPU_LSX, WELS_CPU_MMXEXT, WELS_CPU_NEON, WELS_CPU_SSE2};
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SDecodingParam;
     use crate::decoder::decoder_context::SpsRef;
+    use crate::decoder::parameter_sets::SSps;
+    use crate::safe::mb_grid::MbDims;
+    use crate::safe::plane::PaddedPlane;
 
     #[test]
     fn test_need_error_con() {

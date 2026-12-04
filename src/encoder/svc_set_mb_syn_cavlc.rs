@@ -36,15 +36,11 @@
 #![forbid(unsafe_code)]
 
 pub use crate::encoder::encoder_context::EWelsSliceType;
-pub use crate::encoder::encoder_context::SDCTCoeff;
 pub use crate::encoder::encoder_context::SMVUnitXY;
 pub use crate::encoder::encoder_context::sWelsEncCtx;
 pub use crate::encoder::md::SMB;
 pub use crate::encoder::md::SMbCache;
-pub use crate::encoder::svc_encode_slice::SDqLayer;
 pub use crate::encoder::svc_encode_slice::SSlice;
-pub use crate::encoder::svc_encode_slice::SSliceHeader;
-pub use crate::encoder::svc_encode_slice::SSliceHeaderExt;
 pub use crate::encoder::wels_func_ptr_def::SWelsFuncPtrList;
 use crate::safe::bits::{BsWriter, LocalBsWriter};
 
@@ -54,19 +50,14 @@ use crate::safe::bits::{BsWriter, LocalBsWriter};
 
 pub const MB_TYPE_INTRA4x4: u32 = 0x00000001;
 pub const MB_TYPE_INTRA16x16: u32 = 0x00000002;
-pub const MB_TYPE_INTRA8x8: u32 = 0x00000004;
 pub const MB_TYPE_16x16: u32 = 0x00000008;
 pub const MB_TYPE_16x8: u32 = 0x00000010;
 pub const MB_TYPE_8x16: u32 = 0x00000020;
 pub const MB_TYPE_8x8: u32 = 0x00000040;
-pub const MB_TYPE_8x8_REF0: u32 = 0x00000080;
 pub const MB_TYPE_SKIP: u32 = 0x00000100;
-/// `wels_common_defs.h:286` — 0x00000800, not 0x200 (0x200 is `MB_TYPE_INTRA_PCM`).
-pub use crate::encoder::deblocking::MB_TYPE_DIRECT;
 
 pub const SUB_MB_TYPE_8x8: u32 = 0x00000001;
 
-pub const LUMA_DC: i32 = 0;
 pub const LUMA_AC: i32 = 1;
 pub const LUMA_4x4: i32 = 2;
 pub const CHROMA_DC: i32 = 3;
@@ -136,9 +127,6 @@ pub use crate::common::common_tables::{
     g_kuiMbCountScan4Idx,
 };
 
-// `g_kuiGolombUELength` is a common-layer table (`common_tables.cpp:886`).
-pub use crate::common::wels_common_defs::g_kuiGolombUELength;
-
 // `g_kuiEncNcMapTable` is `encoder_data_tables.cpp`'s.
 pub use crate::encoder::vlc_encoder::g_kuiEncNcMapTable;
 
@@ -152,30 +140,8 @@ use crate::encoder::vlc_encoder::{
     BsGetBitsPos, g_kuiVlcCoeffToken, g_kuiVlcRunBefore, g_kuiVlcTotalZeros,
     g_kuiVlcTotalZerosChromaDc,
 };
-pub use crate::encoder::vlc_encoder::{
-    BsWriteBits, BsWriteOneBit, BsWriteSE, BsWriteTE, BsWriteUE,
-};
+pub use crate::encoder::vlc_encoder::{BsWriteSE, BsWriteUE};
 use crate::safe::mb_grid::MbWindow;
-
-// ============================================================================
-// Core C-compatible Data Structures
-// ============================================================================
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct TagMVComponentUnit {
-    pub sMotionVectorCache: [SMVUnitXY; 29],
-    pub iRefIndexCache: [i8; 30],
-}
-
-impl Default for TagMVComponentUnit {
-    fn default() -> Self {
-        Self {
-            sMotionVectorCache: [SMVUnitXY::default(); 29],
-            iRefIndexCache: [0; 30],
-        }
-    }
-}
 
 // ============================================================================
 // CAVLC Parameter Calculation and Residual Writing
@@ -365,33 +331,6 @@ fn write_nonzero_cavlc_block(
 
     *lbs_out = lbs;
     ENC_RETURN_SUCCESS
-}
-
-/// Serializes transform coefficient block residuals into the CAVLC bitstream.
-pub fn WriteBlockResidualCavlc(
-    pFuncList: &SWelsFuncPtrList,
-    pCoffLevel: &[i16],
-    iEndIdx: i32,
-    iCalRunLevelFlag: i32,
-    iResidualProperty: i32,
-    iNC: i8,
-    buf: &mut [u8],
-    pBs: &mut BsWriter,
-) -> i32 {
-    let _ = pFuncList;
-    if iCalRunLevelFlag == 0 {
-        let mut lbs = pBs.begin_local();
-        write_empty_cavlc_block(iNC, buf, &mut lbs);
-        pBs.end_local(lbs);
-        return ENC_RETURN_SUCCESS;
-    }
-
-    let mut lbs = pBs.begin_local();
-    let ret = write_nonzero_cavlc_block(pCoffLevel, iEndIdx, iResidualProperty, iNC, buf, &mut lbs);
-    if ret == ENC_RETURN_SUCCESS {
-        pBs.end_local(lbs);
-    }
-    ret
 }
 
 // ============================================================================
@@ -624,6 +563,95 @@ pub fn CheckBitstreamBuffer(
 /// Top-level macroblock CAVLC bitstream serialization function.
 ///
 /// Matches `int32_t WelsSpatialWriteMbSyn (sWelsEncCtx* pEncCtx, SSlice* pSlice, SMB* pCurMb)`
+// Keep the coded-MB path out-of-line so `WelsSpatialWriteMbSyn`'s P-Skip fast path
+// stays compact without inhibiting inlining inside coded macroblocks.
+#[inline(never)]
+fn write_coded_mb_syn_cavlc(
+    pEncCtx: &sWelsEncCtx,
+    pSlice: &mut SSlice,
+    mbs: &mut MbWindow<'_, SMB>,
+    pSliceBsBuf: &mut [u8],
+    pCtxOutBs: &mut Option<&mut BsWriter>,
+    kuiChromaQpIndexOffset: u8,
+) -> i32 {
+    if pEncCtx.eSliceType != EWelsSliceType::I_SLICE {
+        let kiMbSkipRun = pSlice.iMbSkipRun as u32;
+        BsWriteUE(
+            &mut *pSliceBsBuf,
+            crate::encoder::svc_encode_slice::slice_bs_writer(&mut pSlice.sSliceBs, pCtxOutBs),
+            kiMbSkipRun,
+        );
+        pSlice.iMbSkipRun = 0;
+    }
+
+    // Write mb type and pred
+    if IS_Inter_8x8(mbs.cur().uiMbType) {
+        WelsSpatialWriteSubMbPred(
+            pEncCtx,
+            &mut *pSlice,
+            mbs.cur_mut(),
+            &mut *pSliceBsBuf,
+            &mut *pCtxOutBs,
+        );
+    } else {
+        WelsSpatialWriteMbPred(
+            pEncCtx,
+            &mut *pSlice,
+            mbs.cur_mut(),
+            &mut *pSliceBsBuf,
+            &mut *pCtxOutBs,
+        );
+    }
+    let pBs = crate::encoder::svc_encode_slice::slice_bs_writer(&mut pSlice.sSliceBs, pCtxOutBs);
+
+    // Write coded block pattern
+    if IS_INTRA4x4(mbs.cur().uiMbType) {
+        let buf = &mut *pSliceBsBuf;
+        BsWriteUE(
+            buf,
+            &mut *pBs,
+            g_kuiIntra4x4CbpMap[mbs.cur().uiCbp as usize],
+        );
+    } else if !IS_INTRA16x16(mbs.cur().uiMbType) {
+        let buf = &mut *pSliceBsBuf;
+        BsWriteUE(buf, &mut *pBs, g_kuiInterCbpMap[mbs.cur().uiCbp as usize]);
+    }
+
+    // Write QP and residual
+    if mbs.cur().uiCbp > 0 || IS_INTRA16x16(mbs.cur().uiMbType) {
+        let kiDeltaQp = (mbs.cur().uiLumaQp as i32) - (pSlice.uiLastMbQp as i32);
+        pSlice.uiLastMbQp = mbs.cur().uiLumaQp;
+
+        BsWriteSE(&mut *pSliceBsBuf, &mut *pBs, kiDeltaQp);
+        let pMbCache = &mut pSlice.sMbCacheInfo;
+        let buf = &mut *pSliceBsBuf;
+        if WelsWriteMbResidual(
+            pEncCtx.func_list(),
+            &mut *pMbCache,
+            mbs.cur(),
+            buf,
+            &mut *pBs,
+        ) != 0
+        {
+            return ENC_RETURN_VLCOVERFLOWFOUND;
+        }
+    } else {
+        mbs.cur_mut().uiLumaQp = pSlice.uiLastMbQp;
+        // `kuiChromaQpIndexOffset` is bound at `WelsSpatialWriteMbSyn`'s head from the same
+        // expression; nothing between the two can change the layer's PPS.
+        let idx = CLIP3_QP_0_51((mbs.cur().uiLumaQp as i32) + (kuiChromaQpIndexOffset as i32));
+        mbs.cur_mut().uiChromaQp = g_kuiChromaQpTable[idx as usize];
+    }
+
+    let pBs = crate::encoder::svc_encode_slice::slice_bs_writer(&mut pSlice.sSliceBs, pCtxOutBs);
+    if pBs.is_overflow() {
+        return ENC_RETURN_VLCOVERFLOWFOUND;
+    }
+
+    // Check the left buffer
+    CheckBitstreamBuffer(pSlice.iSliceIdx as u32, pEncCtx, &*pSliceBsBuf, &*pBs)
+}
+
 pub fn WelsSpatialWriteMbSyn(
     pEncCtx: &sWelsEncCtx,
     pSlice: &mut SSlice,
@@ -632,7 +660,7 @@ pub fn WelsSpatialWriteMbSyn(
     pCtxOutBs: &mut Option<&mut BsWriter>,
 ) -> i32 {
     let Some(pPps) = layer_pps_ref(pEncCtx, current_layer_expect(pEncCtx)) else {
-        return crate::encoder::wels_preprocess::ENC_RETURN_UNEXPECTED;
+        return crate::encoder::wels_encoder_ext::ENC_RETURN_UNEXPECTED;
     };
     let kuiChromaQpIndexOffset = pPps.uiChromaQpIndexOffset;
 
@@ -649,84 +677,14 @@ pub fn WelsSpatialWriteMbSyn(
         pSlice.iMbSkipRun += 1;
         ENC_RETURN_SUCCESS
     } else {
-        if pEncCtx.eSliceType != EWelsSliceType::I_SLICE {
-            let kiMbSkipRun = pSlice.iMbSkipRun as u32;
-            BsWriteUE(
-                &mut *pSliceBsBuf,
-                crate::encoder::svc_encode_slice::slice_bs_writer(&mut pSlice.sSliceBs, pCtxOutBs),
-                kiMbSkipRun,
-            );
-            pSlice.iMbSkipRun = 0;
-        }
-
-        // Write mb type and pred
-        if IS_Inter_8x8(mbs.cur().uiMbType) {
-            WelsSpatialWriteSubMbPred(
-                pEncCtx,
-                &mut *pSlice,
-                mbs.cur_mut(),
-                &mut *pSliceBsBuf,
-                &mut *pCtxOutBs,
-            );
-        } else {
-            WelsSpatialWriteMbPred(
-                pEncCtx,
-                &mut *pSlice,
-                mbs.cur_mut(),
-                &mut *pSliceBsBuf,
-                &mut *pCtxOutBs,
-            );
-        }
-        let pBs =
-            crate::encoder::svc_encode_slice::slice_bs_writer(&mut pSlice.sSliceBs, pCtxOutBs);
-
-        // Write coded block pattern
-        if IS_INTRA4x4(mbs.cur().uiMbType) {
-            let buf = &mut *pSliceBsBuf;
-            BsWriteUE(
-                buf,
-                &mut *pBs,
-                g_kuiIntra4x4CbpMap[mbs.cur().uiCbp as usize],
-            );
-        } else if !IS_INTRA16x16(mbs.cur().uiMbType) {
-            let buf = &mut *pSliceBsBuf;
-            BsWriteUE(buf, &mut *pBs, g_kuiInterCbpMap[mbs.cur().uiCbp as usize]);
-        }
-
-        // Write QP and residual
-        if mbs.cur().uiCbp > 0 || IS_INTRA16x16(mbs.cur().uiMbType) {
-            let kiDeltaQp = (mbs.cur().uiLumaQp as i32) - (pSlice.uiLastMbQp as i32);
-            pSlice.uiLastMbQp = mbs.cur().uiLumaQp;
-
-            BsWriteSE(&mut *pSliceBsBuf, &mut *pBs, kiDeltaQp);
-            let pMbCache = &mut pSlice.sMbCacheInfo;
-            let buf = &mut *pSliceBsBuf;
-            if WelsWriteMbResidual(
-                pEncCtx.func_list(),
-                &mut *pMbCache,
-                mbs.cur(),
-                buf,
-                &mut *pBs,
-            ) != 0
-            {
-                return ENC_RETURN_VLCOVERFLOWFOUND;
-            }
-        } else {
-            mbs.cur_mut().uiLumaQp = pSlice.uiLastMbQp;
-            // `kuiChromaQpIndexOffset` is bound at this function's head from the same
-            // expression; nothing between the two can change the layer's PPS.
-            let idx = CLIP3_QP_0_51((mbs.cur().uiLumaQp as i32) + (kuiChromaQpIndexOffset as i32));
-            mbs.cur_mut().uiChromaQp = g_kuiChromaQpTable[idx as usize];
-        }
-
-        let pBs =
-            crate::encoder::svc_encode_slice::slice_bs_writer(&mut pSlice.sSliceBs, pCtxOutBs);
-        if pBs.is_overflow() {
-            return ENC_RETURN_VLCOVERFLOWFOUND;
-        }
-
-        // Check the left buffer
-        CheckBitstreamBuffer(pSlice.iSliceIdx as u32, pEncCtx, &*pSliceBsBuf, &*pBs)
+        write_coded_mb_syn_cavlc(
+            pEncCtx,
+            pSlice,
+            mbs,
+            pSliceBsBuf,
+            pCtxOutBs,
+            kuiChromaQpIndexOffset,
+        )
     }
 }
 
@@ -1089,45 +1047,50 @@ mod tests {
         assert_eq!(total_zeros, 1);
     }
 
+    fn write_block_residual_cavlc(
+        pCoffLevel: &[i16],
+        iEndIdx: i32,
+        iCalRunLevelFlag: i32,
+        iResidualProperty: i32,
+        iNC: i8,
+        buf: &mut [u8],
+        pBs: &mut BsWriter,
+    ) -> i32 {
+        if iCalRunLevelFlag == 0 {
+            let mut lbs = pBs.begin_local();
+            write_empty_cavlc_block(iNC, buf, &mut lbs);
+            pBs.end_local(lbs);
+            return ENC_RETURN_SUCCESS;
+        }
+
+        let mut lbs = pBs.begin_local();
+        let ret =
+            write_nonzero_cavlc_block(pCoffLevel, iEndIdx, iResidualProperty, iNC, buf, &mut lbs);
+        if ret == ENC_RETURN_SUCCESS {
+            pBs.end_local(lbs);
+        }
+        ret
+    }
+
     #[test]
     fn test_write_block_residual_cavlc_empty_and_nonzero_blocks() {
-        let func_list = SWelsFuncPtrList::default();
         let mut buf = [0u8; 64];
         let mut bs = BsWriter::new();
 
         // Empty flag: writes coeff_token(nc=0, total_coeff=0, t1=0) = 1 bit '1'.
         let coeffs_empty = [0i16; 16];
-        let ret = WriteBlockResidualCavlc(
-            &func_list,
-            &coeffs_empty,
-            15,
-            0,
-            LUMA_4x4,
-            0,
-            &mut buf,
-            &mut bs,
-        );
+        let ret = write_block_residual_cavlc(&coeffs_empty, 15, 0, LUMA_4x4, 0, &mut buf, &mut bs);
         assert_eq!(ret, ENC_RETURN_SUCCESS);
         assert_eq!(bs.bits_pos(), 1);
 
         // Flag 1 with all-zero coeffs: writes same 1-bit token.
-        let ret = WriteBlockResidualCavlc(
-            &func_list,
-            &coeffs_empty,
-            15,
-            1,
-            LUMA_4x4,
-            0,
-            &mut buf,
-            &mut bs,
-        );
+        let ret = write_block_residual_cavlc(&coeffs_empty, 15, 1, LUMA_4x4, 0, &mut buf, &mut bs);
         assert_eq!(ret, ENC_RETURN_SUCCESS);
         assert_eq!(bs.bits_pos(), 2);
 
         // Non-zero Chroma DC block with trailing ones, levels, total_zeros, and run_before.
         let chroma_dc = [4i16, 0, -1, 1];
-        let ret = WriteBlockResidualCavlc(
-            &func_list,
+        let ret = write_block_residual_cavlc(
             &chroma_dc,
             3,
             1,
@@ -1143,7 +1106,6 @@ mod tests {
 
     #[test]
     fn test_write_block_residual_cavlc_vlc_overflow_leaves_writer_unchanged() {
-        let func_list = SWelsFuncPtrList::default();
         let mut buf = [0u8; 64];
         let mut bs = BsWriter::new();
         bs.write_bits(&mut buf, 5, 0b10101);
@@ -1153,8 +1115,7 @@ mod tests {
         // C++ skips `CAVLC_BS_UNINIT(pBs)` on this return, so `bs` must remain untouched.
         let mut coeffs = [0i16; 16];
         coeffs[0] = 3000;
-        let ret =
-            WriteBlockResidualCavlc(&func_list, &coeffs, 15, 1, LUMA_4x4, 0, &mut buf, &mut bs);
+        let ret = write_block_residual_cavlc(&coeffs, 15, 1, LUMA_4x4, 0, &mut buf, &mut bs);
         assert_eq!(ret, ENC_RETURN_VLCOVERFLOWFOUND);
         assert_eq!(bs, saved);
     }
@@ -1162,11 +1123,9 @@ mod tests {
     #[test]
     #[should_panic(expected = "iEndIdx")]
     fn test_write_block_residual_cavlc_rejects_out_of_range_end_idx() {
-        let func_list = SWelsFuncPtrList::default();
         let mut buf = [0u8; 64];
         let mut bs = BsWriter::new();
         let coeffs = [1i16; 16];
-        let _ =
-            WriteBlockResidualCavlc(&func_list, &coeffs, 4, 1, CHROMA_DC, -1, &mut buf, &mut bs);
+        let _ = write_block_residual_cavlc(&coeffs, 4, 1, CHROMA_DC, -1, &mut buf, &mut bs);
     }
 }

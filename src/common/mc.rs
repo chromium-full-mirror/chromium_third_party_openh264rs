@@ -172,13 +172,9 @@ pub fn hor_filter_input_16bit(p: &[i16; 6]) -> i32 {
     iPix05 - (iPix14 * 5) + (iPix23 * 20)
 }
 
-/// A `WIDTH`x`HEIGHT` block, source to destination, through one bounds-checked span
-/// per operand.
-///
-/// Both dimensions are const parameters so the row loop unrolls and each row is one
-/// wide load and store; the two spans' checks are the only checks in the copy.
-#[inline(always)]
-fn copy_block<const WIDTH: usize, const HEIGHT: usize, S: RefSamples + Copy>(
+#[cold]
+#[inline(never)]
+fn copy_block_narrow<const WIDTH: usize, const HEIGHT: usize, S: RefSamples + Copy>(
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
 ) {
@@ -187,6 +183,33 @@ fn copy_block<const WIDTH: usize, const HEIGHT: usize, S: RefSamples + Copy>(
     for y in 0..HEIGHT {
         *d.row_mut::<WIDTH>(y, 0) = s.row::<WIDTH>(y, 0);
     }
+}
+
+/// A `WIDTH`x`HEIGHT` block, source to destination, through one bounds-checked span
+/// per operand.
+///
+/// Walks rows via `split_rows` / `split_rows_mut` so LLVM lowers the constant-width
+/// loops directly to unaligned vector loads and stores without per-row bounds checks.
+#[inline(always)]
+fn copy_block<const WIDTH: usize, const HEIGHT: usize, S: RefSamples + Copy>(
+    src: &S,
+    dst: &mut PlaneCursorMut<'_>,
+) {
+    {
+        let s = src.span::<WIDTH, HEIGHT>(0, 0);
+        let mut d = dst.span_mut::<WIDTH, HEIGHT>(0, 0);
+        if let (Some((sh, st)), Some((dh, dt))) = (
+            s.split_rows::<WIDTH, HEIGHT>(),
+            d.split_rows_mut::<WIDTH, HEIGHT>(),
+        ) {
+            for (sr, dr) in sh.zip(dh) {
+                *dr = sr;
+            }
+            *dt = st();
+            return;
+        }
+    }
+    copy_block_narrow::<WIDTH, HEIGHT, _>(src, dst);
 }
 
 /// `WIDTH` bytes of each of `height` rows, source to destination.
@@ -213,46 +236,6 @@ pub(crate) fn copy_rows<const WIDTH: usize, S: RefSamples + Copy>(
             }
         }
     }
-}
-
-/// C++: `McCopyWidthEq2_c` — chroma only, the one width the copy path narrows to.
-#[inline(always)]
-pub fn mc_copy_width_eq2<S: RefSamples + Copy>(
-    src: &S,
-    dst: &mut PlaneCursorMut<'_>,
-    height: usize,
-) {
-    copy_rows::<2, _>(src, dst, height);
-}
-
-/// C++: `McCopyWidthEq4_c`.
-#[inline(always)]
-pub fn mc_copy_width_eq4<S: RefSamples + Copy>(
-    src: &S,
-    dst: &mut PlaneCursorMut<'_>,
-    height: usize,
-) {
-    copy_rows::<4, _>(src, dst, height);
-}
-
-/// C++: `McCopyWidthEq8_c`.
-#[inline(always)]
-pub fn mc_copy_width_eq8<S: RefSamples + Copy>(
-    src: &S,
-    dst: &mut PlaneCursorMut<'_>,
-    height: usize,
-) {
-    copy_rows::<8, _>(src, dst, height);
-}
-
-/// C++: `McCopyWidthEq16_c`.
-#[inline(always)]
-pub fn mc_copy_width_eq16<S: RefSamples + Copy>(
-    src: &S,
-    dst: &mut PlaneCursorMut<'_>,
-    height: usize,
-) {
-    copy_rows::<16, _>(src, dst, height);
 }
 
 /// The width actually copied for a nominal `width`: anything that is not 16, 8 or 4
@@ -486,6 +469,9 @@ pub(crate) fn chroma_shaped<L: McLeaves, S: RefSamples + Copy>(
 // ============================================================================
 
 /// C++: `PixelAvg_c` — the rounded average of two surfaces.
+// Scalar reference backends (used under `--features scalar`, portable targets,
+// SIMD parity tests, and `kernel_bench`).
+#[allow(dead_code)]
 #[inline(always)]
 pub fn pixel_avg_c<A: RefSamples, B: RefSamples>(
     dst: &mut PlaneCursorMut<'_>,
@@ -512,6 +498,7 @@ pub fn pixel_avg<A: RefSamples, B: RefSamples>(
 /// C++: `McHorVer20_c` — the horizontal half-pel filter, `(2, 0)` in quarter-pel.
 ///
 /// Reads `x` in `-2 .. width + 3`, `y` in `0 .. height`.
+#[allow(dead_code)]
 #[inline(always)]
 pub fn mc_hor_ver20_c<S: RefSamples + Copy>(
     src: &S,
@@ -536,6 +523,7 @@ pub fn mc_hor_ver20<S: RefSamples + Copy>(
 /// C++: `McHorVer02_c` — the vertical half-pel filter, `(0, 2)` in quarter-pel.
 ///
 /// Reads `x` in `0 .. width`, `y` in `-2 .. height + 3`.
+#[allow(dead_code)]
 #[inline(always)]
 pub fn mc_hor_ver02_c<S: RefSamples + Copy>(
     src: &S,
@@ -561,6 +549,7 @@ pub fn mc_hor_ver02<S: RefSamples + Copy>(
 /// vertical 6-tap into 16-bit intermediates, then horizontal 6-tap over those.
 ///
 /// Reads `x` in `-2 .. width + 3`, `y` in `-2 .. height + 3`.
+#[allow(dead_code)]
 #[inline(always)]
 pub fn mc_hor_ver22_c<S: RefSamples + Copy>(
     src: &S,
@@ -784,6 +773,7 @@ pub trait McLeaves {
 
 /// `McHorVer20_c` over one const-shape block: one span for the source, one for the
 /// destination, and `W` six-tap windows per row.
+#[allow(dead_code)]
 #[inline(always)]
 fn hor_block_c<
     S: RefSamples + Copy,
@@ -812,6 +802,7 @@ fn hor_block_c<
 }
 
 /// The run-time-shape twin, sample by sample through [`RefSamples::at`]; cold.
+#[allow(dead_code)]
 fn hor_any_c<S: RefSamples + Copy, const AVG: usize>(
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
@@ -833,6 +824,7 @@ fn hor_any_c<S: RefSamples + Copy, const AVG: usize>(
 
 /// `McHorVer02_c` over one const-shape block: one `SH`-row span, and a six-row
 /// window sliding down it.
+#[allow(dead_code)]
 #[inline(always)]
 fn ver_block_c<
     S: RefSamples + Copy,
@@ -869,6 +861,7 @@ fn ver_block_c<
 }
 
 /// The run-time-shape twin; see [`hor_any_c`].
+#[allow(dead_code)]
 fn ver_any_c<S: RefSamples + Copy, const AVG: usize>(
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
@@ -890,6 +883,7 @@ fn ver_any_c<S: RefSamples + Copy, const AVG: usize>(
 
 /// `McHorVer22_c` over one const-shape block. `iTmp`'s `17 + 5` entries bound `SW` at
 /// 22 and so the width at 17.
+#[allow(dead_code)]
 #[inline(always)]
 fn cen_block_c<
     S: RefSamples + Copy,
@@ -925,6 +919,7 @@ fn cen_block_c<
 }
 
 /// The run-time-shape twin; see [`hor_any_c`].
+#[allow(dead_code)]
 fn cen_any_c<S: RefSamples + Copy>(
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
@@ -947,6 +942,7 @@ fn cen_any_c<S: RefSamples + Copy>(
 }
 
 /// `PixelAvg_c` over one const-shape block: one span per operand and one per row.
+#[allow(dead_code)]
 #[inline(always)]
 fn avg_block_c<A: RefSamples, B: RefSamples, const W: usize, const H: usize>(
     dst: &mut PlaneCursorMut<'_>,
@@ -966,6 +962,7 @@ fn avg_block_c<A: RefSamples, B: RefSamples, const W: usize, const H: usize>(
 }
 
 /// The run-time-shape twin; see [`hor_any_c`].
+#[allow(dead_code)]
 fn avg_any_c<A: RefSamples, B: RefSamples>(
     dst: &mut PlaneCursorMut<'_>,
     a: &A,
@@ -983,6 +980,7 @@ fn avg_any_c<A: RefSamples, B: RefSamples>(
 
 /// `McChromaWithFragMv_c` over one const-shape block: the `W + 1` by `H + 1` window
 /// the bilinear filter reads, cut once.
+#[allow(dead_code)]
 #[inline(always)]
 fn chroma_block_c<
     S: RefSamples + Copy,
@@ -1013,6 +1011,7 @@ fn chroma_block_c<
 }
 
 /// The run-time-shape twin; see [`hor_any_c`].
+#[allow(dead_code)]
 fn chroma_any_c<S: RefSamples + Copy>(
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
@@ -1037,6 +1036,7 @@ fn chroma_any_c<S: RefSamples + Copy>(
 
 /// The scalar leaf set. Every method is a `_c` kernel, so a composite instantiated
 /// here never routes into SIMD.
+#[allow(dead_code)]
 pub struct ScalarLeaves;
 
 impl McLeaves for ScalarLeaves {
@@ -1613,6 +1613,7 @@ pub fn mc_luma_with<L: McLeaves, S: RefSamples + Copy>(
 /// C++: `McLuma_c` — quarter-pel dispatch on the low two bits of each MV component.
 ///
 /// The arms are in `[iMvX & 3][iMvY & 3]` order.
+#[allow(dead_code)]
 #[inline(always)]
 pub fn mc_luma_c<S: RefSamples + Copy>(
     src: &S,
@@ -1640,6 +1641,7 @@ pub fn mc_luma<S: RefSamples + Copy>(
 /// C++: `McChromaWithFragMv_c` — bilinear chroma interpolation at eighth-pel.
 ///
 /// Reads `x` in `0 .. width + 1`, `y` in `0 .. height + 1`.
+#[allow(dead_code)]
 #[inline(always)]
 pub fn mc_chroma_with_frag_mv<S: RefSamples + Copy>(
     src: &S,
@@ -1657,6 +1659,7 @@ pub fn mc_chroma_with_frag_mv<S: RefSamples + Copy>(
 }
 
 /// C++: `McChroma_c` — the copy path when the eighth-pel fraction is zero.
+#[allow(dead_code)]
 #[inline(always)]
 pub fn mc_chroma_c<S: RefSamples + Copy>(
     src: &S,

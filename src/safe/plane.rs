@@ -176,6 +176,7 @@ impl PaddedPlane {
     }
 
     /// Padding in pixels on each of the four sides.
+    #[cfg(test)]
     #[inline]
     pub fn pad(&self) -> usize {
         self.pad
@@ -191,17 +192,6 @@ impl PaddedPlane {
     #[inline]
     pub fn origin(&self) -> usize {
         self.origin
-    }
-
-    /// The allocation's length in bytes, padding included — `as_slice().len()`
-    /// without taking the slice.
-    ///
-    /// A caller pairing a root address with a length must not create a `&[u8]` to learn
-    /// the length: that retag is a child of the buffer and the next `&mut` pops it.
-    /// `Vec::len` reads the header, like `Vec::as_mut_ptr`.
-    #[inline]
-    pub fn buf_len(&self) -> usize {
-        self.buf.len()
     }
 
     /// The whole allocation, padding included — the C++ `pBuffer[i]`.
@@ -243,12 +233,14 @@ impl PaddedPlane {
     }
 
     /// Sample at logical `(x, y)`; negative coordinates read the padding.
+    #[cfg(test)]
     #[inline]
     pub fn at(&self, x: isize, y: isize) -> u8 {
         self.buf[idx(self.origin, x, y, self.stride)]
     }
 
     /// Writes the sample at logical `(x, y)`.
+    #[cfg(test)]
     #[inline]
     pub fn set(&mut self, x: isize, y: isize, v: u8) {
         let i = idx(self.origin, x, y, self.stride);
@@ -301,6 +293,7 @@ impl PaddedPlane {
     ///
     /// # Panics
     /// If `y_start > y_end` or `y_end > self.height` (for a non-empty band).
+    #[cfg(test)]
     #[inline]
     pub fn band(&self, y_start: usize, y_end: usize) -> PlaneBand<'_> {
         if self.is_empty() || y_start == y_end {
@@ -318,12 +311,6 @@ impl PaddedPlane {
             stride: self.stride,
             biased_origin: self.pad as isize - (y_start * self.stride) as isize,
         }
-    }
-
-    /// A read-only band covering all logical rows `[0, self.height)`.
-    #[inline]
-    pub fn whole_band(&self) -> PlaneBand<'_> {
-        self.band(0, self.height)
     }
 
     /// A mutable horizontal band covering logical rows `[y_start, y_end)` (including
@@ -427,6 +414,7 @@ impl PaddedPlane {
     /// # Panics
     /// If any non-empty range is unsorted, overlaps a previous range, or exceeds
     /// `self.height`.
+    #[cfg(test)]
     pub fn split_bands_mut(&mut self, row_ranges: &[(usize, usize)]) -> Vec<PlaneBandMut<'_>> {
         let mut out = Vec::with_capacity(row_ranges.len());
         out.resize_with(row_ranges.len(), PlaneBandMut::empty);
@@ -448,6 +436,7 @@ pub struct PlaneBand<'a> {
 
 impl<'a> PlaneBand<'a> {
     /// An empty band covering no rows.
+    #[cfg(test)]
     #[inline(always)]
     pub const fn empty() -> Self {
         Self {
@@ -458,24 +447,8 @@ impl<'a> PlaneBand<'a> {
     }
 
     #[inline(always)]
-    pub fn is_empty(&self) -> bool {
-        self.buf.is_empty()
-    }
-
-    #[inline(always)]
-    pub fn stride(&self) -> usize {
-        self.stride
-    }
-
-    #[inline(always)]
     fn local_center(&self, x: isize, y: isize) -> usize {
         (self.biased_origin + y * self.stride as isize + x) as usize
-    }
-
-    /// Sample at logical `(x, y)` within this band.
-    #[inline(always)]
-    pub fn at(&self, x: isize, y: isize) -> u8 {
-        self.buf[self.local_center(x, y)]
     }
 
     /// A read cursor anchored at logical `(x, y)` within this band.
@@ -493,8 +466,8 @@ impl<'a> PlaneBand<'a> {
 /// An exclusive, mutable horizontal band of a [`PaddedPlane`] covering logical rows
 /// `[y_start, y_end)`, including left and right padding on every row in the band.
 ///
-/// Built by [`PaddedPlane::split_bands_mut`] so concurrent workers hold compiler-checked
-/// disjoint `&mut` slices of a frame's planes with zero `unsafe`.
+/// Built by [`PaddedPlane::split_scaled_bands_mut_into`] so concurrent workers hold
+/// compiler-checked disjoint `&mut` slices of a frame's planes with zero `unsafe`.
 #[derive(Debug)]
 pub struct PlaneBandMut<'a> {
     buf: &'a mut [u8],
@@ -515,14 +488,10 @@ impl<'a> PlaneBandMut<'a> {
         }
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.buf.is_empty()
-    }
-
-    #[inline(always)]
-    pub fn stride(&self) -> usize {
-        self.stride
     }
 
     #[inline(always)]
@@ -540,13 +509,8 @@ impl<'a> PlaneBandMut<'a> {
         }
     }
 
-    /// Sample at logical `(x, y)` within this band.
-    #[inline(always)]
-    pub fn at(&self, x: isize, y: isize) -> u8 {
-        self.buf[self.local_center(x, y)]
-    }
-
     /// Writes the sample at logical `(x, y)` within this band.
+    #[cfg(test)]
     #[inline(always)]
     pub fn set(&mut self, x: isize, y: isize, v: u8) {
         let i = self.local_center(x, y);
@@ -594,6 +558,7 @@ impl SampleCursor for PlaneCursor<'_> {}
 /// allowing kernels with odd or padded row widths (`SW = 9, 13, 14, 17, 21, 22`) to load
 /// register-sized sub-windows directly from memory without staging `[u8; SW]` on the stack.
 #[allow(private_bounds)]
+#[allow(dead_code)]
 pub trait RowSampleView<const W: usize>: Copy + sealed::Sealed {
     /// Sample at column `x` (`x < W`).
     fn sample(self, x: usize) -> u8;
@@ -624,6 +589,7 @@ impl<const W: usize> RowSampleView<W> for &[u8; W] {
 ///
 /// Sealed to [`PlaneSpan`].
 #[allow(private_bounds)]
+#[allow(dead_code)]
 pub trait BlockRows: sealed::Sealed {
     /// Borrowed view of a `W`-sample row inside this span.
     type View<'b, const W: usize>: RowSampleView<W>
@@ -882,13 +848,6 @@ pub trait RefSamples: sealed::Sealed {
     type Row<'a>: std::ops::Deref<Target = [u8]>
     where
         Self: 'a;
-
-    /// `len` samples of row `dy` starting at `dx0`.
-    ///
-    /// # Panics
-    /// If the row leaves the buffer, at the slicing — same contract as
-    /// [`row_n`](Self::row_n).
-    fn row_view(&self, dy: isize, dx0: isize, len: usize) -> Self::Row<'_>;
 }
 
 /// A read view of a plane anchored at some sample — the safe form of a `const uint8_t*`
@@ -947,11 +906,6 @@ impl RefSamples for PlaneCursor<'_> {
         = &'a [u8]
     where
         Self: 'a;
-
-    #[inline]
-    fn row_view(&self, dy: isize, dx0: isize, len: usize) -> &[u8] {
-        PlaneCursor::row(self, dy, dx0, len)
-    }
 
     #[inline]
     fn advance(self, dx: isize, dy: isize) -> Self {
@@ -1025,6 +979,7 @@ impl<'a> PlaneSpan<'a> {
 
 impl sealed::Sealed for PlaneSpan<'_> {}
 
+#[allow(dead_code)]
 #[inline(always)]
 fn plane_row_ref<const W: usize>(r: &[u8]) -> &[u8; W] {
     r.first_chunk::<W>().expect("validated span row")
@@ -1225,6 +1180,7 @@ impl<'a> PlaneSpanMut<'a> {
     ///
     /// # Panics
     /// If the window leaves the span.
+    #[allow(dead_code)]
     #[inline]
     pub fn window_mut<const W: usize>(&mut self, y: usize, h: usize) -> PlaneSpanMut<'_> {
         let stride = self.stride as usize;
@@ -1240,6 +1196,7 @@ impl<'a> PlaneSpanMut<'a> {
     /// [`BlockRows::split_rows`] without keeping per-row mutable slices live across an
     /// in-register filter, and only call [`split_rows_mut`](Self::split_rows_mut) when
     /// the filter modifies the block.
+    #[allow(dead_code)]
     #[inline(always)]
     pub fn as_ref(&self) -> PlaneSpan<'_> {
         PlaneSpan {
@@ -1362,15 +1319,10 @@ impl<'a> PlaneCursor<'a> {
     }
 
     /// Byte offset of the anchor within the underlying buffer.
+    #[cfg(test)]
     #[inline]
     pub fn center(&self) -> usize {
         self.center
-    }
-
-    /// Bytes per row.
-    #[inline]
-    pub fn stride(&self) -> usize {
-        self.stride
     }
 }
 
@@ -1440,48 +1392,6 @@ impl<'a> PlaneCursorMut<'a> {
         PlaneSpanMut::cut(self.buf, start, self.stride, W, H)
     }
 
-    /// Writes `N` contiguous samples starting at `(dx0, dy)`.
-    #[inline]
-    pub fn set_row_n<const N: usize>(&mut self, dy: isize, dx0: isize, val: &[u8; N]) {
-        let r = self.row_mut(dy, dx0, N);
-        r.copy_from_slice(val);
-    }
-
-    /// Writes a `W`-wide, `H`-tall block of rows at `(dx0, dy0)` — the write side's twin
-    /// of [`RefSamples::span`].
-    ///
-    /// Cuts one [`span_mut`](Self::span_mut) and writes all `H` rows with folded bounds
-    /// checks.
-    ///
-    /// # Panics
-    /// If the block leaves the buffer, or if `H > 1` and `stride < W`.
-    #[inline]
-    pub fn set_block<const W: usize, const H: usize>(
-        &mut self,
-        dy0: isize,
-        dx0: isize,
-        rows: &[[u8; W]; H],
-    ) {
-        if W == 0 || H == 0 {
-            return;
-        }
-        if H == 1 {
-            self.set_row_n::<W>(dy0, dx0, &rows[0]);
-            return;
-        }
-        let Some((last_row, head_rows)) = rows.split_last() else {
-            return;
-        };
-        let mut span = self.span_mut::<W, H>(dy0, dx0);
-        let (head, tail) = span
-            .split_rows_mut::<W, H>()
-            .expect("multi-row block write requires stride >= width");
-        for (dst_row, r) in head.zip(head_rows) {
-            *dst_row = *r;
-        }
-        *tail = *last_row;
-    }
-
     /// `len` samples of relative row `sy` starting at relative column `sx0`, copied
     /// onto relative row `dy` starting at column `0`, within this one plane.
     ///
@@ -1508,6 +1418,8 @@ impl<'a> PlaneCursorMut<'a> {
 
     /// The same view rebased by `(dx, dy)`, consuming it — the `pDstY.add(16)` of
     /// the MB walk.
+    #[cfg(test)]
+    #[allow(dead_code)]
     #[inline(always)]
     pub fn advance(self, dx: isize, dy: isize) -> Self {
         let center = idx(self.center, dx, dy, self.stride);
@@ -1547,12 +1459,14 @@ impl<'a> PlaneCursorMut<'a> {
     }
 
     /// Byte offset of the anchor within the underlying buffer.
+    #[cfg(test)]
     #[inline]
     pub fn center(&self) -> usize {
         self.center
     }
 
     /// Bytes per row.
+    #[allow(dead_code)]
     #[inline]
     pub fn stride(&self) -> usize {
         self.stride
@@ -1608,12 +1522,7 @@ impl RefSamples for PlaneCursorMut<'_> {
     where
         Self: 'a;
 
-    #[inline]
-    fn row_view(&self, dy: isize, dx0: isize, len: usize) -> &[u8] {
-        PlaneCursorMut::row(self, dy, dx0, len)
-    }
-
-    /// The write cursor's `advance` consumes it, unlike the two read cursors' — a
+    /// The write cursor's `advance` consumes it, unlike the read cursor's — a
     /// `&mut [u8]` cannot be copied.
     #[inline]
     fn advance(self, dx: isize, dy: isize) -> Self {
@@ -1886,16 +1795,6 @@ mod tests {
         let buf = [7u8; 64];
         let c = PlaneCursor::new(&buf, 0, 8);
         assert_eq!(c.row_windows::<4>(0, 0, 0).count(), 0);
-    }
-
-    #[test]
-    fn set_block_zero_dimensions_is_a_noop() {
-        let mut buf = [0x5Au8; 64];
-        let mut c = PlaneCursorMut::new(&mut buf, 0, 8);
-        c.set_block::<4, 0>(0, 0, &[]);
-        c.set_block::<0, 4>(0, 0, &[[]; 4]);
-        c.set_block::<0, 0>(0, 0, &[]);
-        assert_eq!(buf, [0x5Au8; 64]);
     }
 
     #[test]

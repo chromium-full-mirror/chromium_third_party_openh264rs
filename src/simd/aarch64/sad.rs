@@ -420,9 +420,8 @@ pub fn sample_sad_16x16<S: RefSamples>(sample1: &S, sample2: &S) -> i32 {
 // that is compiled but not aliased goes dead.
 #[allow(dead_code)]
 #[inline]
-pub(crate) fn sample_sad_16x16_avx2() -> Option<
-    fn(&crate::safe::plane::PlaneCursor<'_>, &crate::safe::plane::PlaneCursor<'_>) -> i32,
-> {
+pub(crate) fn sample_sad_16x16_avx2()
+-> Option<fn(&crate::safe::plane::PlaneCursor<'_>, &crate::safe::plane::PlaneCursor<'_>) -> i32> {
     None
 }
 
@@ -436,9 +435,8 @@ pub fn sample_sad_16x8<S: RefSamples>(sample1: &S, sample2: &S) -> i32 {
 // Dead in a set that is compiled but not aliased, as above.
 #[allow(dead_code)]
 #[inline]
-pub(crate) fn sample_sad_16x8_avx2() -> Option<
-    fn(&crate::safe::plane::PlaneCursor<'_>, &crate::safe::plane::PlaneCursor<'_>) -> i32,
-> {
+pub(crate) fn sample_sad_16x8_avx2()
+-> Option<fn(&crate::safe::plane::PlaneCursor<'_>, &crate::safe::plane::PlaneCursor<'_>) -> i32> {
     None
 }
 
@@ -860,7 +858,6 @@ mod tests {
     /// The AVX2 slot never changes on this target: `has_avx2()` is false on every
     /// aarch64 build, so asking for AVX2 must leave the baseline kernel installed.
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn init_sample_sad_installs_avx2_only_where_the_cpu_has_it() {
         use crate::common::cpu_core::{WELS_CPU_AVX2, WELS_CPU_SSE2};
         use crate::encoder::sample::WelsInitSampleSadFunc;

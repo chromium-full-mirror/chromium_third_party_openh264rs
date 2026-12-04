@@ -36,8 +36,6 @@
 #![deny(unsafe_code)]
 #![forbid(unsafe_code)]
 
-pub use crate::encoder::encoder_context::SDCTCoeff;
-pub use crate::encoder::encoder_context::SMVComponentUnit;
 pub use crate::encoder::encoder_context::SMVUnitXY;
 
 // ============================================================================
@@ -46,11 +44,6 @@ pub use crate::encoder::encoder_context::SMVUnitXY;
 
 pub const LEFT_MB_POS: u8 = 0x01;
 pub const TOP_MB_POS: u8 = 0x02;
-pub const TOPRIGHT_MB_POS: u8 = 0x04;
-pub const TOPLEFT_MB_POS: u8 = 0x08;
-
-pub const MB_BLOCK4x4_NUM: usize = 16;
-pub const MB_LUMA_CHROMA_BLOCK4x4_NUM: usize = 24;
 
 pub const MB_TYPE_INTRA4x4: u32 = 0x00000001;
 pub const MB_TYPE_INTRA16x16: u32 = 0x00000002;
@@ -106,12 +99,7 @@ pub use crate::encoder::encoder_context::EWelsSliceType;
 pub use crate::encoder::md::SMB;
 pub use crate::encoder::md::SMbCache;
 pub use crate::encoder::set_mb_syn_cabac::SCabacCtx;
-pub use crate::encoder::set_mb_syn_cabac::SStateCtx;
-pub use crate::encoder::svc_encode_slice::SDqLayer;
-pub use crate::encoder::svc_encode_slice::SLayerInfo;
 pub use crate::encoder::svc_encode_slice::SSlice;
-pub use crate::encoder::svc_encode_slice::SSliceHeader;
-pub use crate::encoder::svc_encode_slice::SSliceHeaderExt;
 use crate::encoder::svc_encode_slice::{current_layer_expect, layer_pps_ref, slice_bs_writer};
 pub use crate::encoder::vlc_encoder::ECtxBlockCat;
 pub use crate::encoder::wels_func_ptr_def::SWelsFuncPtrList;
@@ -120,11 +108,8 @@ pub use crate::encoder::wels_func_ptr_def::SWelsFuncPtrList;
 // Low-Level CABAC Bitstream & Arithmetic Routines
 // ============================================================================
 pub use crate::encoder::set_mb_syn_cabac::{
-    CABAC_LOW_WIDTH, PropagateCarry, WELS_CONTEXT_COUNT, WELS_QP_MAX, WelsCabacEncodeBypassOne,
-    WelsCabacEncodeDecision, WelsCabacEncodeDecisionLps_, WelsCabacEncodeInit,
-    WelsCabacEncodeTerminate, WelsCabacEncodeUeBypass, WelsCabacEncodeUpdateLow_,
-    WelsCabacEncodeUpdateLowNontrivial_, cabac_low_t, g_kiClz5Table, g_kuiCabacRangeLps,
-    g_kuiStateTransTable,
+    WelsCabacEncodeBypassOne, WelsCabacEncodeDecision, WelsCabacEncodeInit,
+    WelsCabacEncodeTerminate, WelsCabacEncodeUeBypass,
 };
 
 // `BsAlign` — svc_enc_golomb.h:112.
@@ -997,6 +982,116 @@ pub fn WelsInitSliceCabac(
     }
 }
 
+// Keep the coded-MB path out-of-line so `WelsSpatialWriteMbSynCabac`'s P-Skip fast path
+// stays compact without inhibiting inlining inside coded macroblocks.
+#[inline(never)]
+fn write_coded_mb_syn_cabac(
+    pEncCtx: &sWelsEncCtx,
+    pSlice: &mut SSlice,
+    mbs: &mut MbWindow<'_, SMB>,
+    buf: &mut [u8],
+    uiChromaQpIndexOffset: u8,
+) -> i32 {
+    let pCabacCtx = &mut pSlice.sCabacCtx;
+    let pMbCache = &mut pSlice.sMbCacheInfo;
+    let uiMbType = mbs.cur().uiMbType;
+    let uiNumRefIdxL0Active = (pSlice.sSliceHeaderExt.sSliceHeader.uiNumRefIdxL0Active as i32) - 1;
+    let mut sMvd = SMVUnitXY::default();
+
+    if pEncCtx.eSliceType != EWelsSliceType::I_SLICE {
+        WelsMbSkipCabac(buf, &mut *pCabacCtx, mbs, pEncCtx.eSliceType, 0);
+    }
+
+    WelsCabacMbType(
+        buf,
+        &mut *pCabacCtx,
+        &*mbs,
+        &mut *pMbCache,
+        pEncCtx.eSliceType,
+    );
+
+    if IS_INTRA(uiMbType) {
+        if uiMbType == MB_TYPE_INTRA4x4 {
+            WelsCabacMbIntra4x4PredMode(buf, &mut *pCabacCtx, &mut *pMbCache);
+        }
+        WelsCabacMbIntraChromaPredMode(buf, &mut *pCabacCtx, &*mbs, &mut *pMbCache);
+        sMvd.iMvX = 0;
+        sMvd.iMvY = 0;
+        for i in 0..16 {
+            mbs.cur_mut().sMvd[i].sAssignMv(sMvd);
+        }
+    } else if uiMbType == MB_TYPE_16x16 {
+        if uiNumRefIdxL0Active > 0 {
+            WelsCabacMbRef(buf, &mut *pCabacCtx, &mut *pMbCache, 0);
+        }
+        let cur_mv = mbs.cur().sMv[0];
+        let pred_mv = pMbCache.sMbMvp[0];
+        sMvd = WelsCabacMbMvd(buf, &mut *pCabacCtx, &*mbs, cur_mv, pred_mv, 0);
+
+        for i in 0..16 {
+            mbs.cur_mut().sMvd[i].sAssignMv(sMvd);
+        }
+    } else if uiMbType == MB_TYPE_16x8 {
+        if uiNumRefIdxL0Active > 0 {
+            WelsCabacMbRef(buf, &mut *pCabacCtx, &mut *pMbCache, 0);
+            WelsCabacMbRef(buf, &mut *pCabacCtx, &mut *pMbCache, 12);
+        }
+        let cur_mv0 = mbs.cur().sMv[0];
+        let pred_mv0 = pMbCache.sMbMvp[0];
+        sMvd = WelsCabacMbMvd(buf, &mut *pCabacCtx, &*mbs, cur_mv0, pred_mv0, 0);
+        for i in 0..8 {
+            mbs.cur_mut().sMvd[i].sAssignMv(sMvd);
+        }
+        let cur_mv8 = mbs.cur().sMv[8];
+        let pred_mv1 = pMbCache.sMbMvp[1];
+        sMvd = WelsCabacMbMvd(buf, &mut *pCabacCtx, &*mbs, cur_mv8, pred_mv1, 8);
+        for i in 8..16 {
+            mbs.cur_mut().sMvd[i].sAssignMv(sMvd);
+        }
+    } else if uiMbType == MB_TYPE_8x16 {
+        if uiNumRefIdxL0Active > 0 {
+            WelsCabacMbRef(buf, &mut *pCabacCtx, &mut *pMbCache, 0);
+            WelsCabacMbRef(buf, &mut *pCabacCtx, &mut *pMbCache, 2);
+        }
+        let cur_mv0 = mbs.cur().sMv[0];
+        let pred_mv0 = pMbCache.sMbMvp[0];
+        sMvd = WelsCabacMbMvd(buf, &mut *pCabacCtx, &*mbs, cur_mv0, pred_mv0, 0);
+        let mut i = 0;
+        while i < 16 {
+            let cur = mbs.cur_mut();
+            cur.sMvd[i].sAssignMv(sMvd);
+            cur.sMvd[i + 1].sAssignMv(sMvd);
+            i += 4;
+        }
+        let cur_mv2 = mbs.cur().sMv[2];
+        let pred_mv1 = pMbCache.sMbMvp[1];
+        sMvd = WelsCabacMbMvd(buf, &mut *pCabacCtx, &*mbs, cur_mv2, pred_mv1, 2);
+        let mut i = 0;
+        while i < 16 {
+            let cur = mbs.cur_mut();
+            cur.sMvd[i + 2].sAssignMv(sMvd);
+            cur.sMvd[i + 3].sAssignMv(sMvd);
+            i += 4;
+        }
+    } else if (uiMbType == MB_TYPE_8x8) || (uiMbType == MB_TYPE_8x8_REF0) {
+        WelsCabacSubMbType(buf, &mut *pCabacCtx, mbs.cur());
+        if uiNumRefIdxL0Active > 0 {
+            WelsCabacMbRef(buf, &mut *pCabacCtx, &mut *pMbCache, 0);
+            WelsCabacMbRef(buf, &mut *pCabacCtx, &mut *pMbCache, 2);
+            WelsCabacMbRef(buf, &mut *pCabacCtx, &mut *pMbCache, 12);
+            WelsCabacMbRef(buf, &mut *pCabacCtx, &mut *pMbCache, 14);
+        }
+        WelsCabacSubMbMvd(buf, &mut *pCabacCtx, mbs, &mut *pMbCache);
+    }
+
+    if uiMbType != MB_TYPE_INTRA16x16 {
+        WelsCabacMbCbp(buf, &*mbs, &mut *pCabacCtx);
+    }
+
+    let pFuncList = pEncCtx.func_list();
+    WelsWriteMbResidualCabac(buf, pFuncList, pSlice, mbs, uiChromaQpIndexOffset as u32)
+}
+
 pub fn WelsSpatialWriteMbSynCabac(
     pEncCtx: &sWelsEncCtx,
     pSlice: &mut SSlice,
@@ -1011,18 +1106,13 @@ pub fn WelsSpatialWriteMbSynCabac(
     if pCabacCtx.is_overflow() {
         return ENC_RETURN_VLCOVERFLOWFOUND;
     }
-    let pMbCache = &mut pSlice.sMbCacheInfo;
-    let uiMbType = mbs.cur().uiMbType;
-    let pSliceHeadExt = &mut pSlice.sSliceHeaderExt;
-    let uiNumRefIdxL0Active = (pSliceHeadExt.sSliceHeader.uiNumRefIdxL0Active as i32) - 1;
-    let iSliceFirstMbXY = pSliceHeadExt.sSliceHeader.iFirstMbInSlice;
+    let iSliceFirstMbXY = pSlice.sSliceHeaderExt.sSliceHeader.iFirstMbInSlice;
     let pCurDqLayer = current_layer_expect(pEncCtx);
 
     let Some(pPps) = layer_pps_ref(pEncCtx, pCurDqLayer) else {
-        return crate::encoder::wels_preprocess::ENC_RETURN_UNEXPECTED;
+        return crate::encoder::wels_encoder_ext::ENC_RETURN_UNEXPECTED;
     };
     let uiChromaQpIndexOffset = pPps.uiChromaQpIndexOffset;
-    let mut sMvd = SMVUnitXY::default();
     let mut iRet = 0;
 
     if mbs.cur().iMbXY > iSliceFirstMbXY {
@@ -1035,98 +1125,7 @@ pub fn WelsSpatialWriteMbSynCabac(
         mbs.cur_mut().uiChromaQp = g_kuiChromaQpTable[qp_idx];
         WelsMbSkipCabac(buf, &mut *pCabacCtx, mbs, pEncCtx.eSliceType, 1);
     } else {
-        if pEncCtx.eSliceType != EWelsSliceType::I_SLICE {
-            WelsMbSkipCabac(buf, &mut *pCabacCtx, mbs, pEncCtx.eSliceType, 0);
-        }
-
-        WelsCabacMbType(
-            buf,
-            &mut *pCabacCtx,
-            &*mbs,
-            &mut *pMbCache,
-            pEncCtx.eSliceType,
-        );
-
-        if IS_INTRA(uiMbType) {
-            if uiMbType == MB_TYPE_INTRA4x4 {
-                WelsCabacMbIntra4x4PredMode(buf, &mut *pCabacCtx, &mut *pMbCache);
-            }
-            WelsCabacMbIntraChromaPredMode(buf, &mut *pCabacCtx, &*mbs, &mut *pMbCache);
-            sMvd.iMvX = 0;
-            sMvd.iMvY = 0;
-            for i in 0..16 {
-                mbs.cur_mut().sMvd[i].sAssignMv(sMvd);
-            }
-        } else if uiMbType == MB_TYPE_16x16 {
-            if uiNumRefIdxL0Active > 0 {
-                WelsCabacMbRef(buf, &mut *pCabacCtx, &mut *pMbCache, 0);
-            }
-            let cur_mv = mbs.cur().sMv[0];
-            let pred_mv = pMbCache.sMbMvp[0];
-            sMvd = WelsCabacMbMvd(buf, &mut *pCabacCtx, &*mbs, cur_mv, pred_mv, 0);
-
-            for i in 0..16 {
-                mbs.cur_mut().sMvd[i].sAssignMv(sMvd);
-            }
-        } else if uiMbType == MB_TYPE_16x8 {
-            if uiNumRefIdxL0Active > 0 {
-                WelsCabacMbRef(buf, &mut *pCabacCtx, &mut *pMbCache, 0);
-                WelsCabacMbRef(buf, &mut *pCabacCtx, &mut *pMbCache, 12);
-            }
-            let cur_mv0 = mbs.cur().sMv[0];
-            let pred_mv0 = pMbCache.sMbMvp[0];
-            sMvd = WelsCabacMbMvd(buf, &mut *pCabacCtx, &*mbs, cur_mv0, pred_mv0, 0);
-            for i in 0..8 {
-                mbs.cur_mut().sMvd[i].sAssignMv(sMvd);
-            }
-            let cur_mv8 = mbs.cur().sMv[8];
-            let pred_mv1 = pMbCache.sMbMvp[1];
-            sMvd = WelsCabacMbMvd(buf, &mut *pCabacCtx, &*mbs, cur_mv8, pred_mv1, 8);
-            for i in 8..16 {
-                mbs.cur_mut().sMvd[i].sAssignMv(sMvd);
-            }
-        } else if uiMbType == MB_TYPE_8x16 {
-            if uiNumRefIdxL0Active > 0 {
-                WelsCabacMbRef(buf, &mut *pCabacCtx, &mut *pMbCache, 0);
-                WelsCabacMbRef(buf, &mut *pCabacCtx, &mut *pMbCache, 2);
-            }
-            let cur_mv0 = mbs.cur().sMv[0];
-            let pred_mv0 = pMbCache.sMbMvp[0];
-            sMvd = WelsCabacMbMvd(buf, &mut *pCabacCtx, &*mbs, cur_mv0, pred_mv0, 0);
-            let mut i = 0;
-            while i < 16 {
-                let cur = mbs.cur_mut();
-                cur.sMvd[i].sAssignMv(sMvd);
-                cur.sMvd[i + 1].sAssignMv(sMvd);
-                i += 4;
-            }
-            let cur_mv2 = mbs.cur().sMv[2];
-            let pred_mv1 = pMbCache.sMbMvp[1];
-            sMvd = WelsCabacMbMvd(buf, &mut *pCabacCtx, &*mbs, cur_mv2, pred_mv1, 2);
-            let mut i = 0;
-            while i < 16 {
-                let cur = mbs.cur_mut();
-                cur.sMvd[i + 2].sAssignMv(sMvd);
-                cur.sMvd[i + 3].sAssignMv(sMvd);
-                i += 4;
-            }
-        } else if (uiMbType == MB_TYPE_8x8) || (uiMbType == MB_TYPE_8x8_REF0) {
-            WelsCabacSubMbType(buf, &mut *pCabacCtx, mbs.cur());
-            if uiNumRefIdxL0Active > 0 {
-                WelsCabacMbRef(buf, &mut *pCabacCtx, &mut *pMbCache, 0);
-                WelsCabacMbRef(buf, &mut *pCabacCtx, &mut *pMbCache, 2);
-                WelsCabacMbRef(buf, &mut *pCabacCtx, &mut *pMbCache, 12);
-                WelsCabacMbRef(buf, &mut *pCabacCtx, &mut *pMbCache, 14);
-            }
-            WelsCabacSubMbMvd(buf, &mut *pCabacCtx, mbs, &mut *pMbCache);
-        }
-
-        if uiMbType != MB_TYPE_INTRA16x16 {
-            WelsCabacMbCbp(buf, &*mbs, &mut *pCabacCtx);
-        }
-
-        let pFuncList = pEncCtx.func_list();
-        iRet = WelsWriteMbResidualCabac(buf, pFuncList, pSlice, mbs, uiChromaQpIndexOffset as u32);
+        iRet = write_coded_mb_syn_cabac(pEncCtx, pSlice, mbs, buf, uiChromaQpIndexOffset);
     }
 
     if !IS_INTRA(mbs.cur().uiMbType) {
@@ -1155,6 +1154,7 @@ pub fn WelsSpatialWriteMbSynCabac(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoder::set_mb_syn_cabac::SStateCtx;
 
     #[test]
     fn test_cal_nonzero_count_2x2() {
@@ -1197,9 +1197,9 @@ mod tests {
     fn test_cabac_mb_skip_logic() {
         let mut buffer = vec![0u8; 128];
         let mut cabac_ctx = SCabacCtx::default();
-        let mut grid = crate::safe::mb_grid::MbArray::from_vec(
-            vec![SMB::default()],
+        let mut grid = crate::safe::mb_grid::MbArray::new(
             crate::safe::mb_grid::MbDims::new(1, 1),
+            SMB::default(),
         );
         grid.get_mut(0).uiMbType = MB_TYPE_SKIP;
 

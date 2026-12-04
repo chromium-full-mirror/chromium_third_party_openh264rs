@@ -126,6 +126,7 @@ use std::thread::{self, Thread};
 type Job = ScopedJob<'static>;
 type ScopedJob<'a> = Box<dyn FnOnce() + Send + 'a>;
 /// A panic payload, as `std::thread::Result` carries it.
+#[allow(dead_code)] // Retained for future multi-threaded decoding.
 pub type Payload = Box<dyn Any + Send + 'static>;
 
 /// A parked worker's mailbox: its thread handle, registered by the worker itself
@@ -347,6 +348,7 @@ impl WorkerPool {
     }
 
     /// How many worker threads the pool owns.
+    #[allow(dead_code)] // Retained for future multi-threaded decoding.
     pub fn workers(&self) -> usize {
         self.threads.len()
     }
@@ -613,6 +615,7 @@ impl<'scope, 'env> Scope<'scope, 'env> {
     /// runs on the first idle worker, or on the calling thread while it waits
     /// in [`JobHandle::join`] or at the end of the scope, whichever comes first.
     /// The job may borrow anything `'env` outlives.
+    #[allow(dead_code)] // Retained for future multi-threaded decoding.
     pub fn spawn<F, T>(&'scope self, f: F) -> JobHandle<'scope, T>
     where
         F: FnOnce() -> T + Send + 'scope,
@@ -714,11 +717,15 @@ impl fmt::Debug for Scope<'_, '_> {
 
 /// [`Packet::state`] values: `RUNNING -> WAITING -> DONE` (caller parked) or
 /// `RUNNING -> DONE` (worker finished before caller parked).
+#[allow(dead_code)] // Retained for future multi-threaded decoding.
 const PACKET_RUNNING: u8 = 0;
+#[allow(dead_code)] // Retained for future multi-threaded decoding.
 const PACKET_WAITING: u8 = 1;
+#[allow(dead_code)] // Retained for future multi-threaded decoding.
 const PACKET_DONE: u8 = 2;
 
 /// A job's result slot.
+#[allow(dead_code)] // Retained for future multi-threaded decoding.
 struct Packet<T> {
     result: Mutex<Option<Result<T, Payload>>>,
     /// Single-atomic completion + waiter state machine (`AcqRel`).
@@ -726,6 +733,7 @@ struct Packet<T> {
 }
 
 /// An owned permission to wait for one job; see [`Scope::spawn`].
+#[allow(dead_code)] // Retained for future multi-threaded decoding.
 pub struct JobHandle<'scope, T> {
     packet: Arc<Packet<T>>,
     shared: &'scope Arc<Shared>,
@@ -734,6 +742,7 @@ pub struct JobHandle<'scope, T> {
     not_send: PhantomData<*mut ()>,
 }
 
+#[allow(dead_code)] // Retained for future multi-threaded decoding.
 impl<T> JobHandle<'_, T> {
     /// Waits for this job; `Err` carries the panic payload if it panicked, like
     /// `ScopedJoinHandle::join`. While the job is still queued, or another job
@@ -808,7 +817,7 @@ mod tests {
     #[test]
     fn jobs_borrow_locals_and_publish_their_writes() {
         let pool = WorkerPool::new(3);
-        for round in 0..if cfg!(miri) { 4 } else { 200 } {
+        for round in 0..200 {
             let input: Vec<u32> = (0..16).map(|i| i + round).collect();
             let mut output = [0u32; 16];
             let hits = AtomicU32::new(0);
@@ -911,7 +920,7 @@ mod tests {
                     gate.wait();
                     // Long enough that an unwinding scope which did not wait would
                     // have returned by now.
-                    thread::sleep(Duration::from_millis(if cfg!(miri) { 5 } else { 50 }));
+                    thread::sleep(Duration::from_millis(50));
                     finished.store(true, Ordering::Release);
                 });
                 gate.wait();
@@ -1020,7 +1029,7 @@ mod tests {
     #[test]
     fn more_jobs_than_workers() {
         let pool = WorkerPool::new(2);
-        let n = if cfg!(miri) { 12 } else { 200 };
+        let n = 200;
         let results: Vec<usize> = pool.scope(|s| {
             let hs: Vec<_> = (0..n).map(|k| s.spawn(move || k * 3)).collect();
             hs.into_iter().map(|h| h.join().unwrap()).collect()
@@ -1055,7 +1064,7 @@ mod tests {
     #[test]
     fn many_frames_of_four_jobs() {
         let pool = WorkerPool::new(4);
-        let frames = if cfg!(miri) { 6 } else { 2000 };
+        let frames = 2000;
         let mut acc = 0u64;
         for frame in 0..frames as u64 {
             let bufs: Vec<Vec<u64>> = (0..4).map(|k| vec![frame + k; 8]).collect();
@@ -1084,7 +1093,7 @@ mod tests {
         pool.scope(|s| {
             s.spawn(|| 1).join().unwrap();
         });
-        thread::sleep(Duration::from_millis(if cfg!(miri) { 1 } else { 5 }));
+        thread::sleep(Duration::from_millis(5));
         drop(pool);
         assert_eq!(shared.live.load(Ordering::Acquire), 0);
         assert!(shared.stop.load(Ordering::Acquire));
@@ -1255,7 +1264,7 @@ mod tests {
                     // `scope()` returns or unwinds.
                     let _ = s.spawn(|| {
                         if workers > 0 {
-                            thread::sleep(Duration::from_millis(if cfg!(miri) { 1 } else { 5 }));
+                            thread::sleep(Duration::from_millis(5));
                         }
                         sibling_done.store(true, Ordering::Release);
                     });
@@ -1303,7 +1312,7 @@ mod tests {
                     std::panic::panic_any(BombPayload);
                 }
                 if *x == 2 && workers > 0 {
-                    thread::sleep(Duration::from_millis(if cfg!(miri) { 1 } else { 5 }));
+                    thread::sleep(Duration::from_millis(5));
                 }
                 *x += 10;
             });
@@ -1330,7 +1339,7 @@ mod tests {
                     });
                     let _ = s.spawn(|| {
                         if workers > 0 {
-                            thread::sleep(Duration::from_millis(if cfg!(miri) { 1 } else { 5 }));
+                            thread::sleep(Duration::from_millis(5));
                         }
                         sibling_done.store(true, Ordering::Release);
                     });

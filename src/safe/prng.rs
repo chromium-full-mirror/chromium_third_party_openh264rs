@@ -3,14 +3,7 @@
 // found in the LICENSE_CHROMIUM file.
 
 #![forbid(unsafe_code)]
-// Compiled twice: as `crate::safe::prng` under `#[cfg(test)]`, and as `common::prng`
-// in `tests/` via `#[path = "../../src/safe/prng.rs"]`. It must therefore stay
-// free-standing — no `crate::` or `super::` paths — and must contain no
-// `#[cfg(test)] mod tests`, since `cfg(test)` is on in integration-test crates too and
-// such tests would compile into every `tests/` binary. Its own tests live in
-// `safe::prng_tests` (`src/safe/mod.rs`).
-
-//! A deterministic PRNG for property-style tests.
+//! A deterministic PRNG for property-style unit tests in `crate::safe`.
 //!
 //! xorshift64\* (Vigna 2016). Not cryptographic; it only has to be reproducible and
 //! to spread bits well enough that the differential tests hit boundary cases.

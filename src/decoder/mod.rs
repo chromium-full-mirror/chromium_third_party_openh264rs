@@ -14,6 +14,7 @@ pub mod decode_mb_aux;
 pub(crate) mod decode_slice;
 pub mod decoder_context;
 pub(crate) mod decoder_core;
+pub(crate) mod error_code;
 pub mod error_concealment;
 pub mod fmo;
 pub mod get_intra_predictor;

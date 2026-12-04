@@ -42,12 +42,8 @@
 
 use crate::common::intra_pred_common::{i16x16_luma_pred_h, i16x16_luma_pred_v};
 use crate::encoder::svc_base_layer_md::{
-    C_PRED_DC, C_PRED_DC_128, C_PRED_DC_L, C_PRED_DC_T, C_PRED_H, C_PRED_P, C_PRED_V, I4_PRED_DC,
-    I4_PRED_DC_128, I4_PRED_DC_L, I4_PRED_DC_T, I4_PRED_DDL, I4_PRED_DDL_TOP, I4_PRED_DDR,
-    I4_PRED_H, I4_PRED_HD, I4_PRED_HU, I4_PRED_V, I4_PRED_VL, I4_PRED_VL_TOP, I4_PRED_VR,
-};
-use crate::encoder::svc_mode_decision::{
-    I16_PRED_DC, I16_PRED_DC_128, I16_PRED_DC_L, I16_PRED_DC_T, I16_PRED_H, I16_PRED_P, I16_PRED_V,
+    I4_PRED_DC, I4_PRED_DC_128, I4_PRED_DC_L, I4_PRED_DC_T, I4_PRED_DDL, I4_PRED_DDR, I4_PRED_H,
+    I4_PRED_HD, I4_PRED_HU, I4_PRED_V, I4_PRED_VL, I4_PRED_VR,
 };
 use crate::encoder::wels_func_ptr_def::SWelsFuncPtrList;
 use crate::safe::plane::{PlaneCursor, RefSamples};
@@ -81,161 +77,6 @@ use crate::common::macros::WelsClip1;
 // column takes `&impl RefSamples`. The reach table is `REACH_*` below, and
 // `ref_span` is the only place a reach becomes a byte span.
 
-/// What one predictor reads of the reconstructed plane, relative to the block's
-/// own `(0, 0)` — i.e. relative to the cursor's anchor. One `Reach` per kernel,
-/// never a union over a family.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Reach {
-    /// Samples of the row above, at `x` in `0..top`. Zero means the row above is
-    /// not read at all.
-    pub top: usize,
-    /// Samples of the column to the left, at `y` in `0..left`. Zero means the
-    /// column is not read at all.
-    pub left: usize,
-    /// Reads the corner sample at `(-1, -1)`.
-    pub corner: bool,
-}
-
-impl Reach {
-    const fn new(top: usize, left: usize, corner: bool) -> Self {
-        Self { top, left, corner }
-    }
-}
-
-/// The byte span a [`Reach`] needs at `stride`, as `(len, center)`: one row-major
-/// run of `len` bytes with the block's own `(0, 0)` at offset `center`, so a cursor
-/// anchored there addresses every sample the reach names and nothing outside it.
-///
-/// The span covers reads only, and no predictor reads the anchor sample itself, so
-/// it is the tightest span a reach can be given.
-///
-/// For a reach that reads only the row above the span lies entirely above the
-/// anchor and `center >= len`, which no [`PlaneCursor`] accepts; those kernels take
-/// `&[u8; N]` rather than a cursor.
-///
-/// # Panics
-/// Never. A reach that reads nothing (`DcNA`) produces `(0, 0)`.
-#[inline(always)]
-pub fn ref_span(stride: usize, reach: Reach) -> (usize, usize) {
-    let s = stride as isize;
-    // Lowest byte read, and one past the highest, as signed offsets from the anchor.
-    // Seeded from the first read, not from zero: the anchor sample is never read.
-    let (mut lo, mut hi) = if reach.corner {
-        (-s - 1, -s)
-    } else if reach.top > 0 {
-        (-s, -s + reach.top as isize)
-    } else if reach.left > 0 {
-        // The last left sample sits at `(left-1)*stride - 1`; one past it is
-        // `(left-1)*stride`.
-        (-1, (reach.left as isize - 1) * s)
-    } else {
-        return (0, 0);
-    };
-    if reach.top > 0 {
-        lo = lo.min(-s);
-        hi = hi.max(-s + reach.top as isize);
-    }
-    if reach.left > 0 {
-        lo = lo.min(-1);
-        hi = hi.max((reach.left as isize - 1) * s);
-    }
-    ((hi - lo) as usize, (-lo) as usize)
-}
-
-// --- I4x4 luma: reaches ------------------------------------------------------
-
-/// `WelsI4x4LumaPredDcNA_c` — reads nothing.
-pub const REACH_NONE: Reach = Reach::new(0, 0, false);
-/// `WelsI4x4LumaPredV_c`, `…DcTop_c`, `…DDLTop_c`, `…VLTop_c` — the block's own
-/// four top samples and nothing else.
-pub const REACH_I4X4_TOP: Reach = Reach::new(4, 0, false);
-/// `WelsI4x4LumaPredVL_c` — **seven** top samples: three past the right edge.
-pub const REACH_I4X4_TOP7: Reach = Reach::new(7, 0, false);
-/// `WelsI4x4LumaPredDDL_c` — **eight** top samples: four past the right edge, which
-/// is why this mode is gated on the top-right neighbour.
-pub const REACH_I4X4_TOP8: Reach = Reach::new(8, 0, false);
-/// `WelsI4x4LumaPredH_c` — the four samples left of the block.
-pub const REACH_I4X4_LEFT: Reach = Reach::new(0, 4, false);
-/// `WelsI4x4LumaPredDc_c` — four above and four left.
-pub const REACH_I4X4_DC: Reach = Reach::new(4, 4, false);
-/// `WelsI4x4LumaPredDDR_c` — the corner, four above and four left.
-pub const REACH_I4X4_DDR: Reach = Reach::new(4, 4, true);
-/// `WelsI4x4LumaPredVR_c` — the corner, four above and **three** left.
-pub const REACH_I4X4_VR: Reach = Reach::new(4, 3, true);
-/// `WelsI4x4LumaPredHD_c` — the corner, **three** above and four left.
-pub const REACH_I4X4_HD: Reach = Reach::new(3, 4, true);
-
-// --- chroma 8x8: reaches -----------------------------------------------------
-
-/// `WelsIChromaPredV_c`, `WelsIChromaPredDcTop_c` — the eight samples above.
-pub const REACH_CHROMA_TOP: Reach = Reach::new(8, 0, false);
-/// `WelsIChromaPredH_c`, `WelsIChromaPredDcLeft_c` — the eight samples left.
-pub const REACH_CHROMA_LEFT: Reach = Reach::new(0, 8, false);
-/// `WelsIChromaPredDc_c` — eight above and eight left.
-pub const REACH_CHROMA_DC: Reach = Reach::new(8, 8, false);
-/// `WelsIChromaPredPlane_c` — eight above and eight left **plus the corner**: the
-/// `pTop[2 - i]` and `pLeft[(2 - i) * stride]` arms reach `-1` at `i == 3`.
-pub const REACH_CHROMA_PLANE: Reach = Reach::new(8, 8, true);
-
-// --- I16x16 luma: reaches ----------------------------------------------------
-
-/// `WelsI16x16LumaPredV_c` (imported), `WelsI16x16LumaPredDcTop_c` — the sixteen
-/// samples above.
-pub const REACH_I16X16_TOP: Reach = Reach::new(16, 0, false);
-/// `WelsI16x16LumaPredH_c` (imported), `WelsI16x16LumaPredDcLeft_c` — the sixteen
-/// samples left.
-pub const REACH_I16X16_LEFT: Reach = Reach::new(0, 16, false);
-/// `WelsI16x16LumaPredDc_c` — sixteen above and sixteen left.
-pub const REACH_I16X16_DC: Reach = Reach::new(16, 16, false);
-/// `WelsI16x16LumaPredPlane_c` — sixteen above and sixteen left **plus the
-/// corner**, for the same reason as chroma plane (`6 - i` reaches `-1` at
-/// `i == 7`).
-pub const REACH_I16X16_PLANE: Reach = Reach::new(16, 16, true);
-
-// --- the reach table, by mode ------------------------------------------------
-//
-// The reach table as mode decision sees it. The shims name their own constants; the
-// three lookups below are what makes the availability argument checkable
-// (`reach_table_agrees_with_the_availability_tables` in this module's tests).
-
-/// Reference reach of the I4x4 luma predictor installed at `mode`.
-pub const fn reach_i4x4(mode: i8) -> Reach {
-    match mode {
-        I4_PRED_V | I4_PRED_DC_T | I4_PRED_DDL_TOP | I4_PRED_VL_TOP => REACH_I4X4_TOP,
-        I4_PRED_VL => REACH_I4X4_TOP7,
-        I4_PRED_DDL => REACH_I4X4_TOP8,
-        I4_PRED_H | I4_PRED_DC_L | I4_PRED_HU => REACH_I4X4_LEFT,
-        I4_PRED_DC => REACH_I4X4_DC,
-        I4_PRED_DDR => REACH_I4X4_DDR,
-        I4_PRED_VR => REACH_I4X4_VR,
-        I4_PRED_HD => REACH_I4X4_HD,
-        _ => REACH_NONE, // I4_PRED_DC_128
-    }
-}
-
-/// Reference reach of the chroma predictor installed at `mode`.
-pub const fn reach_chroma(mode: i8) -> Reach {
-    match mode {
-        C_PRED_V | C_PRED_DC_T => REACH_CHROMA_TOP,
-        C_PRED_H | C_PRED_DC_L => REACH_CHROMA_LEFT,
-        C_PRED_DC => REACH_CHROMA_DC,
-        C_PRED_P => REACH_CHROMA_PLANE,
-        _ => REACH_NONE, // C_PRED_DC_128
-    }
-}
-
-/// Reference reach of the I16x16 luma predictor installed at `mode`; `V` and `H`
-/// are the imported `intra_pred_common` kernels.
-pub const fn reach_i16x16(mode: i8) -> Reach {
-    match mode {
-        I16_PRED_V | I16_PRED_DC_T => REACH_I16X16_TOP,
-        I16_PRED_H | I16_PRED_DC_L => REACH_I16X16_LEFT,
-        I16_PRED_DC => REACH_I16X16_DC,
-        I16_PRED_P => REACH_I16X16_PLANE,
-        _ => REACH_NONE, // I16_PRED_DC_128
-    }
-}
-
 // --- I4x4 luma: kernels ------------------------------------------------------
 //
 // Every mode assigns all sixteen destination positions. The index sets are written
@@ -257,7 +98,7 @@ pub fn i4x4_luma_pred_v(pred: &mut [u8; 16], top: &[u8; 4]) {
 /// C++: `WelsI4x4LumaPredH_c`, `:87`.
 ///
 /// Row `y` is the sample at `(-1, y)` broadcast across it; reach
-/// [`REACH_I4X4_LEFT`], nothing above.
+/// `REACH_I4X4_LEFT`, nothing above.
 #[inline(always)]
 pub fn i4x4_luma_pred_h(pred: &mut [u8; 16], reference: &impl RefSamples) {
     for y in 0..4 {
@@ -269,7 +110,7 @@ pub fn i4x4_luma_pred_h(pred: &mut [u8; 16], reference: &impl RefSamples) {
 }
 
 /// C++: `WelsI4x4LumaPredDc_c`, `:106`. Mean of the four left and four top
-/// samples; reach [`REACH_I4X4_DC`].
+/// samples; reach `REACH_I4X4_DC`.
 #[inline(always)]
 pub fn i4x4_luma_pred_dc(pred: &mut [u8; 16], reference: &impl RefSamples) {
     let mut sum: i32 = 4;
@@ -283,7 +124,7 @@ pub fn i4x4_luma_pred_dc(pred: &mut [u8; 16], reference: &impl RefSamples) {
 }
 
 /// C++: `WelsI4x4LumaPredDcLeft_c`, `:114`. Mean of the four left samples only;
-/// reach [`REACH_I4X4_LEFT`].
+/// reach `REACH_I4X4_LEFT`.
 #[inline(always)]
 pub fn i4x4_luma_pred_dc_left(pred: &mut [u8; 16], reference: &impl RefSamples) {
     let mut sum: i32 = 2;
@@ -339,27 +180,8 @@ pub fn i4x4_luma_pred_ddl(pred: &mut [u8; 16], top: &[u8; 8]) {
     pred[15] = ddl6;
 }
 
-/// C++: `WelsI4x4LumaPredDDLTop_c`, `:164` — diagonal down-left with the top-right
-/// neighbour replaced by `T3` repeated. Four top samples, no eighth.
-#[inline(always)]
-pub fn i4x4_luma_pred_ddl_top(pred: &mut [u8; 16], top: &[u8; 4]) {
-    let t = |i: usize| top[i] as i32;
-    let dlt0 = ((2 + t(0) + t(2) + (t(1) << 1)) >> 2) as u8;
-    let dlt1 = ((2 + t(1) + t(3) + (t(2) << 1)) >> 2) as u8;
-    let dlt2 = ((2 + t(2) + t(3) + (t(3) << 1)) >> 2) as u8;
-    let dlt3 = ((2 + (t(3) << 2)) >> 2) as u8;
-    pred[6..16].fill(dlt3);
-    pred[0] = dlt0;
-    pred[1] = dlt1;
-    pred[4] = dlt1;
-    pred[2] = dlt2;
-    pred[5] = dlt2;
-    pred[8] = dlt2;
-    pred[3] = dlt3;
-}
-
 /// C++: `WelsI4x4LumaPredDDR_c`, `:186` — diagonal down-right. Reach
-/// [`REACH_I4X4_DDR`]: the corner sample, four above and four left.
+/// `REACH_I4X4_DDR`: the corner sample, four above and four left.
 #[inline(always)]
 pub fn i4x4_luma_pred_ddr(pred: &mut [u8; 16], reference: &impl RefSamples) {
     let lt = reference.at(-1, -1) as i32;
@@ -435,38 +257,7 @@ pub fn i4x4_luma_pred_vl(pred: &mut [u8; 16], top: &[u8; 7]) {
     pred[15] = vl9;
 }
 
-/// C++: `WelsI4x4LumaPredVLTop_c`, `:265` — vertical left with the top-right
-/// neighbour replaced by `T3` repeated. Reads the block's own four top samples.
-#[inline(always)]
-pub fn i4x4_luma_pred_vl_top(pred: &mut [u8; 16], top: &[u8; 4]) {
-    let t = |i: usize| top[i] as i32;
-    let vlt0 = ((1 + t(0) + t(1)) >> 1) as u8;
-    let vlt1 = ((1 + t(1) + t(2)) >> 1) as u8;
-    let vlt2 = ((1 + t(2) + t(3)) >> 1) as u8;
-    let vlt3 = ((1 + (t(3) << 1)) >> 1) as u8;
-    let vlt4 = ((2 + t(0) + (t(1) << 1) + t(2)) >> 2) as u8;
-    let vlt5 = ((2 + t(1) + (t(2) << 1) + t(3)) >> 2) as u8;
-    let vlt6 = ((2 + t(2) + (t(3) << 1) + t(3)) >> 2) as u8;
-    let vlt7 = ((2 + (t(3) << 2)) >> 2) as u8;
-    pred[0] = vlt0;
-    pred[1] = vlt1;
-    pred[8] = vlt1;
-    pred[2] = vlt2;
-    pred[9] = vlt2;
-    pred[3] = vlt3;
-    pred[10] = vlt3;
-    pred[11] = vlt3;
-    pred[4] = vlt4;
-    pred[5] = vlt5;
-    pred[12] = vlt5;
-    pred[6] = vlt6;
-    pred[13] = vlt6;
-    pred[7] = vlt7;
-    pred[14] = vlt7;
-    pred[15] = vlt7;
-}
-
-/// C++: `WelsI4x4LumaPredVR_c`, `:294` — vertical right. Reach [`REACH_I4X4_VR`]:
+/// C++: `WelsI4x4LumaPredVR_c`, `:294` — vertical right. Reach `REACH_I4X4_VR`:
 /// the corner, four above, and **three** left — `L3` is never read.
 #[inline(always)]
 pub fn i4x4_luma_pred_vr(pred: &mut [u8; 16], reference: &impl RefSamples) {
@@ -505,7 +296,7 @@ pub fn i4x4_luma_pred_vr(pred: &mut [u8; 16], reference: &impl RefSamples) {
 }
 
 /// C++: `WelsI4x4LumaPredHU_c`, `:332` — horizontal up. Reach
-/// [`REACH_I4X4_LEFT`]: four left samples, nothing above.
+/// `REACH_I4X4_LEFT`: four left samples, nothing above.
 #[inline(always)]
 pub fn i4x4_luma_pred_hu(pred: &mut [u8; 16], reference: &impl RefSamples) {
     let l0 = reference.at(-1, 0) as i32;
@@ -535,7 +326,7 @@ pub fn i4x4_luma_pred_hu(pred: &mut [u8; 16], reference: &impl RefSamples) {
 }
 
 /// C++: `WelsI4x4LumaPredHD_c`, `:363` — horizontal down. Reach
-/// [`REACH_I4X4_HD`]: the corner, **three** above, four left — `T3` is never read.
+/// `REACH_I4X4_HD`: the corner, **three** above, four left — `T3` is never read.
 #[inline(always)]
 pub fn i4x4_luma_pred_hd(pred: &mut [u8; 16], reference: &impl RefSamples) {
     let lt = reference.at(-1, -1) as i32;
@@ -576,6 +367,7 @@ pub fn i4x4_luma_pred_hd(pred: &mut [u8; 16], reference: &impl RefSamples) {
 // --- chroma 8x8: kernels -----------------------------------------------------
 
 /// C++: `WelsIChromaPredV_c`, `:404`. Eight rows of the eight samples above.
+#[allow(dead_code)] // Scalar reference backend for `simd::scalar` and SIMD parity tests.
 #[inline(always)]
 pub fn chroma_pred_v(pred: &mut [u8; 64], top: &[u8; 8]) {
     for y in 0..8 {
@@ -586,6 +378,7 @@ pub fn chroma_pred_v(pred: &mut [u8; 64], top: &[u8; 8]) {
 }
 
 /// C++: `WelsIChromaPredH_c`, `:417`. Row `y` is `(-1, y)` broadcast.
+#[allow(dead_code)] // Scalar reference backend for `simd::scalar` and SIMD parity tests.
 #[inline(always)]
 pub fn chroma_pred_h(pred: &mut [u8; 64], reference: &impl RefSamples) {
     for y in 0..8 {
@@ -596,10 +389,11 @@ pub fn chroma_pred_h(pred: &mut [u8; 64], reference: &impl RefSamples) {
     }
 }
 
-/// C++: `WelsIChromaPredPlane_c`, `:433`. Reach [`REACH_CHROMA_PLANE`].
+/// C++: `WelsIChromaPredPlane_c`, `:433`. Reach `REACH_CHROMA_PLANE`.
 ///
 /// Every intermediate is `i32`: the sums are bounded by `10 * 255 = 2550`,
 /// `lt_shift` by `510 << 4 = 8160`, and the per-sample expression by roughly `2^16`.
+#[allow(dead_code)] // Scalar reference backend for `simd::scalar` and SIMD parity tests.
 #[inline(always)]
 pub fn chroma_pred_plane(pred: &mut [u8; 64], reference: &impl RefSamples) {
     let mut top_sum: i32 = 0;
@@ -626,7 +420,8 @@ pub fn chroma_pred_plane(pred: &mut [u8; 64], reference: &impl RefSamples) {
 }
 
 /// C++: `WelsIChromaPredDc_c`, `:457`. Four quadrant means over the eight top and
-/// eight left samples; reach [`REACH_CHROMA_DC`].
+/// eight left samples; reach `REACH_CHROMA_DC`.
+#[allow(dead_code)] // Scalar reference backend for `simd::scalar` and SIMD parity tests.
 #[inline(always)]
 pub fn chroma_pred_dc(pred: &mut [u8; 64], reference: &impl RefSamples) {
     let top = reference.row_n::<8>(-1, 0);
@@ -662,7 +457,7 @@ pub fn chroma_pred_dc(pred: &mut [u8; 64], reference: &impl RefSamples) {
     }
 }
 
-/// C++: `WelsIChromaPredDcLeft_c`, `:489`. Reach [`REACH_CHROMA_LEFT`] — the top
+/// C++: `WelsIChromaPredDcLeft_c`, `:489`. Reach `REACH_CHROMA_LEFT` — the top
 /// half of the block takes the mean of `L0..L3`, the bottom half `L4..L7`.
 #[inline(always)]
 pub fn chroma_pred_dc_left(pred: &mut [u8; 64], reference: &impl RefSamples) {
@@ -698,8 +493,9 @@ pub fn chroma_pred_dc_na(pred: &mut [u8; 64]) {
 // The vertical and horizontal modes live in `common/intra_pred_common.rs`, shared
 // with the decoder; `WelsInitIntraPredFuncs` installs those two by import.
 
-/// C++: `WelsI16x16LumaPredPlane_c`, `:542`. Reach [`REACH_I16X16_PLANE`];
+/// C++: `WelsI16x16LumaPredPlane_c`, `:542`. Reach `REACH_I16X16_PLANE`;
 /// intermediates as in [`chroma_pred_plane`], with `top_sum` bounded by `36 * 255`.
+#[allow(dead_code)] // Scalar reference backend for `simd::scalar` and SIMD parity tests.
 #[inline(always)]
 pub fn i16x16_luma_pred_plane(pred: &mut [u8; 256], reference: &impl RefSamples) {
     let mut top_sum: i32 = 0;
@@ -726,7 +522,8 @@ pub fn i16x16_luma_pred_plane(pred: &mut [u8; 256], reference: &impl RefSamples)
 }
 
 /// C++: `WelsI16x16LumaPredDc_c`, `:566`. Mean of the sixteen top and sixteen left
-/// samples; reach [`REACH_I16X16_DC`].
+/// samples; reach `REACH_I16X16_DC`.
+#[allow(dead_code)] // Scalar reference backend for `simd::scalar` and SIMD parity tests.
 #[inline(always)]
 pub fn i16x16_luma_pred_dc(pred: &mut [u8; 256], reference: &impl RefSamples) {
     let mut sum: i32 = 16;
@@ -746,7 +543,7 @@ pub fn i16x16_luma_pred_dc_top(pred: &mut [u8; 256], top: &[u8; 16]) {
     pred.fill((sum >> 4) as u8);
 }
 
-/// C++: `WelsI16x16LumaPredDcLeft_c`, `:595`. Reach [`REACH_I16X16_LEFT`] —
+/// C++: `WelsI16x16LumaPredDcLeft_c`, `:595`. Reach `REACH_I16X16_LEFT` —
 /// sixteen left samples only.
 #[inline(always)]
 pub fn i16x16_luma_pred_dc_left(pred: &mut [u8; 256], reference: &impl RefSamples) {
@@ -792,7 +589,7 @@ pub fn i16x16_luma_pred_dc_na(pred: &mut [u8; 256]) {
 
 /// C++: `WelsI4x4LumaPredV_c`, `get_intra_predictor.cpp:79`.
 ///
-/// Reads [`REACH_I4X4_TOP`]: the four samples of the row above, at `(0..4, -1)`
+/// Reads `REACH_I4X4_TOP`: the four samples of the row above, at `(0..4, -1)`
 /// from the anchor, and nothing to the left.
 ///
 /// # Panics
@@ -803,7 +600,7 @@ pub fn WelsI4x4LumaPredV_c(pred: &mut [u8; 16], rec: &PlaneCursor<'_>) {
 
 /// C++: `WelsI4x4LumaPredH_c`, `:87`.
 ///
-/// Reads [`REACH_I4X4_LEFT`]: the four samples at `(-1, 0..4)`, the column left of
+/// Reads `REACH_I4X4_LEFT`: the four samples at `(-1, 0..4)`, the column left of
 /// the block, never the row above.
 ///
 /// # Panics
@@ -814,7 +611,7 @@ pub fn WelsI4x4LumaPredH_c(pred: &mut [u8; 16], rec: &PlaneCursor<'_>) {
 
 /// C++: `WelsI4x4LumaPredDc_c`, `:106`.
 ///
-/// Reads [`REACH_I4X4_DC`]: four samples above at `(0..4, -1)` and four to the
+/// Reads `REACH_I4X4_DC`: four samples above at `(0..4, -1)` and four to the
 /// left at `(-1, 0..4)`.
 ///
 /// # Panics
@@ -825,7 +622,7 @@ pub fn WelsI4x4LumaPredDc_c(pred: &mut [u8; 16], rec: &PlaneCursor<'_>) {
 
 /// C++: `WelsI4x4LumaPredDcLeft_c`, `:114`.
 ///
-/// Reads [`REACH_I4X4_LEFT`] — the four samples at `(-1, 0..4)`, the mode offered
+/// Reads `REACH_I4X4_LEFT` — the four samples at `(-1, 0..4)`, the mode offered
 /// when the row above is unavailable.
 ///
 /// # Panics
@@ -836,7 +633,7 @@ pub fn WelsI4x4LumaPredDcLeft_c(pred: &mut [u8; 16], rec: &PlaneCursor<'_>) {
 
 /// C++: `WelsI4x4LumaPredDcTop_c`, `:121`.
 ///
-/// Reads [`REACH_I4X4_TOP`]: the four samples at `(0..4, -1)` — the mirror of
+/// Reads `REACH_I4X4_TOP`: the four samples at `(0..4, -1)` — the mirror of
 /// [`WelsI4x4LumaPredDcLeft_c`], offered when the left column is unavailable.
 ///
 /// # Panics
@@ -847,7 +644,7 @@ pub fn WelsI4x4LumaPredDcTop_c(pred: &mut [u8; 16], rec: &PlaneCursor<'_>) {
 
 /// C++: `WelsI4x4LumaPredDcNA_c`, `:127`.
 ///
-/// Reads nothing ([`REACH_NONE`]) — neither neighbour exists; the reference
+/// Reads nothing (`REACH_NONE`) — neither neighbour exists; the reference
 /// parameter is kept only to fit the dispatch table's signature.
 pub fn WelsI4x4LumaPredDcNA_c(pred: &mut [u8; 16], _rec: &PlaneCursor<'_>) {
     i4x4_luma_pred_dc_na(pred)
@@ -855,7 +652,7 @@ pub fn WelsI4x4LumaPredDcNA_c(pred: &mut [u8; 16], _rec: &PlaneCursor<'_>) {
 
 /// C++: `WelsI4x4LumaPredDDL_c`, `:134` — diagonal down-left.
 ///
-/// Reads [`REACH_I4X4_TOP8`]: **eight** samples of the row above, `(0..8, -1)` —
+/// Reads `REACH_I4X4_TOP8`: **eight** samples of the row above, `(0..8, -1)` —
 /// four past the block's right edge, which is why `g_kiIntra4AvailMode` offers this
 /// mode only at offsets whose top-right bit is set.
 ///
@@ -865,21 +662,9 @@ pub fn WelsI4x4LumaPredDDL_c(pred: &mut [u8; 16], rec: &PlaneCursor<'_>) {
     i4x4_luma_pred_ddl(pred, &rec.row_n::<8>(-1, 0))
 }
 
-/// C++: `WelsI4x4LumaPredDDLTop_c`, `:164` — down-left with the top-right
-/// neighbour substituted.
-///
-/// Reads [`REACH_I4X4_TOP`]: the four samples at `(0..4, -1)`. No availability
-/// offset offers this mode.
-///
-/// # Panics
-/// If `rec` is anchored so that this reach leaves the plane.
-pub fn WelsI4x4LumaPredDDLTop_c(pred: &mut [u8; 16], rec: &PlaneCursor<'_>) {
-    i4x4_luma_pred_ddl_top(pred, &rec.row_n::<4>(-1, 0))
-}
-
 /// C++: `WelsI4x4LumaPredDDR_c`, `:186` — diagonal down-right.
 ///
-/// Reads [`REACH_I4X4_DDR`]: the corner at `(-1, -1)`, four samples above at
+/// Reads `REACH_I4X4_DDR`: the corner at `(-1, -1)`, four samples above at
 /// `(0..4, -1)` and four to the left at `(-1, 0..4)`.
 ///
 /// # Panics
@@ -890,7 +675,7 @@ pub fn WelsI4x4LumaPredDDR_c(pred: &mut [u8; 16], rec: &PlaneCursor<'_>) {
 
 /// C++: `WelsI4x4LumaPredVL_c`, `:228` — vertical left.
 ///
-/// Reads [`REACH_I4X4_TOP7`]: **seven** samples of the row above, `(0..7, -1)` —
+/// Reads `REACH_I4X4_TOP7`: **seven** samples of the row above, `(0..7, -1)` —
 /// three past the block's right edge, not four: the last tap (`vl9`) stops at `T6`.
 ///
 /// # Panics
@@ -899,21 +684,9 @@ pub fn WelsI4x4LumaPredVL_c(pred: &mut [u8; 16], rec: &PlaneCursor<'_>) {
     i4x4_luma_pred_vl(pred, &rec.row_n::<7>(-1, 0))
 }
 
-/// C++: `WelsI4x4LumaPredVLTop_c`, `:265` — vertical left with the top-right
-/// neighbour substituted.
-///
-/// Reads [`REACH_I4X4_TOP`]: the four samples at `(0..4, -1)`. Like `DDL_TOP`, no
-/// availability offset offers this mode.
-///
-/// # Panics
-/// If `rec` is anchored so that this reach leaves the plane.
-pub fn WelsI4x4LumaPredVLTop_c(pred: &mut [u8; 16], rec: &PlaneCursor<'_>) {
-    i4x4_luma_pred_vl_top(pred, &rec.row_n::<4>(-1, 0))
-}
-
 /// C++: `WelsI4x4LumaPredVR_c`, `:294` — vertical right.
 ///
-/// Reads [`REACH_I4X4_VR`]: the corner at `(-1, -1)`, four samples above and
+/// Reads `REACH_I4X4_VR`: the corner at `(-1, -1)`, four samples above and
 /// **three** to the left — `L3`, at `(-1, 3)`, is never read.
 ///
 /// # Panics
@@ -924,7 +697,7 @@ pub fn WelsI4x4LumaPredVR_c(pred: &mut [u8; 16], rec: &PlaneCursor<'_>) {
 
 /// C++: `WelsI4x4LumaPredHU_c`, `:332` — horizontal up.
 ///
-/// Reads [`REACH_I4X4_LEFT`] — the four samples at `(-1, 0..4)`, nothing above.
+/// Reads `REACH_I4X4_LEFT` — the four samples at `(-1, 0..4)`, nothing above.
 ///
 /// # Panics
 /// If `rec` is anchored so that this reach leaves the plane.
@@ -934,7 +707,7 @@ pub fn WelsI4x4LumaPredHU_c(pred: &mut [u8; 16], rec: &PlaneCursor<'_>) {
 
 /// C++: `WelsI4x4LumaPredHD_c`, `:363` — horizontal down.
 ///
-/// Reads [`REACH_I4X4_HD`]: the corner at `(-1, -1)`, **three** samples above
+/// Reads `REACH_I4X4_HD`: the corner at `(-1, -1)`, **three** samples above
 /// (`T3` is never read) and four to the left.
 ///
 /// # Panics
@@ -947,50 +720,54 @@ pub fn WelsI4x4LumaPredHD_c(pred: &mut [u8; 16], rec: &PlaneCursor<'_>) {
 
 /// C++: `WelsIChromaPredV_c`, `:404`.
 ///
-/// Reads [`REACH_CHROMA_TOP`]: the eight samples of the row above, `(0..8, -1)`.
+/// Reads `REACH_CHROMA_TOP`: the eight samples of the row above, `(0..8, -1)`.
 ///
 /// # Panics
 /// If `rec` is anchored so that this reach leaves the plane.
+#[allow(dead_code)] // Scalar reference backend for `simd::scalar` and SIMD parity tests.
 pub fn WelsIChromaPredV_c(pred: &mut [u8; 64], rec: &PlaneCursor<'_>) {
     chroma_pred_v(pred, &rec.row_n::<8>(-1, 0))
 }
 
 /// C++: `WelsIChromaPredH_c`, `:417`.
 ///
-/// Reads [`REACH_CHROMA_LEFT`]: the eight samples at `(-1, 0..8)`, nothing above.
+/// Reads `REACH_CHROMA_LEFT`: the eight samples at `(-1, 0..8)`, nothing above.
 ///
 /// # Panics
 /// If `rec` is anchored so that this reach leaves the plane.
+#[allow(dead_code)] // Scalar reference backend for `simd::scalar` and SIMD parity tests.
 pub fn WelsIChromaPredH_c(pred: &mut [u8; 64], rec: &PlaneCursor<'_>) {
     chroma_pred_h(pred, rec) // reach: REACH_CHROMA_LEFT
 }
 
 /// C++: `WelsIChromaPredPlane_c`, `:433`.
 ///
-/// Reads [`REACH_CHROMA_PLANE`]: the corner at `(-1, -1)`, eight samples above at
+/// Reads `REACH_CHROMA_PLANE`: the corner at `(-1, -1)`, eight samples above at
 /// `(0..8, -1)` and eight to the left at `(-1, 0..8)`. The corner is reached by the
 /// `at(2 - i, -1)` and `at(-1, 2 - i)` arms at `i == 3`.
 ///
 /// # Panics
 /// If `rec` is anchored so that this reach leaves the plane.
+#[allow(dead_code)] // Scalar reference backend for `simd::scalar` and SIMD parity tests.
 pub fn WelsIChromaPredPlane_c(pred: &mut [u8; 64], rec: &PlaneCursor<'_>) {
     chroma_pred_plane(pred, rec) // reach: REACH_CHROMA_PLANE
 }
 
 /// C++: `WelsIChromaPredDc_c`, `:457`.
 ///
-/// Reads [`REACH_CHROMA_DC`]: eight samples above at `(0..8, -1)` and eight to the
+/// Reads `REACH_CHROMA_DC`: eight samples above at `(0..8, -1)` and eight to the
 /// left at `(-1, 0..8)`.
 ///
 /// # Panics
 /// If `rec` is anchored so that this reach leaves the plane.
+#[allow(dead_code)] // Scalar reference backend for `simd::scalar` and SIMD parity tests.
 pub fn WelsIChromaPredDc_c(pred: &mut [u8; 64], rec: &PlaneCursor<'_>) {
     chroma_pred_dc(pred, rec) // reach: REACH_CHROMA_DC
 }
 
 /// C++: `WelsIChromaPredDcLeft_c`, `:489`.
 ///
-/// Reads [`REACH_CHROMA_LEFT`] — the eight samples at `(-1, 0..8)`, nothing above.
+/// Reads `REACH_CHROMA_LEFT` — the eight samples at `(-1, 0..8)`, nothing above.
 ///
 /// # Panics
 /// If `rec` is anchored so that this reach leaves the plane.
@@ -1000,7 +777,7 @@ pub fn WelsIChromaPredDcLeft_c(pred: &mut [u8; 64], rec: &PlaneCursor<'_>) {
 
 /// C++: `WelsIChromaPredDcTop_c`, `:512`.
 ///
-/// Reads [`REACH_CHROMA_TOP`]: the eight samples at `(0..8, -1)`, nothing to the
+/// Reads `REACH_CHROMA_TOP`: the eight samples at `(0..8, -1)`, nothing to the
 /// left.
 ///
 /// # Panics
@@ -1011,7 +788,7 @@ pub fn WelsIChromaPredDcTop_c(pred: &mut [u8; 64], rec: &PlaneCursor<'_>) {
 
 /// C++: `WelsIChromaPredDcNA_c`, `:529`.
 ///
-/// Reads nothing ([`REACH_NONE`]) — neither neighbour exists; the reference
+/// Reads nothing (`REACH_NONE`) — neither neighbour exists; the reference
 /// parameter is kept only to fit the dispatch table's signature.
 pub fn WelsIChromaPredDcNA_c(pred: &mut [u8; 64], _rec: &PlaneCursor<'_>) {
     chroma_pred_dc_na(pred)
@@ -1021,30 +798,32 @@ pub fn WelsIChromaPredDcNA_c(pred: &mut [u8; 64], _rec: &PlaneCursor<'_>) {
 
 /// C++: `WelsI16x16LumaPredPlane_c`, `:542`.
 ///
-/// Reads [`REACH_I16X16_PLANE`]: the corner at `(-1, -1)`, sixteen samples above at
+/// Reads `REACH_I16X16_PLANE`: the corner at `(-1, -1)`, sixteen samples above at
 /// `(0..16, -1)` and sixteen to the left at `(-1, 0..16)` — the corner via the
 /// `at(6 - i, -1)` and `at(-1, 6 - i)` arms at `i == 7`.
 ///
 /// # Panics
 /// If `rec` is anchored so that this reach leaves the plane.
+#[allow(dead_code)] // Scalar reference backend for `simd::scalar` and SIMD parity tests.
 pub fn WelsI16x16LumaPredPlane_c(pred: &mut [u8; 256], rec: &PlaneCursor<'_>) {
     i16x16_luma_pred_plane(pred, rec) // reach: REACH_I16X16_PLANE
 }
 
 /// C++: `WelsI16x16LumaPredDc_c`, `:566`.
 ///
-/// Reads [`REACH_I16X16_DC`]: sixteen samples above at `(0..16, -1)` and sixteen to
+/// Reads `REACH_I16X16_DC`: sixteen samples above at `(0..16, -1)` and sixteen to
 /// the left at `(-1, 0..16)`.
 ///
 /// # Panics
 /// If `rec` is anchored so that this reach leaves the plane.
+#[allow(dead_code)] // Scalar reference backend for `simd::scalar` and SIMD parity tests.
 pub fn WelsI16x16LumaPredDc_c(pred: &mut [u8; 256], rec: &PlaneCursor<'_>) {
     i16x16_luma_pred_dc(pred, rec) // reach: REACH_I16X16_DC
 }
 
 /// C++: `WelsI16x16LumaPredDcTop_c`, `:582`.
 ///
-/// Reads [`REACH_I16X16_TOP`]: the sixteen samples at `(0..16, -1)`, nothing to the
+/// Reads `REACH_I16X16_TOP`: the sixteen samples at `(0..16, -1)`, nothing to the
 /// left.
 ///
 /// # Panics
@@ -1055,7 +834,7 @@ pub fn WelsI16x16LumaPredDcTop_c(pred: &mut [u8; 256], rec: &PlaneCursor<'_>) {
 
 /// C++: `WelsI16x16LumaPredDcLeft_c`, `:595`.
 ///
-/// Reads [`REACH_I16X16_LEFT`] — the sixteen samples at `(-1, 0..16)`, nothing
+/// Reads `REACH_I16X16_LEFT` — the sixteen samples at `(-1, 0..16)`, nothing
 /// above.
 ///
 /// # Panics
@@ -1066,7 +845,7 @@ pub fn WelsI16x16LumaPredDcLeft_c(pred: &mut [u8; 256], rec: &PlaneCursor<'_>) {
 
 /// C++: `WelsI16x16LumaPredDcNA_c`, `:610`.
 ///
-/// Reads nothing ([`REACH_NONE`]) — neither neighbour exists; the reference
+/// Reads nothing (`REACH_NONE`) — neither neighbour exists; the reference
 /// parameter is kept only to fit the dispatch table's signature.
 pub fn WelsI16x16LumaPredDcNA_c(pred: &mut [u8; 256], _rec: &PlaneCursor<'_>) {
     i16x16_luma_pred_dc_na(pred)
@@ -1075,11 +854,12 @@ pub fn WelsI16x16LumaPredDcNA_c(pred: &mut [u8; 256], _rec: &PlaneCursor<'_>) {
 /// C++: `WelsI16x16LumaPredV_c`, `codec/common/src/intra_pred_common.cpp` — mode 0,
 /// vertical. The kernel stays in `common`.
 ///
-/// Reads [`REACH_I16X16_TOP`]: the sixteen samples of the row above, and nothing
+/// Reads `REACH_I16X16_TOP`: the sixteen samples of the row above, and nothing
 /// else — in particular never to the left.
 ///
 /// # Panics
 /// If `rec` is anchored so that this reach leaves the plane.
+#[allow(dead_code)] // Scalar reference backend for `simd::scalar` and SIMD parity tests.
 pub fn WelsI16x16LumaPredV_c(pred: &mut [u8; 256], rec: &PlaneCursor<'_>) {
     i16x16_luma_pred_v(pred, &rec.row_n::<16>(-1, 0))
 }
@@ -1087,27 +867,20 @@ pub fn WelsI16x16LumaPredV_c(pred: &mut [u8; 256], rec: &PlaneCursor<'_>) {
 /// C++: `WelsI16x16LumaPredH_c`, `codec/common/src/intra_pred_common.cpp` — mode 1,
 /// horizontal. The kernel stays in `common`.
 ///
-/// Reads [`REACH_I16X16_LEFT`]: one sample per row at `x = -1`, never the row
+/// Reads `REACH_I16X16_LEFT`: one sample per row at `x = -1`, never the row
 /// above.
 ///
 /// # Panics
 /// If `rec` is anchored so that this reach leaves the plane.
+#[allow(dead_code)] // Scalar reference backend for `simd::scalar` and SIMD parity tests.
 pub fn WelsI16x16LumaPredH_c(pred: &mut [u8; 256], rec: &PlaneCursor<'_>) {
     i16x16_luma_pred_h(pred, rec)
 }
 
-/// `get_intra_predictor.cpp:614`. Installs the scalar predictor tables, then
-/// overrides them with the SIMD kernels when `kuiCpuFlag` carries `WELS_CPU_SSE2`.
+/// `get_intra_predictor.cpp:614`. Installs the scalar I4x4 predictor table, then
+/// overrides it with the SIMD kernels when `kuiCpuFlag` carries `WELS_CPU_SSE2`.
 pub fn WelsInitIntraPredFuncs(pFuncList: &mut SWelsFuncPtrList, kuiCpuFlag: u32) {
     let fl = pFuncList;
-
-    fl.pfGetLumaI16x16Pred[I16_PRED_V as usize] = Some(WelsI16x16LumaPredV_c);
-    fl.pfGetLumaI16x16Pred[I16_PRED_H as usize] = Some(WelsI16x16LumaPredH_c);
-    fl.pfGetLumaI16x16Pred[I16_PRED_DC as usize] = Some(WelsI16x16LumaPredDc_c);
-    fl.pfGetLumaI16x16Pred[I16_PRED_P as usize] = Some(WelsI16x16LumaPredPlane_c);
-    fl.pfGetLumaI16x16Pred[I16_PRED_DC_L as usize] = Some(WelsI16x16LumaPredDcLeft_c);
-    fl.pfGetLumaI16x16Pred[I16_PRED_DC_T as usize] = Some(WelsI16x16LumaPredDcTop_c);
-    fl.pfGetLumaI16x16Pred[I16_PRED_DC_128 as usize] = Some(WelsI16x16LumaPredDcNA_c);
 
     fl.pfGetLumaI4x4Pred[I4_PRED_V as usize] = Some(WelsI4x4LumaPredV_c);
     fl.pfGetLumaI4x4Pred[I4_PRED_H as usize] = Some(WelsI4x4LumaPredH_c);
@@ -1117,35 +890,15 @@ pub fn WelsInitIntraPredFuncs(pFuncList: &mut SWelsFuncPtrList, kuiCpuFlag: u32)
     fl.pfGetLumaI4x4Pred[I4_PRED_DC_128 as usize] = Some(WelsI4x4LumaPredDcNA_c);
 
     fl.pfGetLumaI4x4Pred[I4_PRED_DDL as usize] = Some(WelsI4x4LumaPredDDL_c);
-    fl.pfGetLumaI4x4Pred[I4_PRED_DDL_TOP as usize] = Some(WelsI4x4LumaPredDDLTop_c);
     fl.pfGetLumaI4x4Pred[I4_PRED_DDR as usize] = Some(WelsI4x4LumaPredDDR_c);
 
     fl.pfGetLumaI4x4Pred[I4_PRED_VL as usize] = Some(WelsI4x4LumaPredVL_c);
-    fl.pfGetLumaI4x4Pred[I4_PRED_VL_TOP as usize] = Some(WelsI4x4LumaPredVLTop_c);
     fl.pfGetLumaI4x4Pred[I4_PRED_VR as usize] = Some(WelsI4x4LumaPredVR_c);
     fl.pfGetLumaI4x4Pred[I4_PRED_HU as usize] = Some(WelsI4x4LumaPredHU_c);
     fl.pfGetLumaI4x4Pred[I4_PRED_HD as usize] = Some(WelsI4x4LumaPredHD_c);
 
-    fl.pfGetChromaPred[C_PRED_DC as usize] = Some(WelsIChromaPredDc_c);
-    fl.pfGetChromaPred[C_PRED_H as usize] = Some(WelsIChromaPredH_c);
-    fl.pfGetChromaPred[C_PRED_V as usize] = Some(WelsIChromaPredV_c);
-    fl.pfGetChromaPred[C_PRED_P as usize] = Some(WelsIChromaPredPlane_c);
-    fl.pfGetChromaPred[C_PRED_DC_L as usize] = Some(WelsIChromaPredDcLeft_c);
-    fl.pfGetChromaPred[C_PRED_DC_T as usize] = Some(WelsIChromaPredDcTop_c);
-    fl.pfGetChromaPred[C_PRED_DC_128 as usize] = Some(WelsIChromaPredDcNA_c);
-
     if (kuiCpuFlag & WELS_CPU_SSE2) != 0 {
         use kernels::intra_pred::*;
-        fl.pfGetLumaI16x16Pred[I16_PRED_V as usize] = Some(enc_i16x16_luma_pred_v);
-        fl.pfGetLumaI16x16Pred[I16_PRED_H as usize] = Some(enc_i16x16_luma_pred_h);
-        fl.pfGetLumaI16x16Pred[I16_PRED_DC as usize] = Some(enc_i16x16_luma_pred_dc);
-        fl.pfGetLumaI16x16Pred[I16_PRED_P as usize] = Some(enc_i16x16_luma_pred_plane);
-
-        fl.pfGetChromaPred[C_PRED_DC as usize] = Some(enc_chroma_pred_dc);
-        fl.pfGetChromaPred[C_PRED_H as usize] = Some(enc_chroma_pred_h);
-        fl.pfGetChromaPred[C_PRED_V as usize] = Some(enc_chroma_pred_v);
-        fl.pfGetChromaPred[C_PRED_P as usize] = Some(enc_chroma_pred_plane);
-
         fl.pfGetLumaI4x4Pred[I4_PRED_V as usize] = Some(enc_i4x4_luma_pred_v);
         fl.pfGetLumaI4x4Pred[I4_PRED_H as usize] = Some(enc_i4x4_luma_pred_h);
         fl.pfGetLumaI4x4Pred[I4_PRED_DC as usize] = Some(enc_i4x4_luma_pred_dc);
@@ -1161,8 +914,107 @@ pub fn WelsInitIntraPredFuncs(pFuncList: &mut SWelsFuncPtrList, kuiCpuFlag: u32)
 #[cfg(test)]
 mod tests {
     use super::*;
-
+    use crate::encoder::svc_base_layer_md::{
+        C_PRED_DC, C_PRED_DC_128, C_PRED_DC_L, C_PRED_DC_T, C_PRED_H, C_PRED_P, C_PRED_V,
+    };
+    use crate::encoder::svc_mode_decision::{
+        I16_PRED_DC, I16_PRED_DC_128, I16_PRED_DC_L, I16_PRED_DC_T, I16_PRED_H, I16_PRED_P,
+        I16_PRED_V,
+    };
     use crate::safe::plane::PaddedPlane;
+
+    const I4_PRED_DDL_TOP: i8 = 12;
+    const I4_PRED_VL_TOP: i8 = 13;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Reach {
+        top: usize,
+        left: usize,
+        corner: bool,
+    }
+
+    impl Reach {
+        const fn new(top: usize, left: usize, corner: bool) -> Self {
+            Self { top, left, corner }
+        }
+    }
+
+    #[inline(always)]
+    fn ref_span(stride: usize, reach: Reach) -> (usize, usize) {
+        let s = stride as isize;
+        let (mut lo, mut hi) = if reach.corner {
+            (-s - 1, -s)
+        } else if reach.top > 0 {
+            (-s, -s + reach.top as isize)
+        } else if reach.left > 0 {
+            (-1, (reach.left as isize - 1) * s)
+        } else {
+            return (0, 0);
+        };
+        if reach.top > 0 {
+            lo = lo.min(-s);
+            hi = hi.max(-s + reach.top as isize);
+        }
+        if reach.left > 0 {
+            lo = lo.min(-1);
+            hi = hi.max((reach.left as isize - 1) * s);
+        }
+        ((hi - lo) as usize, (-lo) as usize)
+    }
+
+    const REACH_NONE: Reach = Reach::new(0, 0, false);
+    const REACH_I4X4_TOP: Reach = Reach::new(4, 0, false);
+    const REACH_I4X4_TOP7: Reach = Reach::new(7, 0, false);
+    const REACH_I4X4_TOP8: Reach = Reach::new(8, 0, false);
+    const REACH_I4X4_LEFT: Reach = Reach::new(0, 4, false);
+    const REACH_I4X4_DC: Reach = Reach::new(4, 4, false);
+    const REACH_I4X4_DDR: Reach = Reach::new(4, 4, true);
+    const REACH_I4X4_VR: Reach = Reach::new(4, 3, true);
+    const REACH_I4X4_HD: Reach = Reach::new(3, 4, true);
+
+    const REACH_CHROMA_TOP: Reach = Reach::new(8, 0, false);
+    const REACH_CHROMA_LEFT: Reach = Reach::new(0, 8, false);
+    const REACH_CHROMA_DC: Reach = Reach::new(8, 8, false);
+    const REACH_CHROMA_PLANE: Reach = Reach::new(8, 8, true);
+
+    const REACH_I16X16_TOP: Reach = Reach::new(16, 0, false);
+    const REACH_I16X16_LEFT: Reach = Reach::new(0, 16, false);
+    const REACH_I16X16_DC: Reach = Reach::new(16, 16, false);
+    const REACH_I16X16_PLANE: Reach = Reach::new(16, 16, true);
+
+    const fn reach_i4x4(mode: i8) -> Reach {
+        match mode {
+            I4_PRED_V | I4_PRED_DC_T | I4_PRED_DDL_TOP | I4_PRED_VL_TOP => REACH_I4X4_TOP,
+            I4_PRED_VL => REACH_I4X4_TOP7,
+            I4_PRED_DDL => REACH_I4X4_TOP8,
+            I4_PRED_H | I4_PRED_DC_L | I4_PRED_HU => REACH_I4X4_LEFT,
+            I4_PRED_DC => REACH_I4X4_DC,
+            I4_PRED_DDR => REACH_I4X4_DDR,
+            I4_PRED_VR => REACH_I4X4_VR,
+            I4_PRED_HD => REACH_I4X4_HD,
+            _ => REACH_NONE, // I4_PRED_DC_128
+        }
+    }
+
+    const fn reach_chroma(mode: i8) -> Reach {
+        match mode {
+            C_PRED_V | C_PRED_DC_T => REACH_CHROMA_TOP,
+            C_PRED_H | C_PRED_DC_L => REACH_CHROMA_LEFT,
+            C_PRED_DC => REACH_CHROMA_DC,
+            C_PRED_P => REACH_CHROMA_PLANE,
+            _ => REACH_NONE, // C_PRED_DC_128
+        }
+    }
+
+    const fn reach_i16x16(mode: i8) -> Reach {
+        match mode {
+            I16_PRED_V | I16_PRED_DC_T => REACH_I16X16_TOP,
+            I16_PRED_H | I16_PRED_DC_L => REACH_I16X16_LEFT,
+            I16_PRED_DC => REACH_I16X16_DC,
+            I16_PRED_P => REACH_I16X16_PLANE,
+            _ => REACH_NONE, // I16_PRED_DC_128
+        }
+    }
 
     /// A reference plane with a known ramp, and the seam cursor at its `(0, 0)`.
     fn ramp_at_origin(w: usize, h: usize, pad: usize, stride: usize) -> PaddedPlane {
@@ -1307,30 +1159,36 @@ mod tests {
         let plane = flat_at_origin(16, 16, 24, 64, 91);
         let rec = plane.cursor(0, 0);
 
-        let mut fl = SWelsFuncPtrList::default();
-        WelsInitIntraPredFuncs(&mut fl, 0);
+        let chroma_fns: [(i8, fn(&mut [u8; 64], &PlaneCursor<'_>)); 7] = [
+            (C_PRED_DC, WelsIChromaPredDc_c),
+            (C_PRED_H, WelsIChromaPredH_c),
+            (C_PRED_V, WelsIChromaPredV_c),
+            (C_PRED_P, WelsIChromaPredPlane_c),
+            (C_PRED_DC_L, WelsIChromaPredDcLeft_c),
+            (C_PRED_DC_T, WelsIChromaPredDcTop_c),
+            (C_PRED_DC_128, WelsIChromaPredDcNA_c),
+        ];
+        for (mode, f) in chroma_fns {
+            let mut pred = [0u8; 64];
+            f(&mut pred, &rec);
+            let expected = if mode == C_PRED_DC_128 { 0x80 } else { 91 };
+            assert!(pred.iter().all(|&b| b == expected), "chroma mode {mode}");
+        }
 
-        for mode in 0..7usize {
-            if let Some(f) = fl.pfGetChromaPred[mode] {
-                let mut pred = [0u8; 64];
-                f(&mut pred, &rec);
-                let expected = if mode == C_PRED_DC_128 as usize {
-                    0x80
-                } else {
-                    91
-                };
-                assert!(pred.iter().all(|&b| b == expected), "chroma mode {mode}");
-            }
-            if let Some(f) = fl.pfGetLumaI16x16Pred[mode] {
-                let mut pred = [0u8; 256];
-                f(&mut pred, &rec);
-                let expected = if mode == I16_PRED_DC_128 as usize {
-                    0x80
-                } else {
-                    91
-                };
-                assert!(pred.iter().all(|&b| b == expected), "i16x16 mode {mode}");
-            }
+        let i16_fns: [(i8, fn(&mut [u8; 256], &PlaneCursor<'_>)); 7] = [
+            (I16_PRED_V, WelsI16x16LumaPredV_c),
+            (I16_PRED_H, WelsI16x16LumaPredH_c),
+            (I16_PRED_DC, WelsI16x16LumaPredDc_c),
+            (I16_PRED_P, WelsI16x16LumaPredPlane_c),
+            (I16_PRED_DC_L, WelsI16x16LumaPredDcLeft_c),
+            (I16_PRED_DC_T, WelsI16x16LumaPredDcTop_c),
+            (I16_PRED_DC_128, WelsI16x16LumaPredDcNA_c),
+        ];
+        for (mode, f) in i16_fns {
+            let mut pred = [0u8; 256];
+            f(&mut pred, &rec);
+            let expected = if mode == I16_PRED_DC_128 { 0x80 } else { 91 };
+            assert!(pred.iter().all(|&b| b == expected), "i16x16 mode {mode}");
         }
     }
 
@@ -1514,17 +1372,6 @@ mod tests {
         WelsInitIntraPredFuncs(&mut fl, 0);
 
         for m in [
-            I16_PRED_V,
-            I16_PRED_H,
-            I16_PRED_DC,
-            I16_PRED_P,
-            I16_PRED_DC_L,
-            I16_PRED_DC_T,
-            I16_PRED_DC_128,
-        ] {
-            assert!(fl.pfGetLumaI16x16Pred[m as usize].is_some(), "I16 mode {m}");
-        }
-        for m in [
             I4_PRED_V,
             I4_PRED_H,
             I4_PRED_DC,
@@ -1537,21 +1384,8 @@ mod tests {
             I4_PRED_DC_L,
             I4_PRED_DC_T,
             I4_PRED_DC_128,
-            I4_PRED_DDL_TOP,
-            I4_PRED_VL_TOP,
         ] {
             assert!(fl.pfGetLumaI4x4Pred[m as usize].is_some(), "I4 mode {m}");
-        }
-        for m in [
-            C_PRED_DC,
-            C_PRED_H,
-            C_PRED_V,
-            C_PRED_P,
-            C_PRED_DC_L,
-            C_PRED_DC_T,
-            C_PRED_DC_128,
-        ] {
-            assert!(fl.pfGetChromaPred[m as usize].is_some(), "chroma mode {m}");
         }
     }
 }

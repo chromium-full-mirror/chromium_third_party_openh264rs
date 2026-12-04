@@ -47,17 +47,17 @@ use crate::encoder::nal_encap::{
 };
 use crate::encoder::picture::SlicePicBands;
 use crate::encoder::svc_encode_slice::{
-    InitOneSliceInThread, SetSliceBoundaryInfo, TakenFramePics, WelsCodeOneSlice, current_layer_ref,
+    InitOneSliceInThread, SetSliceBoundaryInfo, TakenFramePics, WelsCodeOneSlice,
+    current_layer_ref, with_sea_scratch,
 };
+use crate::encoder::svc_motion_estimate::SeaScratch;
 use crate::encoder::vlc_encoder::BsWriter;
 use crate::encoder::wels_encoder_ext::WelsTime;
 pub const ENC_RETURN_UNEXPECTED: i32 = 0x04;
 pub use crate::encoder::encoder_context::sWelsEncCtx;
 pub use crate::encoder::md::SMB;
-pub use crate::encoder::nal_encap::SWelsSliceBs;
 pub use crate::encoder::rc::SWelsSvcRc;
 pub use crate::encoder::svc_encode_slice::SDqLayer;
-pub use crate::encoder::svc_encode_slice::SLayerInfo;
 pub use crate::encoder::svc_encode_slice::SSlice;
 use crate::encoder::svc_encode_slice::{LayerIdx, set_current_layer};
 use crate::encoder::svc_encode_slice::{
@@ -75,7 +75,6 @@ pub const THRESHOLD_RMSE_CORE4: f32 = 0.0215;
 pub const THRESHOLD_RMSE_CORE2: f32 = 0.0200;
 pub const EPSN: f32 = 0.000001;
 pub const INT_MULTIPLY: i32 = 100;
-pub const SEM_NAME_MAX: usize = 32;
 pub use crate::encoder::encoder_context::MAX_THREADS_NUM;
 use crate::encoder::encoder_context::{dq_layer_mut, dq_layer_ref};
 use crate::encoder::nal_encap::SWelsEncoderOutput;
@@ -116,10 +115,6 @@ pub fn fill_mb_map(map: &[AtomicU16], kiFirstMb: i32, kiCount: i32, uiValue: u16
 
 #[derive(Debug)]
 pub struct SSliceThreading {
-    /// The `iSliceNumInFrame` lock. `DynSlcJudgeSliceBoundaryStepBack` holds it
-    /// across `AddSliceBoundary` and the increment
-    /// (`svc_encode_slice.cpp:1776-1791`).
-    pub mutexSliceNumUpdate: std::sync::Mutex<()>,
     /// One bs scratch buffer per worker slot. The fork entries `mem::take` each
     /// worker's `Vec` out of this array before the spawn and restore it after the
     /// join, so no worker derives from the shared context at all.
@@ -140,18 +135,12 @@ pub struct SSliceThreading {
 impl Default for SSliceThreading {
     fn default() -> Self {
         Self {
-            mutexSliceNumUpdate: std::sync::Mutex::new(()),
             pThreadBsBuffer: std::array::from_fn(|_| Vec::new()),
             uiThreadBsBufferNum: 0,
             pool: WorkerPool::new(0),
         }
     }
 }
-pub type TagSliceThreading = SSliceThreading;
-
-pub type TagWelsSliceBs = SWelsSliceBs;
-
-pub type TagSlice = SSlice;
 
 // The element type is `AtomicU16`: `AddSliceBoundary` rewrites this map from
 // inside the fork under `SM_SIZELIMITED_SLICE` while the other partitions'
@@ -163,11 +152,10 @@ pub struct SSliceCtx {
     pub uiSliceMode: SliceMode,
     pub iMbWidth: i16,
     pub iMbHeight: i16,
-    /// `DynSlcJudgeSliceBoundaryStepBack` increments this from inside the fork
-    /// under `mutexSliceNumUpdate`, but every *reader* takes no lock:
-    /// `WelsGetNextMbOfSlice` reborrows the whole `SSliceCtx` per macroblock on
-    /// each worker. The mutex is *not* redundant: it brackets `AddSliceBoundary`'s
-    /// map rewrite *with* the increment, which no single atomic can do.
+    /// `DynSlcJudgeSliceBoundaryStepBack` atomically increments this from inside
+    /// the fork (`fetch_add(1, Relaxed)`). `AddSliceBoundary` only touches the
+    /// worker's exclusive slice bank and disjoint partition of `pOverallMbMap`,
+    /// and the fork join publishes all updates before post-fork consumers read it.
     pub iSliceNumInFrame: AtomicI32,
     pub iMbNumInFrame: i32,
     /// One slice index per macroblock, in raster order. Allocated by
@@ -192,11 +180,6 @@ impl Default for SSliceCtx {
         }
     }
 }
-pub type SlicepEncCtx_s = SSliceCtx;
-
-pub type TagDqLayer = SDqLayer;
-
-pub type SWelsEncCtx = sWelsEncCtx;
 
 // ============================================================================
 // Arithmetic Helpers
@@ -205,34 +188,6 @@ pub type SWelsEncCtx = sWelsEncCtx;
 #[inline]
 pub fn WelsDivRound(x: i32, y: i32) -> i32 {
     if y == 0 { x / (y + 1) } else { (y / 2 + x) / y }
-}
-
-#[inline]
-pub fn WelsDivRound64(x: i64, y: i64) -> i64 {
-    if y == 0 { x / (y + 1) } else { (y / 2 + x) / y }
-}
-
-// ============================================================================
-// Mutex helpers (`WelsMutexInit` / `WelsMutexLock` / `WelsMutexUnlock` /
-// `WelsMutexDestroy` from `codec/common/inc/WelsThreadLib.h`)
-// ============================================================================
-//
-// A `std::sync::Mutex` cannot be locked and unlocked through two separate calls
-// the way pthreads can — the guard owns the lock — so each lock/unlock pair is
-// expressed as one scoped call over a straight-line critical section.
-
-/// Runs `f` holding `pMutex`, i.e. a `WelsMutexLock`/`WelsMutexUnlock` pair.
-///
-/// `None` runs `f` unlocked; only the single-threaded paths pass it, and they
-/// never contend.
-pub fn with_wels_mutex<R>(pMutex: Option<&std::sync::Mutex<()>>, f: impl FnOnce() -> R) -> R {
-    let Some(m) = pMutex else {
-        return f();
-    };
-    // A worker that panicked mid-slice leaves the mutex poisoned; the encoder
-    // has no recovery path for that, so take the guard either way.
-    let _guard = m.lock().unwrap_or_else(|e| e.into_inner());
-    f()
 }
 
 // ============================================================================
@@ -533,18 +488,6 @@ pub fn RequestMtResource(
     0
 }
 
-/// Tears down and frees all multithreading objects and bitstream buffers.
-pub fn ReleaseMtResource(ctx: &mut sWelsEncCtx) {
-    // The take is the whole teardown: the box drops at the end of this function,
-    // its `Vec`s, the mutex and the worker pool with it — the pool's `Drop` stops
-    // and joins its threads.
-    let Some(pSmt) = ctx.pSliceThreading.take() else {
-        return;
-    };
-
-    drop(pSmt);
-}
-
 /// Aggregates individual thread-local slice bitstream buffers into the contiguous frame bitstream buffer.
 pub fn AppendSliceToFrameBs(
     pCtx: &mut sWelsEncCtx,
@@ -840,6 +783,7 @@ pub fn AdjustEnhanceLayer(pCtx: &mut sWelsEncCtx, iCurDid: i32) -> i32 {
 struct FixedSliceJob<'a, 'mb> {
     pCtx: &'a sWelsEncCtx,
     pBsBuf: &'a mut [u8],
+    pSeaScratch: &'a mut SeaScratch,
     pSlices: &'a mut [SSlice],
     /// Paired 1:1 with `pSlices`; each entry is populated before the fork.
     pMbs: &'a mut [Option<crate::safe::mb_grid::MbWindow<'mb, SMB>>],
@@ -862,6 +806,7 @@ struct FixedSliceJob<'a, 'mb> {
 struct SizeLimitedJob<'a> {
     pCtx: &'a sWelsEncCtx,
     pBsBuf: &'a mut [u8],
+    pSeaScratch: &'a mut SeaScratch,
     pMb: Option<crate::safe::mb_grid::MbWindow<'a, SMB>>,
     bands: SlicePicBands<'a>,
     pDynBsBuf: Option<&'a mut [u8]>,
@@ -871,14 +816,40 @@ struct SizeLimitedJob<'a> {
     iResult: i32,
 }
 
+/// Moves a worker's [`SeaScratch`] header onto its own stack for the duration of a
+/// multi-slice job so per-slice [`with_sea_scratch`] swaps do not false-share the
+/// coordinator's `sea_scratches[0..MAX_THREADS_NUM]` array across cores; restores on
+/// return or panic unwind.
+struct LocalSeaScratch<'a> {
+    slot: &'a mut SeaScratch,
+    scratch: SeaScratch,
+}
+
+impl<'a> LocalSeaScratch<'a> {
+    #[inline]
+    fn take(slot: &'a mut SeaScratch) -> Self {
+        let scratch = std::mem::take(slot);
+        Self { slot, scratch }
+    }
+}
+
+impl Drop for LocalSeaScratch<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        *self.slot = std::mem::take(&mut self.scratch);
+    }
+}
+
 /// RAII restore guard for [`EncodeFixedSlicesForked`]: moves the worker bs
-/// scratch buffers, slice bank 0, MB grid, and mutable picture planes out of
-/// `sWelsEncCtx` before the fork and restores them unconditionally on return or
-/// panic unwind.
+/// scratch buffers, SEA scratch buffers, slice bank 0, MB grid, and mutable
+/// picture planes out of `sWelsEncCtx` before the fork and restores them
+/// unconditionally on return or panic unwind.
 struct FixedForkGuard<'ctx> {
     pCtx: &'ctx mut sWelsEncCtx,
     bs_bufs: [Vec<u8>; MAX_THREADS_NUM],
     bs_count: usize,
+    sea_scratches: [SeaScratch; MAX_THREADS_NUM],
+    sea_count: usize,
     bank: Vec<SSlice>,
     mb_data: MbArray<SMB>,
     pics: TakenFramePics,
@@ -886,15 +857,21 @@ struct FixedForkGuard<'ctx> {
 
 impl<'ctx> FixedForkGuard<'ctx> {
     fn take(pCtx: &'ctx mut sWelsEncCtx, width: usize) -> Self {
+        let sea_count = width.min(MAX_THREADS_NUM);
         let mut bs_bufs: [Vec<u8>; MAX_THREADS_NUM] = std::array::from_fn(|_| Vec::new());
         let mut bs_count = 0usize;
         if let Some(pSmt) = pCtx.pSliceThreading.as_deref_mut() {
-            bs_count = width.min(MAX_THREADS_NUM);
+            bs_count = sea_count;
             for (k, slot) in bs_bufs[..bs_count].iter_mut().enumerate() {
                 let buf = std::mem::take(&mut pSmt.pThreadBsBuffer[k]);
                 debug_assert!(!buf.is_empty(), "job slot {k} has no buffer behind it");
                 *slot = buf;
             }
+        }
+        let mut sea_scratches: [SeaScratch; MAX_THREADS_NUM] =
+            std::array::from_fn(|_| SeaScratch::default());
+        for (k, slot) in sea_scratches[..sea_count].iter_mut().enumerate() {
+            *slot = std::mem::take(&mut pCtx.sSeaScratch[k]);
         }
         let (bank, mb_data) = {
             let pCurDq = current_layer_expect_mut(pCtx);
@@ -908,6 +885,8 @@ impl<'ctx> FixedForkGuard<'ctx> {
             pCtx,
             bs_bufs,
             bs_count,
+            sea_scratches,
+            sea_count,
             bank,
             mb_data,
             pics,
@@ -918,6 +897,9 @@ impl<'ctx> FixedForkGuard<'ctx> {
 impl Drop for FixedForkGuard<'_> {
     fn drop(&mut self) {
         self.pics.restore_mut(self.pCtx);
+        for (k, slot) in self.sea_scratches[..self.sea_count].iter_mut().enumerate() {
+            self.pCtx.sSeaScratch[k] = std::mem::take(slot);
+        }
         if let Some(pSmt) = self.pCtx.pSliceThreading.as_deref_mut() {
             for (k, slot) in self.bs_bufs[..self.bs_count].iter_mut().enumerate() {
                 pSmt.pThreadBsBuffer[k] = std::mem::take(slot);
@@ -930,14 +912,15 @@ impl Drop for FixedForkGuard<'_> {
 }
 
 /// RAII restore guard for [`EncodeSizeLimitedSlicesForked`]: moves the worker
-/// bs scratch buffers, CABAC restore buffers, per-partition slice banks, MB
-/// grid, and mutable picture planes out of `sWelsEncCtx` and restores them
-/// unconditionally on return or panic unwind.
+/// bs scratch buffers, CABAC restore buffers, SEA scratch buffers, per-partition
+/// slice banks, MB grid, and mutable picture planes out of `sWelsEncCtx` and
+/// restores them unconditionally on return or panic unwind.
 struct SizeLimitedForkGuard<'ctx> {
     pCtx: &'ctx mut sWelsEncCtx,
     width: usize,
     bs_bufs: [Vec<u8>; MAX_THREADS_NUM],
     dyn_bufs: [Vec<u8>; MAX_THREADS_NUM],
+    sea_scratches: [SeaScratch; MAX_THREADS_NUM],
     banks: [SSliceBufferInfo; MAX_THREADS_NUM],
     mb_data: MbArray<SMB>,
     pics: TakenFramePics,
@@ -958,6 +941,11 @@ impl<'ctx> SizeLimitedForkGuard<'ctx> {
         for (k, slot) in dyn_bufs[..width].iter_mut().enumerate() {
             *slot = std::mem::take(&mut pCtx.pDynamicBsBuffer[k]);
         }
+        let mut sea_scratches: [SeaScratch; MAX_THREADS_NUM] =
+            std::array::from_fn(|_| SeaScratch::default());
+        for (k, slot) in sea_scratches[..width].iter_mut().enumerate() {
+            *slot = std::mem::take(&mut pCtx.sSeaScratch[k]);
+        }
         let mut banks: [SSliceBufferInfo; MAX_THREADS_NUM] =
             std::array::from_fn(|_| SSliceBufferInfo::default());
         let mb_data = {
@@ -973,6 +961,7 @@ impl<'ctx> SizeLimitedForkGuard<'ctx> {
             width,
             bs_bufs,
             dyn_bufs,
+            sea_scratches,
             banks,
             mb_data,
             pics,
@@ -983,6 +972,9 @@ impl<'ctx> SizeLimitedForkGuard<'ctx> {
 impl Drop for SizeLimitedForkGuard<'_> {
     fn drop(&mut self) {
         self.pics.restore_mut(self.pCtx);
+        for (k, slot) in self.sea_scratches[..self.width].iter_mut().enumerate() {
+            self.pCtx.sSeaScratch[k] = std::mem::take(slot);
+        }
         if let Some(pSmt) = self.pCtx.pSliceThreading.as_deref_mut() {
             for (k, slot) in self.bs_bufs[..self.width].iter_mut().enumerate() {
                 pSmt.pThreadBsBuffer[k] = std::mem::take(slot);
@@ -1045,6 +1037,7 @@ fn EncodeOneSliceInJob(
     iBsSlot: i32,
     bRecordsTime: bool,
     pSlotBuf: &mut [u8],
+    pSeaScratch: &mut SeaScratch,
     pSlices: &mut [SSlice],
     // This worker's macroblock windows, one per slice it codes, indexed exactly
     // as `pSlices` is.
@@ -1098,17 +1091,19 @@ fn EncodeOneSliceInJob(
         // `None` restore scratch: the fixed loops never use it. `None`
         // next-slice too — the fixed modes never hit the dynamic boundary, so
         // `AddSliceBoundary` never fires here.
-        let mut iReturn = WelsCodeOneSlice(
-            pCtx,
-            pSlice,
-            eNalType as i32,
-            &mut *pSliceBsBuf,
-            &mut pCtxOutBs,
-            &mut mb_run,
-            bands,
-            None,
-            None,
-        );
+        let mut iReturn = with_sea_scratch(pSeaScratch, pSlice, |pSlice| {
+            WelsCodeOneSlice(
+                pCtx,
+                pSlice,
+                eNalType as i32,
+                &mut *pSliceBsBuf,
+                &mut pCtxOutBs,
+                &mut mb_run,
+                bands,
+                None,
+                None,
+            )
+        });
         if ENC_RETURN_SUCCESS != iReturn {
             return iReturn;
         }
@@ -1486,6 +1481,7 @@ pub fn EncodeFixedSlicesForked(pCtx: &mut sWelsEncCtx, kiSliceCount: i32) -> i32
         let FixedForkGuard {
             pCtx,
             bs_bufs,
+            sea_scratches,
             bank,
             mb_data,
             pics,
@@ -1574,9 +1570,10 @@ pub fn EncodeFixedSlicesForked(pCtx: &mut sWelsEncCtx, kiSliceCount: i32) -> i32
                 let mut mb_rest: &mut [Option<crate::safe::mb_grid::MbWindow<'_, SMB>>] =
                     &mut *pAllMbWindows;
                 let mut mb_cursor = 0usize;
-                for (k, ((((&plan, buf), slices), bands), job_slot)) in wave_plans
+                for (k, (((((&plan, buf), sea_scratch), slices), bands), job_slot)) in wave_plans
                     .iter()
                     .zip(bs_bufs[..w_count].iter_mut())
+                    .zip(sea_scratches[..w_count].iter_mut())
                     .zip(vPerWorker[..w_count].iter_mut())
                     .zip(vBands[..w_count].iter_mut())
                     .zip(jobs[..w_count].iter_mut())
@@ -1597,6 +1594,7 @@ pub fn EncodeFixedSlicesForked(pCtx: &mut sWelsEncCtx, kiSliceCount: i32) -> i32
                     *job_slot = Some(FixedSliceJob {
                         pCtx,
                         pBsBuf: buf.as_mut_slice(),
+                        pSeaScratch: sea_scratch,
                         pSlices: std::mem::take(slices),
                         pMbs: w_mbs,
                         bands: std::mem::replace(bands, SlicePicBands::empty()),
@@ -1614,6 +1612,7 @@ pub fn EncodeFixedSlicesForked(pCtx: &mut sWelsEncCtx, kiSliceCount: i32) -> i32
                         let Some(job) = slot.as_mut() else {
                             return;
                         };
+                        let mut sea_scratch = LocalSeaScratch::take(job.pSeaScratch);
                         let mut iWorkerErr = ENC_RETURN_SUCCESS;
                         let mut iSliceIdx = job.iFirstSlice;
                         while iSliceIdx < job.iSliceEnd {
@@ -1629,6 +1628,7 @@ pub fn EncodeFixedSlicesForked(pCtx: &mut sWelsEncCtx, kiSliceCount: i32) -> i32
                                 job.iBsSlot,
                                 job.bRecordsTime,
                                 job.pBsBuf,
+                                &mut sea_scratch.scratch,
                                 job.pSlices,
                                 job.pMbs,
                                 &mut job.bands,
@@ -1846,6 +1846,7 @@ fn EncodeOnePartitionSizeLimited(
     // an exclusive borrow, and every resolve is an index. Restored after the
     // join.
     pBank: &mut SSliceBufferInfo,
+    pSeaScratch: &mut SeaScratch,
 ) -> i32 {
     // ---- InitTask (base), minus the slot claim
     let eNalType = pCtx.eNalType;
@@ -1941,17 +1942,19 @@ fn EncodeOnePartitionSizeLimited(
             debug_assert_eq!(iLocalSliceIdx, pSlice.iSliceIdx);
             // The forward slot is the split's other half; `iCodedSliceNum + 1`
             // is the split point by construction.
-            let mut iRet = WelsCodeOneSlice(
-                pCtx,
-                pSlice,
-                eNalType as i32,
-                &mut *pSliceBsBuf,
-                &mut pCtxOutBs,
-                &mut mb_window,
-                bands,
-                pRestoreBuf.as_deref_mut(),
-                pNextSlice,
-            );
+            let mut iRet = with_sea_scratch(pSeaScratch, pSlice, |pSlice| {
+                WelsCodeOneSlice(
+                    pCtx,
+                    pSlice,
+                    eNalType as i32,
+                    &mut *pSliceBsBuf,
+                    &mut pCtxOutBs,
+                    &mut mb_window,
+                    bands,
+                    pRestoreBuf.as_deref_mut(),
+                    pNextSlice,
+                )
+            });
             if ENC_RETURN_SUCCESS != iRet {
                 return iRet;
             }
@@ -2063,6 +2066,7 @@ pub fn EncodeSizeLimitedSlicesForked(pCtx: &mut sWelsEncCtx, kiPartitionCnt: i32
             pCtx,
             bs_bufs,
             dyn_bufs,
+            sea_scratches,
             banks,
             mb_data,
             pics,
@@ -2125,8 +2129,10 @@ pub fn EncodeSizeLimitedSlicesForked(pCtx: &mut sWelsEncCtx, kiPartitionCnt: i32
 
             let mut jobs: [Option<SizeLimitedJob<'_>>; MAX_THREADS_NUM] =
                 std::array::from_fn(|_| None);
-            for (k, (((((buf, mb), bands), dynbuf), bank), job_slot)) in bs_bufs[..iWidthU]
+            for (k, ((((((buf, sea_scratch), mb), bands), dynbuf), bank), job_slot)) in bs_bufs
+                [..iWidthU]
                 .iter_mut()
+                .zip(sea_scratches[..iWidthU].iter_mut())
                 .zip(vMbPerWorker[..iWidthU].iter_mut())
                 .zip(vBands[..iWidthU].iter_mut())
                 .zip(dyn_bufs[..iWidthU].iter_mut())
@@ -2148,6 +2154,7 @@ pub fn EncodeSizeLimitedSlicesForked(pCtx: &mut sWelsEncCtx, kiPartitionCnt: i32
                 *job_slot = Some(SizeLimitedJob {
                     pCtx,
                     pBsBuf: buf.as_mut_slice(),
+                    pSeaScratch: sea_scratch,
                     pMb: mb.take(),
                     bands: std::mem::replace(bands, SlicePicBands::empty()),
                     pDynBsBuf: dynbuf,
@@ -2163,6 +2170,7 @@ pub fn EncodeSizeLimitedSlicesForked(pCtx: &mut sWelsEncCtx, kiPartitionCnt: i32
                     let Some(job) = slot.as_mut() else {
                         return;
                     };
+                    let mut sea_scratch = LocalSeaScratch::take(job.pSeaScratch);
                     job.iResult = EncodeOnePartitionSizeLimited(
                         job.pCtx,
                         job.iPartitionIdx,
@@ -2172,6 +2180,7 @@ pub fn EncodeSizeLimitedSlicesForked(pCtx: &mut sWelsEncCtx, kiPartitionCnt: i32
                         &mut job.bands,
                         job.pDynBsBuf.take(),
                         job.pBank,
+                        &mut sea_scratch.scratch,
                     );
                 });
                 if !all_ok {
@@ -2484,9 +2493,7 @@ mod tests {
     /// other assertion passes while the encoder runs single-slice,
     /// single-threaded.
     ///
-    /// Ignored under Miri: 192 macroblocks x 4 frames x 4 threads.
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn load_balancing_completes_frames_with_sane_slice_counts() {
         use crate::api::codec_api::test_driver::{EncoderProbeOptions, drive_encoder_over};
 
@@ -2554,7 +2561,7 @@ mod tests {
             let smt = ctx.pSliceThreading.as_deref().expect("mt resource built");
             assert_eq!(smt.uiThreadBsBufferNum, threads as usize);
             assert_eq!(smt.pool.workers(), threads as usize - 1);
-            ReleaseMtResource(&mut ctx);
+            ctx.pSliceThreading = None;
             assert!(ctx.pSliceThreading.is_none());
         }
     }
@@ -2613,6 +2620,10 @@ mod tests {
             .pSliceBuffer
             .len();
         let mb_len = current_layer_expect(&ctx).sMbDataP.as_slice().len();
+        ctx.sSeaScratch[0].reserve_for_test(256);
+        ctx.sSeaScratch[1].reserve_for_test(512);
+        let sea0_cap = ctx.sSeaScratch[0].capacity();
+        let sea1_cap = ctx.sSeaScratch[1].capacity();
         assert!(bs0_len > 0 && bs1_len > 0 && bank0_len > 0 && mb_len > 0);
 
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2628,6 +2639,8 @@ mod tests {
             ctx.pSliceThreading.as_deref().unwrap().pThreadBsBuffer[1].len(),
             bs1_len
         );
+        assert_eq!(ctx.sSeaScratch[0].capacity(), sea0_cap);
+        assert_eq!(ctx.sSeaScratch[1].capacity(), sea1_cap);
         assert_eq!(
             current_layer_expect(&ctx).sSliceBufferInfo[0]
                 .pSliceBuffer
@@ -2657,6 +2670,10 @@ mod tests {
             .pSliceBuffer
             .len();
         let mb_len = current_layer_expect(&ctx).sMbDataP.as_slice().len();
+        ctx.sSeaScratch[0].reserve_for_test(256);
+        ctx.sSeaScratch[1].reserve_for_test(512);
+        let sea0_cap = ctx.sSeaScratch[0].capacity();
+        let sea1_cap = ctx.sSeaScratch[1].capacity();
         assert!(bs0_len > 0 && dyn0_len > 0 && dyn1_len > 0 && bank0_len > 0 && bank1_len > 0);
 
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2670,6 +2687,8 @@ mod tests {
         );
         assert_eq!(ctx.pDynamicBsBuffer[0].len(), dyn0_len);
         assert_eq!(ctx.pDynamicBsBuffer[1].len(), dyn1_len);
+        assert_eq!(ctx.sSeaScratch[0].capacity(), sea0_cap);
+        assert_eq!(ctx.sSeaScratch[1].capacity(), sea1_cap);
         assert_eq!(
             current_layer_expect(&ctx).sSliceBufferInfo[0]
                 .pSliceBuffer
@@ -2692,6 +2711,19 @@ mod tests {
                 .is_empty()
         );
         WelsUninitEncoderExt(Some(ctx));
+
+        // 3. LocalSeaScratch unwind restoration.
+        let mut slot = SeaScratch::default();
+        slot.reserve_for_test(256);
+        let init_cap = slot.capacity();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut local = LocalSeaScratch::take(&mut slot);
+            assert_eq!(local.scratch.capacity(), init_cap);
+            local.scratch.reserve_for_test(1024);
+            panic!("simulated worker panic");
+        }));
+        assert!(res.is_err());
+        assert!(slot.capacity() >= 1024);
     }
 
     /// `InitTask` failures (`SetSliceBoundaryInfo` / missing slice slot) propagate as
@@ -2713,6 +2745,7 @@ mod tests {
 
         // Direct `EncodeOneSliceInJob` with empty `pSlices` fails.
         let mut bs_buf = vec![0u8; 256];
+        let mut sea_scratch = SeaScratch::default();
         let mut bands = SlicePicBands::empty();
         assert_eq!(
             EncodeOneSliceInJob(
@@ -2721,6 +2754,7 @@ mod tests {
                 0,
                 false,
                 &mut bs_buf,
+                &mut sea_scratch,
                 &mut [],
                 &mut [],
                 &mut bands,
@@ -2744,6 +2778,7 @@ mod tests {
                 &mut bands,
                 None,
                 &mut empty_bank,
+                &mut sea_scratch,
             ),
             ENC_RETURN_UNEXPECTED
         );
@@ -2765,10 +2800,11 @@ mod tests {
                 &mut bands,
                 None,
                 &mut one_slot_bank,
+                &mut sea_scratch,
             ),
             ENC_RETURN_UNEXPECTED
         );
 
-        ReleaseMtResource(&mut ctx);
+        ctx.pSliceThreading = None;
     }
 }

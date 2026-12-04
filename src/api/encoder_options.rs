@@ -146,12 +146,6 @@ impl CWelsH264SVCEncoder {
         if sConfig.ParamBaseTranscode(sEncodingParam) != 0 {
             return cmInitParaError;
         }
-        let iTargetWidth = sConfig.iPicWidth;
-        let iTargetHeight = sConfig.iPicHeight;
-        if self.m_iMaxPicWidth != iTargetWidth || self.m_iMaxPicHeight != iTargetHeight {
-            self.m_iMaxPicWidth = iTargetWidth;
-            self.m_iMaxPicHeight = iTargetHeight;
-        }
         if sConfig.DetermineTemporalSettings() != 0 {
             return cmInitParaError;
         }
@@ -193,12 +187,6 @@ impl CWelsH264SVCEncoder {
         }
         if sConfig.DetermineTemporalSettings() != 0 {
             return cmInitParaError;
-        }
-        let iTargetWidth = sConfig.iPicWidth;
-        let iTargetHeight = sConfig.iPicHeight;
-        if self.m_iMaxPicWidth != iTargetWidth || self.m_iMaxPicHeight != iTargetHeight {
-            self.m_iMaxPicWidth = iTargetWidth;
-            self.m_iMaxPicHeight = iTargetHeight;
         }
         if WelsEncoderParamAdjust(&mut self.m_pEncContext, &mut sConfig) != 0 {
             return cmInitParaError;

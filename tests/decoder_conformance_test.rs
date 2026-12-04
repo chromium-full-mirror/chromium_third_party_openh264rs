@@ -17,14 +17,14 @@ pub(crate) fn test_sha1_hasher_sanity() {
 #[test]
 pub(crate) fn test_decoder_capability_query() {
     let dec_cap = Decoder::capability();
-    assert_eq!(dec_cap.iProfileIdc, 66);
-    assert_eq!(dec_cap.iProfileIop, 0xE0);
-    assert_eq!(dec_cap.iLevelIdc, 32);
-    assert_eq!(dec_cap.iMaxMbps, 216000);
-    assert_eq!(dec_cap.iMaxFs, 5120);
-    assert_eq!(dec_cap.iMaxCpb, 20000);
-    assert_eq!(dec_cap.iMaxDpb, 20480);
-    assert_eq!(dec_cap.iMaxBr, 20000);
+    assert_eq!(dec_cap.iProfileIdc, 100);
+    assert_eq!(dec_cap.iProfileIop, 0x08);
+    assert_eq!(dec_cap.iLevelIdc, 52);
+    assert_eq!(dec_cap.iMaxMbps, 2_073_600);
+    assert_eq!(dec_cap.iMaxFs, 36_864);
+    assert_eq!(dec_cap.iMaxCpb, 300_000);
+    assert_eq!(dec_cap.iMaxDpb, 184_320);
+    assert_eq!(dec_cap.iMaxBr, 300_000);
     assert!(!dec_cap.bRedPicCap);
 }
 

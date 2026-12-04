@@ -42,9 +42,7 @@ use crate::safe::mvd_cost::MvdCostCursor;
 
 // Sub-pixel refinement buffer geometry constants
 pub const ME_REFINE_BUF_STRIDE: i32 = 32;
-pub const ME_REFINE_BUF_WIDTH_BLK4: i32 = 8;
 pub const ME_REFINE_BUF_WIDTH_BLK8: i32 = 16;
-pub const ME_REFINE_BUF_STRIDE_BLK4: i32 = 160;
 pub const ME_REFINE_BUF_STRIDE_BLK8: i32 = 320;
 
 // Half-pixel search offsets
@@ -62,15 +60,6 @@ pub const ME_QUAR_PIXEL_TOP: i32 = 4; // ( 0, -1) in 1/4-pel units
 pub const ME_QUAR_PIXEL_BOTTOM: i32 = 5; // ( 0,  1) in 1/4-pel units
 
 pub const NO_BEST_FRAC_PIX: i32 = 1; // REFINE_ME_NO_BEST_HALF_PIXEL + ME_NO_BEST_QUAR_PIXEL
-
-// Video Analysis Assessment (VAA) texture signatures
-pub const MBVAASIGN_FLAT: u8 = 15;
-pub const MBVAASIGN_HOR1: u8 = 3;
-pub const MBVAASIGN_HOR2: u8 = 12;
-pub const MBVAASIGN_VER1: u8 = 5;
-pub const MBVAASIGN_VER2: u8 = 10;
-pub const MBVAASIGN_CMPX1: u8 = 6;
-pub const MBVAASIGN_CMPX2: u8 = 9;
 
 // Internal VAA thresholds
 pub const INTRA_VARIANCE_SAD_THRESHOLD: i32 = 150;
@@ -108,7 +97,6 @@ pub const MB_WIDTH_LUMA: i32 = 16;
 // `wels_common_defs.h:275-283`.
 pub const MB_TYPE_INTRA4x4: u32 = 0x00000001;
 pub const MB_TYPE_INTRA16x16: u32 = 0x00000002;
-pub const MB_TYPE_INTRA8x8: u32 = 0x00000004;
 pub const MB_TYPE_16x16: u32 = 0x00000008;
 pub const MB_TYPE_16x8: u32 = 0x00000010;
 pub const MB_TYPE_8x16: u32 = 0x00000020;
@@ -117,15 +105,11 @@ pub const MB_TYPE_8x8_REF0: u32 = 0x00000080;
 pub const MB_TYPE_SKIP: u32 = 0x00000100;
 
 // Global Lookup Tables
-pub use crate::common::common_tables::{
-    g_kiMapModeI16x16, g_kiMapModeIntraChroma, g_kiQpCostTable,
-};
+pub use crate::common::common_tables::{g_kiMapModeIntraChroma, g_kiQpCostTable};
 
 pub use crate::common::wels_common_defs::g_kuiGolombUELength as G_KUI_GOLOMB_UE_LENGTH;
 
 // Data Structures
-
-pub use crate::encoder::svc_motion_estimate::SadPredISatdUnit;
 
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
@@ -298,13 +282,7 @@ impl<'a> MbCursors<'a> {
         }
     }
 
-    /// The three reference cursors of the macroblock at `(mb_x, mb_y)`.
-    #[inline(always)]
-    pub fn at(sc: &MdSliceCtx<'a>, mb_x: i32, mb_y: i32) -> Self {
-        Self::from_ref_pic(sc.ref_pic(), mb_x, mb_y)
-    }
-
-    /// [`at`](Self::at) directly from the reference picture.
+    /// The three reference cursors of the macroblock at `(mb_x, mb_y)` directly from the reference picture.
     #[inline(always)]
     pub fn from_ref_pic(ref_pic: &'a SPicture, mb_x: i32, mb_y: i32) -> Self {
         let (lx, ly) = ((mb_x as isize) << 4, (mb_y as isize) << 4);
@@ -569,6 +547,7 @@ fn quar_candidate(
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+#[allow(clippy::upper_case_acronyms)]
 pub struct SMB {
     pub uiMbType: u32,
     pub uiSubMbType: [u8; 4],
@@ -635,6 +614,7 @@ impl Default for SMB {
 #[derive(Debug)]
 pub struct SMbCache {
     pub sMvComponents: SMVComponentUnit,
+    #[allow(dead_code)]
     pub _pad_after_sMvComponents: [u8; 14],
     pub iNonZeroCoeffCount: [i8; 48],
     pub iIntraPredMode: [i8; 48],
@@ -643,14 +623,7 @@ pub struct SMbCache {
     pub sCoeffLevel: [i16; MB_COEFF_LIST_SIZE],
     pub sSkipMb: [u8; 384],
     /// Two 256-byte halves — the I16x16 prediction ping-pong — plus 16 bytes of
-    /// headroom.
-    ///
-    /// `WelsMdI16x16` scores a candidate in the upper half with
-    /// `WelsSampleSad16x16_c`, whose last 8x8 sub-block starts at +392 and reads
-    /// through byte 511, in bounds; the kernel then bumps its row pointer past the
-    /// final row, forming `base + 520` without dereferencing it.
-    /// The extra 16 bytes are one luma row at the ping-pong's stride of 16, enough to
-    /// keep that arithmetic in bounds; they are never read or written.
+    /// trailing padding (matching upstream's 16-byte alignment headroom).
     pub sMemPredMb: [u8; 2 * 256 + 16],
     pub sMemPredBlk4: [u8; 2 * 16],
     pub sBufferInterPredMe: [u8; 4 * 640],
@@ -750,7 +723,6 @@ pub type PFillInterNeighborCacheFunc = fn(
     pVaaBgMbFlag: &[i8],
     kpMbSkipSad: MbSlice<'_, i32>,
 );
-pub type PGetVarianceFromIntraVaaFunc = fn(cEnc: &PlaneCursor<'_>) -> i32;
 // The four SADs arrive as the `[i32; 4]` `SVAACalcResult::pSad8x8` stores per
 // macroblock.
 pub type PGetMbSignFromInterVaaFunc = fn(kpSad8x8: &[i32; 4]) -> u8;
@@ -1263,7 +1235,6 @@ pub fn AnalysisVaaInfoIntra_c(cEnc: &PlaneCursor<'_>) -> i32 {
 }
 
 pub extern "C" fn InitIntraAnalysisVaaInfo(pFuncList: &mut SWelsFuncPtrList, _kuiCpuFlag: u32) {
-    pFuncList.pfGetVarianceFromIntraVaa = AnalysisVaaInfoIntra_c;
     pFuncList.pfGetMbSignFromInterVaa = MdInterAnalysisVaaInfo_c;
     pFuncList.pfUpdateMbMv = UpdateMbMv_c;
 }
@@ -1941,7 +1912,24 @@ pub fn PredictSadSkip(
     }
 }
 
-// WELS_CPU_* flags: one definition, in `common/cpu_core.rs`.
-pub use crate::common::cpu_core::{WELS_CPU_SSE2, WELS_CPU_SSE41, WELS_CPU_SSSE3};
 use crate::common::wels_common_defs::EWelsSliceType;
 use crate::safe::mb_grid::MbSplit;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{align_of, offset_of};
+
+    #[test]
+    fn smb_cache_simd_scratch_buffers_are_16_byte_aligned() {
+        assert_eq!(align_of::<SMbCache>(), 16);
+        assert_eq!(offset_of!(SMbCache, iNonZeroCoeffCount), 160);
+        assert_eq!(offset_of!(SMbCache, iNonZeroCoeffCount) % 16, 0);
+        assert_eq!(offset_of!(SMbCache, iIntraPredMode) % 16, 0);
+        assert_eq!(offset_of!(SMbCache, sCoeffLevel) % 16, 0);
+        assert_eq!(offset_of!(SMbCache, sSkipMb) % 16, 0);
+        assert_eq!(offset_of!(SMbCache, sMemPredMb) % 16, 0);
+        assert_eq!(offset_of!(SMbCache, sMemPredBlk4) % 16, 0);
+        assert_eq!(offset_of!(SMbCache, sBufferInterPredMe) % 16, 0);
+    }
+}

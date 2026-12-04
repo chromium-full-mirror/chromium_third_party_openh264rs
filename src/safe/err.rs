@@ -9,7 +9,7 @@
 //! A transparent newtype over the C++ `int32_t` error codes, so call sites can keep a
 //! `Result` shape. The codes themselves are reused, never redefined.
 
-use crate::decoder::{bit_stream, dec_golomb};
+use crate::decoder::error_code;
 
 /// A decoder error code, exactly as the C++ returns it.
 ///
@@ -21,11 +21,11 @@ pub struct ErrInfo(pub i32);
 
 impl ErrInfo {
     /// `ERR_INFO_INVALID_ACCESS` — a cursor was initialised outside its buffer.
-    pub const INVALID_ACCESS: Self = Self(bit_stream::ERR_INFO_INVALID_ACCESS);
+    pub const INVALID_ACCESS: Self = Self(error_code::ERR_INFO_INVALID_ACCESS);
     /// `ERR_INFO_READ_OVERFLOW` — the read cursor ran past the end of the RBSP.
-    pub const READ_OVERFLOW: Self = Self(bit_stream::ERR_INFO_READ_OVERFLOW);
+    pub const READ_OVERFLOW: Self = Self(error_code::ERR_INFO_READ_OVERFLOW);
     /// `ERR_INFO_READ_LEADING_ZERO` — an Exp-Golomb prefix of 32+ zero bits.
-    pub const READ_LEADING_ZERO: Self = Self(dec_golomb::ERR_INFO_READ_LEADING_ZERO);
+    pub const READ_LEADING_ZERO: Self = Self(error_code::ERR_INFO_READ_LEADING_ZERO);
 
     /// The raw `int32_t` code.
     #[inline]
@@ -46,21 +46,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn codes_agree_with_the_duplicate_definitions() {
-        // `decoder/bit_stream.rs` and `decoder/dec_golomb.rs` each declare their own
-        // copy of these constants; this is the tripwire for the two drifting apart.
-        assert_eq!(
-            bit_stream::ERR_INFO_INVALID_ACCESS,
-            dec_golomb::ERR_INFO_INVALID_ACCESS
-        );
-        assert_eq!(
-            bit_stream::ERR_INFO_READ_OVERFLOW,
-            dec_golomb::ERR_INFO_READ_OVERFLOW
-        );
-        assert_eq!(bit_stream::ERR_NONE, dec_golomb::ERR_NONE);
-    }
-
-    #[test]
     fn codes_match_the_cpp_error_code_h_values() {
         // codec/decoder/core/inc/error_code.h: ERR_INFO_COMMON_BASE = 1.
         assert_eq!(ErrInfo::INVALID_ACCESS.code(), 2);
@@ -72,7 +57,7 @@ mod tests {
     fn converts_to_the_raw_code() {
         let e = ErrInfo::READ_OVERFLOW;
         let raw: i32 = e.into();
-        assert_eq!(raw, bit_stream::ERR_INFO_READ_OVERFLOW);
+        assert_eq!(raw, error_code::ERR_INFO_READ_OVERFLOW);
         assert_eq!(e.code(), raw);
     }
 }

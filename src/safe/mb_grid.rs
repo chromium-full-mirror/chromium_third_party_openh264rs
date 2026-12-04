@@ -43,6 +43,7 @@ impl MbDims {
 
     /// The grid covering a picture of `width` × `height` pixels, rounding partial
     /// macroblocks up — `(kiPicWidth + 15) >> 4`, as `alloc_picture` does.
+    #[cfg(test)]
     pub fn from_pixels(width: usize, height: usize) -> Self {
         Self::new((width + 15) >> 4, (height + 15) >> 4)
     }
@@ -63,95 +64,6 @@ impl MbDims {
     #[inline]
     pub fn count(&self) -> usize {
         self.mb_width * self.mb_height
-    }
-
-    /// Raster address of the macroblock at `(x, y)` — the C++ `iMbXy`.
-    ///
-    /// # Panics
-    /// If `(x, y)` is outside the grid.
-    #[inline]
-    pub fn mb_xy(&self, x: usize, y: usize) -> usize {
-        assert!(
-            x < self.mb_width && y < self.mb_height,
-            "macroblock ({x}, {y}) outside a {}x{} grid",
-            self.mb_width,
-            self.mb_height
-        );
-        y * self.mb_width + x
-    }
-
-    /// Grid coordinates of raster address `mb_xy` — the inverse of
-    /// [`mb_xy`](Self::mb_xy).
-    ///
-    /// # Panics
-    /// If `mb_xy` is outside the grid.
-    #[inline]
-    pub fn xy_of(&self, mb_xy: usize) -> (usize, usize) {
-        assert!(
-            mb_xy < self.count(),
-            "macroblock {mb_xy} outside a grid of {}",
-            self.count()
-        );
-        (mb_xy % self.mb_width, mb_xy / self.mb_width)
-    }
-
-    /// The macroblock to the left, if the grid has one.
-    ///
-    /// Mirrors `if (iCurX != 0) iLeftXy = iCurXy - 1;`.
-    #[inline]
-    pub fn left(&self, mb_xy: usize) -> Option<usize> {
-        assert!(
-            mb_xy < self.count(),
-            "MbDims::left: mb_xy {} out of range {}",
-            mb_xy,
-            self.count()
-        );
-        (mb_xy % self.mb_width != 0).then(|| mb_xy - 1)
-    }
-
-    /// The macroblock above, if the grid has one.
-    ///
-    /// Mirrors `if (iCurY != 0) iTopXy = iCurXy - iMbWidth;`.
-    #[inline]
-    pub fn top(&self, mb_xy: usize) -> Option<usize> {
-        assert!(
-            mb_xy < self.count(),
-            "MbDims::top: mb_xy {} out of range {}",
-            mb_xy,
-            self.count()
-        );
-        (mb_xy >= self.mb_width).then(|| mb_xy - self.mb_width)
-    }
-
-    /// The macroblock above-left, if the grid has one.
-    ///
-    /// Mirrors the nested guard: the C++ only computes
-    /// `iLeftTopXy = iTopXy - 1` inside `if (iCurY != 0)`, so both edges matter.
-    #[inline]
-    pub fn top_left(&self, mb_xy: usize) -> Option<usize> {
-        assert!(
-            mb_xy < self.count(),
-            "MbDims::top_left: mb_xy {} out of range {}",
-            mb_xy,
-            self.count()
-        );
-        (mb_xy >= self.mb_width && mb_xy % self.mb_width != 0).then(|| mb_xy - self.mb_width - 1)
-    }
-
-    /// The macroblock above-right, if the grid has one.
-    ///
-    /// Mirrors `if (iCurX != iMbWidth - 1) iRightTopXy = iTopXy + 1;`,
-    /// likewise nested inside the `iCurY != 0` guard.
-    #[inline]
-    pub fn top_right(&self, mb_xy: usize) -> Option<usize> {
-        assert!(
-            mb_xy < self.count(),
-            "MbDims::top_right: mb_xy {} out of range {}",
-            mb_xy,
-            self.count()
-        );
-        (mb_xy >= self.mb_width && mb_xy % self.mb_width + 1 != self.mb_width)
-            .then(|| mb_xy - self.mb_width + 1)
     }
 }
 
@@ -197,36 +109,6 @@ impl<T> MbArray<T> {
         }
     }
 
-    /// The array's root as a raw pointer.
-    ///
-    /// Encoder callers take `*mut SMB` and walk backwards out of the macroblock they are
-    /// handed (`pCurMb.offset(-1)` for the left neighbour, `.offset(-iMbStride)` for the
-    /// one above), so the pointer must carry the whole array's provenance. This is the
-    /// `Vec`'s own stored pointer; one taken through `as_mut_slice()[xy..]` would carry
-    /// the tail's provenance alone.
-    ///
-    /// Repeated calls are safe to interleave: `Vec::as_mut_ptr` reads the pointer the
-    /// allocation already holds rather than reborrowing the buffer, so a second call
-    /// does not invalidate the first one's result.
-    pub fn as_mut_ptr(&mut self) -> *mut T {
-        self.data.as_mut_ptr()
-    }
-
-    /// Adopts `data` as the per-macroblock array of `dims`.
-    ///
-    /// # Panics
-    /// If `data.len() != dims.count()`.
-    pub fn from_vec(data: Vec<T>, dims: MbDims) -> Self {
-        assert_eq!(
-            data.len(),
-            dims.count(),
-            "per-macroblock array of {} for a grid of {}",
-            data.len(),
-            dims.count()
-        );
-        Self { data, dims }
-    }
-
     /// The grid this array is addressed by.
     #[inline]
     pub fn dims(&self) -> MbDims {
@@ -265,38 +147,6 @@ impl<T> MbArray<T> {
             Some(v) => v,
             None => check_failed(mb_xy, len, dims),
         }
-    }
-
-    /// The entry at grid coordinates `(x, y)`.
-    #[inline(always)]
-    #[track_caller]
-    pub fn at(&self, x: usize, y: usize) -> &T {
-        let mb_xy = self.dims.mb_xy(x, y);
-        self.get(mb_xy)
-    }
-
-    /// The left neighbour's entry, if the grid has one.
-    #[inline]
-    pub fn left(&self, mb_xy: usize) -> Option<&T> {
-        self.dims.left(mb_xy).map(|xy| &self.data[xy])
-    }
-
-    /// The above neighbour's entry, if the grid has one.
-    #[inline]
-    pub fn top(&self, mb_xy: usize) -> Option<&T> {
-        self.dims.top(mb_xy).map(|xy| &self.data[xy])
-    }
-
-    /// The above-left neighbour's entry, if the grid has one.
-    #[inline]
-    pub fn top_left(&self, mb_xy: usize) -> Option<&T> {
-        self.dims.top_left(mb_xy).map(|xy| &self.data[xy])
-    }
-
-    /// The above-right neighbour's entry, if the grid has one.
-    #[inline]
-    pub fn top_right(&self, mb_xy: usize) -> Option<&T> {
-        self.dims.top_right(mb_xy).map(|xy| &self.data[xy])
     }
 }
 
@@ -356,12 +206,6 @@ impl<'a, T> MbWindow<'a, T> {
     pub fn whole(arr: &'a mut MbArray<T>, cur: usize) -> Self {
         let stride = arr.dims().mb_width();
         Self::new(arr.as_mut_slice(), 0, stride, cur)
-    }
-
-    /// Raster address of the current macroblock.
-    #[inline(always)]
-    pub fn cur_xy(&self) -> usize {
-        self.cur
     }
 
     /// Macroblocks per row.
@@ -462,34 +306,6 @@ impl<'a, T> MbWindow<'a, T> {
             self.stride
         );
         let i = self.rel(self.cur - self.stride, "top");
-        &self.mbs[i]
-    }
-
-    /// The record above-left. See [`left`](Self::left) for the contract.
-    #[inline(always)]
-    #[track_caller]
-    pub fn top_left(&self) -> &T {
-        assert!(
-            self.cur >= self.stride && self.cur % self.stride != 0,
-            "top-left of mb {} at a grid edge (stride {})",
-            self.cur,
-            self.stride
-        );
-        let i = self.rel(self.cur - self.stride - 1, "top-left");
-        &self.mbs[i]
-    }
-
-    /// The record above-right. See [`left`](Self::left) for the contract.
-    #[inline(always)]
-    #[track_caller]
-    pub fn top_right(&self) -> &T {
-        assert!(
-            self.cur >= self.stride && (self.cur + 1) % self.stride != 0,
-            "top-right of mb {} at a grid edge (stride {})",
-            self.cur,
-            self.stride
-        );
-        let i = self.rel(self.cur - self.stride + 1, "top-right");
         &self.mbs[i]
     }
 
@@ -630,26 +446,10 @@ impl<'a, T: Copy> MbSlice<'a, T> {
         Self { data, base }
     }
 
-    /// An empty slice covering no macroblocks.
-    #[inline(always)]
-    pub const fn empty() -> Self {
-        Self { data: &[], base: 0 }
-    }
-
     /// Entry at global raster address `mb_xy`.
     #[inline(always)]
     pub fn get(&self, mb_xy: usize) -> T {
         self.data[mb_xy - self.base]
-    }
-
-    #[inline(always)]
-    pub fn len(&self) -> usize {
-        self.data.len()
-    }
-
-    #[inline(always)]
-    pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
     }
 }
 
@@ -668,12 +468,6 @@ pub const LIST_COUNT: usize = 2;
 #[derive(Clone, Debug)]
 pub struct MbGrid {
     dims: MbDims,
-    /// `pMbType`.
-    pub mb_type: MbArray<u32>,
-    /// `pMv[LIST_A]` — one 4x4-block motion vector field per list.
-    pub mv: [MbArray<[[i16; 2]; 16]>; LIST_COUNT],
-    /// `pRefIndex[LIST_A]`.
-    pub ref_index: [MbArray<[i8; 16]>; LIST_COUNT],
     /// `pDirect`.
     pub direct: MbArray<[i8; 16]>,
     /// `pNoSubMbPartSizeLessThan8x8Flag`.
@@ -707,8 +501,6 @@ pub struct MbGrid {
     /// `pSliceIdc` — the slice a macroblock belongs to; initialized to sentinel `-1` at slice start,
     /// which is why it is `i32` and not an index.
     pub slice_idc: MbArray<i32>,
-    /// `pResidualPredFlag`.
-    pub residual_pred_flag: MbArray<i8>,
     /// `pMbCorrectlyDecodedFlag`.
     pub mb_correctly_decoded_flag: MbArray<bool>,
     /// `pMbRefConcealedFlag`.
@@ -720,12 +512,6 @@ impl MbGrid {
     pub fn new(dims: MbDims) -> Self {
         Self {
             dims,
-            mb_type: MbArray::new(dims, 0),
-            mv: [
-                MbArray::new(dims, [[0; 2]; 16]),
-                MbArray::new(dims, [[0; 2]; 16]),
-            ],
-            ref_index: [MbArray::new(dims, [0; 16]), MbArray::new(dims, [0; 16])],
             direct: MbArray::new(dims, [0; 16]),
             no_sub_mb_part_size_less_than8x8_flag: MbArray::new(dims, false),
             transform_size8x8_flag: MbArray::new(dims, false),
@@ -745,7 +531,6 @@ impl MbGrid {
             cbp: MbArray::new(dims, 0),
             sub_mb_type: MbArray::new(dims, [0; 4]),
             slice_idc: MbArray::new(dims, 0),
-            residual_pred_flag: MbArray::new(dims, 0),
             mb_correctly_decoded_flag: MbArray::new(dims, false),
             mb_ref_concealed_flag: MbArray::new(dims, false),
         }
@@ -794,19 +579,20 @@ mod mb_window_tests {
     /// A 4x3 grid whose records are their own raster addresses.
     fn grid() -> MbArray<usize> {
         let dims = MbDims::new(4, 3);
-        MbArray::from_vec((0..dims.count()).collect(), dims)
+        let mut a = MbArray::new(dims, 0);
+        for (i, slot) in a.as_mut_slice().iter_mut().enumerate() {
+            *slot = i;
+        }
+        a
     }
 
     #[test]
     fn a_whole_window_answers_every_neighbour_the_grid_has() {
         let mut a = grid();
-        let mut w = MbWindow::whole(&mut a, 6); // row 1, col 2: all four present
-        assert_eq!(
-            (*w.cur(), *w.left(), *w.top(), *w.top_left(), *w.top_right()),
-            (6, 5, 2, 1, 3)
-        );
+        let mut w = MbWindow::whole(&mut a, 6); // row 1, col 2
+        assert_eq!((*w.cur(), *w.left(), *w.top()), (6, 5, 2));
         w.set_cur(9);
-        assert_eq!((*w.cur(), *w.top_right()), (9, 6));
+        assert_eq!(*w.cur(), 9);
         *w.cur_mut() = 99;
         assert_eq!(*w.at(9), 99);
         *w.at_mut(9) = 9;
@@ -897,19 +683,11 @@ mod mb_window_tests {
         let mut a = grid();
         MbWindow::new(&mut a.as_mut_slice()[5..9], 5, 4, 6).set_cur(9);
     }
-
-    #[test]
-    #[should_panic(expected = "top-right of mb 7 at a grid edge (stride 4)")]
-    fn top_right_at_the_right_edge_names_the_question() {
-        let mut a = grid();
-        let _ = MbWindow::whole(&mut a, 7).top_right();
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::safe::prng::Prng;
 
     #[test]
     fn from_pixels_rounds_partial_macroblocks_up() {
@@ -920,147 +698,9 @@ mod tests {
     }
 
     #[test]
-    fn mb_xy_and_xy_of_are_inverses() {
-        let d = MbDims::new(11, 9);
-        for y in 0..9 {
-            for x in 0..11 {
-                let xy = d.mb_xy(x, y);
-                assert_eq!(d.xy_of(xy), (x, y));
-            }
-        }
-        assert_eq!(d.mb_xy(0, 0), 0);
-        assert_eq!(d.mb_xy(10, 8), 98);
-        assert_eq!(d.count(), 99);
-    }
-
-    #[test]
-    fn corner_macroblocks_have_the_neighbours_the_c_computes() {
-        let d = MbDims::new(4, 3);
-        // top-left corner: nothing above or left
-        assert_eq!(d.left(0), None);
-        assert_eq!(d.top(0), None);
-        assert_eq!(d.top_left(0), None);
-        assert_eq!(d.top_right(0), None, "top row has no row above at all");
-        // top-right corner
-        assert_eq!(d.left(3), Some(2));
-        assert_eq!(d.top(3), None);
-        // bottom-left corner
-        assert_eq!(d.left(8), None);
-        assert_eq!(d.top(8), Some(4));
-        assert_eq!(d.top_left(8), None);
-        assert_eq!(d.top_right(8), Some(5));
-        // bottom-right corner: no macroblock above-right
-        assert_eq!(d.left(11), Some(10));
-        assert_eq!(d.top(11), Some(7));
-        assert_eq!(d.top_left(11), Some(6));
-        assert_eq!(d.top_right(11), None);
-        // interior
-        assert_eq!(d.left(5), Some(4));
-        assert_eq!(d.top(5), Some(1));
-        assert_eq!(d.top_left(5), Some(0));
-        assert_eq!(d.top_right(5), Some(2));
-    }
-
-    #[test]
-    fn degenerate_grids_behave() {
-        let row = MbDims::new(5, 1);
-        for xy in 0..5 {
-            assert_eq!(row.top(xy), None);
-            assert_eq!(row.top_left(xy), None);
-            assert_eq!(row.top_right(xy), None);
-        }
-        assert_eq!(row.left(0), None);
-        assert_eq!(row.left(4), Some(3));
-
-        let col = MbDims::new(1, 5);
-        for xy in 0..5 {
-            assert_eq!(col.left(xy), None);
-            assert_eq!(col.top_left(xy), None);
-            assert_eq!(col.top_right(xy), None, "single column has no right");
-        }
-        assert_eq!(col.top(0), None);
-        assert_eq!(col.top(4), Some(3));
-
-        let one = MbDims::new(1, 1);
-        assert_eq!(
-            (one.left(0), one.top(0), one.top_left(0), one.top_right(0)),
-            (None, None, None, None)
-        );
-    }
-
-    #[test]
-    fn neighbours_match_hand_computed_coordinates_over_random_grids() {
-        let mut rng = Prng::new(0xB1A5_1234);
-        for _ in 0..64 {
-            let (w, h) = (rng.below(9) as usize + 1, rng.below(9) as usize + 1);
-            let d = MbDims::new(w, h);
-            for xy in 0..d.count() {
-                let (x, y) = (xy % w, xy / w);
-                let want = |cond: bool, v: isize| cond.then_some(v as usize);
-                assert_eq!(
-                    d.left(xy),
-                    want(x > 0, xy as isize - 1),
-                    "left of {xy} in {w}x{h}"
-                );
-                assert_eq!(
-                    d.top(xy),
-                    want(y > 0, xy as isize - w as isize),
-                    "top of {xy} in {w}x{h}"
-                );
-                assert_eq!(
-                    d.top_left(xy),
-                    want(x > 0 && y > 0, xy as isize - w as isize - 1),
-                    "top_left of {xy} in {w}x{h}"
-                );
-                assert_eq!(
-                    d.top_right(xy),
-                    want(y > 0 && x + 1 < w, xy as isize - w as isize + 1),
-                    "top_right of {xy} in {w}x{h}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    #[should_panic(expected = "outside a 4x3 grid")]
-    fn mb_xy_rejects_a_coordinate_off_the_grid() {
-        MbDims::new(4, 3).mb_xy(4, 0);
-    }
-
-    #[test]
     #[should_panic(expected = "empty macroblock grid")]
     fn a_zero_dimension_grid_is_rejected() {
         MbDims::new(0, 3);
-    }
-
-    #[test]
-    fn array_reads_a_neighbour_while_writing_the_current_macroblock() {
-        let dims = MbDims::new(4, 3);
-        let mut a = MbArray::new(dims, 0u32);
-        for xy in 0..dims.count() {
-            // Read left/top, write current.
-            let left = a.left(xy).copied().unwrap_or(0);
-            let top = a.top(xy).copied().unwrap_or(0);
-            *a.get_mut(xy) = left + top + 1;
-        }
-        assert_eq!(a.as_slice()[0], 1);
-        assert_eq!(*a.at(1, 0), 2);
-        assert_eq!(*a.at(0, 1), 2);
-        assert_eq!(*a.at(1, 1), 2 + 2 + 1);
-    }
-
-    #[test]
-    fn from_vec_checks_the_length() {
-        let dims = MbDims::new(2, 2);
-        let a = MbArray::from_vec(vec![1u8, 2, 3, 4], dims);
-        assert_eq!(a.as_slice(), &[1, 2, 3, 4]);
-        assert_eq!(a.dims(), dims);
-    }
-
-    #[test]
-    #[should_panic(expected = "for a grid of 4")]
-    fn from_vec_rejects_a_mismatched_length() {
-        MbArray::from_vec(vec![1u8, 2, 3], MbDims::new(2, 2));
     }
 
     // -----------------------------------------------------------------------
@@ -1074,7 +714,6 @@ mod tests {
         let g = MbGrid::new(dims);
         assert_eq!(g.dims(), dims);
         let n = dims.count();
-        assert_eq!(g.mb_type.as_slice().len(), n);
         assert_eq!(g.slice_idc.as_slice().len(), n);
         assert_eq!(g.direct.as_slice().len(), n);
         assert_eq!(g.no_sub_mb_part_size_less_than8x8_flag.as_slice().len(), n);
@@ -1090,14 +729,11 @@ mod tests {
         assert_eq!(g.chroma_pred_mode.as_slice().len(), n);
         assert_eq!(g.cbp.as_slice().len(), n);
         assert_eq!(g.sub_mb_type.as_slice().len(), n);
-        assert_eq!(g.residual_pred_flag.as_slice().len(), n);
         assert_eq!(g.mb_correctly_decoded_flag.as_slice().len(), n);
         assert_eq!(g.mb_ref_concealed_flag.as_slice().len(), n);
         for l in 0..LIST_COUNT {
-            assert_eq!(g.mv[l].as_slice().len(), n);
             assert_eq!(g.mvd[l].as_slice().len(), n);
-            assert_eq!(g.ref_index[l].as_slice().len(), n);
-            assert_eq!(g.mv[l].dims(), dims);
+            assert_eq!(g.mvd[l].dims(), dims);
         }
     }
 
@@ -1113,7 +749,7 @@ mod tests {
                 .all(|mb| mb.iter().all(|&c| c == 0))
         );
         assert!(
-            g.mv[0]
+            g.mvd[0]
                 .as_slice()
                 .iter()
                 .all(|mb| mb.iter().all(|v| v == &[0, 0]))
@@ -1151,16 +787,14 @@ mod tests {
         }
         for xy in 0..dims.count() {
             let cbp = *g.cbp.get(xy);
-            let left = g.luma_qp.left(xy).copied().unwrap_or(26);
+            let left = if xy % dims.mb_width() != 0 {
+                *g.luma_qp.get(xy - 1)
+            } else {
+                26
+            };
             *g.luma_qp.get_mut(xy) = left + cbp;
         }
         assert_eq!(*g.luma_qp.get(0), 26);
         assert_eq!(*g.luma_qp.get(1), 26 + 1);
-    }
-
-    #[test]
-    #[should_panic(expected = "outside a 4x3 grid")]
-    fn a_grid_array_rejects_a_coordinate_off_the_grid() {
-        MbGrid::new(MbDims::new(4, 3)).nzc.at(4, 0);
     }
 }

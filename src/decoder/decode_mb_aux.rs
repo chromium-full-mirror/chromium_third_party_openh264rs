@@ -42,15 +42,12 @@ pub use crate::common::macros::WelsClip1;
 
 use crate::safe::plane::PlaneCursorMut;
 
-pub use crate::decoder::decode_slice::g_kuiScan8;
 /// The kernel set the dispatch sites below call: `simd::x86_64` or `simd::aarch64` by
 /// default, `simd::scalar` under `--features scalar` or on a target with neither.
 use crate::simd::kernels;
 
 /// 4x4 inverse integer DCT of `rs`, added to the prediction block at `pred` and
-/// saturated to `[0, 255]` in place.
-///
-/// C++: `IdctResAddPred_c`, `codec/decoder/core/src/decode_mb_aux.cpp`.
+/// saturated to `[0, 255]` in place, dispatched via [`kernels::dct::idct_res_add_pred`].
 ///
 /// `rs` is read, never written. The horizontal pass truncates its output to `i16`;
 /// sums can exceed that range, so the truncation is observable.
@@ -58,8 +55,10 @@ pub fn idct_res_add_pred(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 16]) {
     kernels::dct::idct_res_add_pred(pred, rs)
 }
 
-/// Scalar reference body of [`idct_res_add_pred`], never dispatched; used by the
-/// SIMD parity tests.
+/// Scalar reference body of 4x4 inverse integer DCT (`IdctResAddPred_c`,
+/// `codec/decoder/core/src/decode_mb_aux.cpp`). Installed as the `cpu_flag == 0`
+/// fallback and used under `--features scalar`, portable targets, SIMD parity tests,
+/// and `kernel_bench`.
 pub fn idct_res_add_pred_c(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 16]) {
     let mut src = [0i16; 16];
 
@@ -218,32 +217,6 @@ pub fn idct_four_res_add_pred(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64], nzc
                 idct_res_add_pred(&mut pred.reborrow(dx, dy), block);
             }
         }
-    }
-}
-
-/// Precomputes the 24-element byte-offset table from a macroblock's top-left
-/// corner to each of its 4x4 sub-blocks: 16 luma, then the 4 chroma offsets stored
-/// twice (Cb at 16..20, Cr at 20..24, identical because the two planes share a
-/// geometry).
-///
-/// C++: `GetI4LumaIChromaAddrTable`, `codec/decoder/core/src/decode_mb_aux.cpp`.
-pub fn i4_luma_ichroma_addr_table(block_offset: &mut [i32; 24], stride_y: i32, stride_uv: i32) {
-    let scan0 = g_kuiScan8[0] as u32;
-
-    for i in 0..16 {
-        let a = g_kuiScan8[i] as u32 - scan0;
-        let x = (a & 0x07) as i32;
-        let y = (a >> 3) as i32;
-        block_offset[i] = (x + stride_y * y) << 2;
-    }
-
-    for i in 0..4 {
-        let a = g_kuiScan8[i] as u32 - scan0;
-        let x = (a & 0x07) as i32;
-        let y = (a >> 3) as i32;
-        let offset = (x + stride_uv * y) << 2;
-        block_offset[16 + i] = offset;
-        block_offset[20 + i] = offset;
     }
 }
 

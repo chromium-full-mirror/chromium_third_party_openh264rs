@@ -18,9 +18,6 @@ pub mod cpp_dlopen;
 pub mod frame_gen;
 pub mod sha1;
 
-/// The library's deterministic PRNG, so a seed printed by a unit test replays here.
-#[path = "../../src/safe/prng.rs"]
-pub mod prng;
 #[allow(unused_imports)]
 pub use conformance::{
     DecodeStreamResult, decode_access_units, decode_access_units_no_delay, decode_bytes_per_nal,

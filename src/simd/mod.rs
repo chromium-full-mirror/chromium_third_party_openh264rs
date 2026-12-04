@@ -6,25 +6,26 @@
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 
 #[cfg(target_arch = "x86_64")]
+#[cfg_attr(feature = "scalar", allow(dead_code))]
 pub mod x86_64;
 
-/// The NEON kernels. Compiled out under Miri, which cannot interpret them; that build
-/// uses the scalar forwards.
-#[cfg(all(target_arch = "aarch64", not(miri)))]
+/// The NEON kernels.
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(feature = "scalar", allow(dead_code))]
 pub mod aarch64;
 
 /// The scalar forwards, compiled only where they are what [`kernels`] names.
 #[cfg(any(
     feature = "scalar",
-    not(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri))))
+    not(any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 pub mod scalar;
 
-#[cfg(all(target_arch = "aarch64", not(miri), not(feature = "scalar")))]
+#[cfg(all(target_arch = "aarch64", not(feature = "scalar")))]
 pub use aarch64 as kernels;
 #[cfg(any(
     feature = "scalar",
-    not(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri))))
+    not(any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 pub use scalar as kernels;
 /// The kernel set, and the whole of the dispatch. Every direct call site and every
@@ -38,10 +39,10 @@ pub use scalar as kernels;
 ///
 /// | build | resolves to | what runs |
 /// |---|---|---|
-/// | x86_64, default | [`x86_64`] | `core::arch` SSE2, SSSE3, and AVX2 intrinsics |
-/// | aarch64, default | [`aarch64`] | `core::arch` NEON intrinsics |
-/// | `--features scalar` | [`scalar`] | forwards to the scalar body |
-/// | no kernels for this target, or Miri on aarch64 | [`scalar`] | likewise |
+/// | x86_64, default | `x86_64` | `core::arch` SSE2, SSSE3, and AVX2 intrinsics |
+/// | aarch64, default | `aarch64` | `core::arch` NEON intrinsics |
+/// | `--features scalar` | `scalar` | forwards to the scalar body |
+/// | no kernels for this target | `scalar` | likewise |
 ///
 /// Dispatch sites carry no `#[cfg]` and no branch.
 ///
@@ -135,11 +136,10 @@ fn arch_cpu_features() -> u32 {
 /// `WELS_CPU_AVX2` stays clear: no `_avx2` entry point is a different kernel on this
 /// target, and there is no wider register file to pick one for.
 ///
-/// The word is `0` under `--features scalar`, and under Miri, where the NEON module is
-/// compiled out and `kernels` is the scalar set.
+/// The word is `0` under `--features scalar`.
 #[cfg(target_arch = "aarch64")]
 fn arch_cpu_features() -> u32 {
-    if cfg!(any(feature = "scalar", miri)) {
+    if cfg!(feature = "scalar") {
         return 0;
     }
     WELS_CPU_SSE2 | WELS_CPU_NEON
@@ -357,10 +357,8 @@ pub mod tokens {
         #[inline]
         pub(crate) fn into_plane_sad_fn<K: super::Avx2PlaneSadKernel>(
             self,
-        ) -> fn(
-            &crate::safe::plane::PlaneCursor<'_>,
-            &crate::safe::plane::PlaneCursor<'_>,
-        ) -> i32 {
+        ) -> fn(&crate::safe::plane::PlaneCursor<'_>, &crate::safe::plane::PlaneCursor<'_>) -> i32
+        {
             fn call<K: super::Avx2PlaneSadKernel>(
                 a: &crate::safe::plane::PlaneCursor<'_>,
                 b: &crate::safe::plane::PlaneCursor<'_>,
@@ -403,7 +401,7 @@ pub mod tokens {
 /// capability token (`NeonToken`, `Sse2Token`, `Ssse3Token`, or `Avx2Token`) into a
 /// safe outer function + a `#[target_feature]` inner function where SIMD intrinsics are
 /// safe. Compile-time type checking rejects missing or mismatched capability tokens.
-#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri))))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 macro_rules! simd_entry {
     (@id $kw:ident $id:ident) => { $id };
     (@id $id:ident) => { $id };
@@ -434,7 +432,7 @@ macro_rules! simd_entry {
         }
     )+};
 }
-#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri))))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) use simd_entry;
 
 /// Stateless two-cursor AVX2 SAD kernel that can be reified into a higher-ranked
@@ -448,6 +446,9 @@ pub(crate) trait Avx2PlaneSadKernel {
         token: tokens::Avx2Token,
     ) -> i32;
 }
+
+#[cfg(test)]
+mod kernels_differential_tests;
 
 #[cfg(test)]
 mod tests {
@@ -526,7 +527,6 @@ mod tests {
     /// claim that the site executes (a reference inside a disabled `#[cfg]` still
     /// counts) or that a slot holds the right kernel.
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn every_kernel_is_named_by_a_dispatch_site() {
         // Reached means "named through the alias", not "this token appears": a kernel
         // shares its name with the scalar body it replaces, so a bare-token search
@@ -593,7 +593,6 @@ mod tests {
     /// would resolve differently per build and a dispatch site would compile on one
     /// target and not another.
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn the_kernel_sets_expose_the_same_entry_points() {
         let sets: Vec<(&str, BTreeSet<String>)> = ["x86_64", "aarch64", "scalar"]
             .iter()

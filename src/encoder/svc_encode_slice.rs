@@ -57,11 +57,7 @@ use std::sync::atomic::{AtomicI32, AtomicU16, Ordering};
 
 pub use crate::encoder::encoder_context::EWelsSliceType;
 
-pub const P_SLICE: i32 = 0;
-pub const B_SLICE: i32 = 1;
 pub const I_SLICE: i32 = 2;
-pub const SP_SLICE: i32 = 3;
-pub const SI_SLICE: i32 = 4;
 
 pub const LEFT_MB_POS: u8 = 0x01;
 pub const TOP_MB_POS: u8 = 0x02;
@@ -71,8 +67,6 @@ pub const TOPLEFT_MB_POS: u8 = 0x08;
 /// `rc.h:77` says 2; `UpdateQpForOverflow` is the only user.
 pub use crate::encoder::rc::DELTA_QP;
 pub const MB_COEFF_LIST_SIZE: usize = 384;
-pub const MB_BLOCK4x4_NUM: usize = 16;
-pub const MB_LUMA_CHROMA_BLOCK4x4_NUM: usize = 24;
 // wels_const.h:69 says 4.
 pub use crate::encoder::encoder_context::MAX_DEPENDENCY_LAYER;
 pub use crate::encoder::encoder_context::MAX_THREADS_NUM;
@@ -83,17 +77,11 @@ pub const AVER_MARGIN_BYTES: u32 = 100;
 
 pub const ENC_RETURN_SUCCESS: i32 = 0;
 pub const ENC_RETURN_MEMALLOCERR: i32 = 0x01;
-pub const ENC_RETURN_UNSUPPORTED_PARA: i32 = 0x02;
 pub const ENC_RETURN_UNEXPECTED: i32 = 0x04;
-pub const ENC_RETURN_CORRECTED: i32 = 0x08;
 pub const ENC_RETURN_INVALIDINPUT: i32 = 0x10;
-pub const ENC_RETURN_MEMOVERFLOWFOUND: i32 = 0x20;
 pub const ENC_RETURN_VLCOVERFLOWFOUND: i32 = 0x40;
-pub const ENC_RETURN_KNOWN_ISSUE: i32 = 0x80;
 
 // `wels_common_defs.h:275-285`.
-pub const MB_TYPE_INTRA4x4: u32 = 0x00000001;
-pub const MB_TYPE_INTRA16x16: u32 = 0x00000002;
 pub const MB_TYPE_16x16: u32 = 0x00000008;
 pub const MB_TYPE_16x8: u32 = 0x00000010;
 pub const MB_TYPE_8x16: u32 = 0x00000020;
@@ -102,9 +90,6 @@ pub const MB_TYPE_SKIP: u32 = 0x00000100;
 pub const MB_TYPE_INTRA_BL: u32 = 0x00000400;
 
 pub use crate::common::common_tables::{g_kiQpCostTable, g_kuiChromaQpTable};
-
-// `g_kuiGolombUELength` is a common-layer table (`common_tables.cpp:886`).
-pub use crate::common::wels_common_defs::g_kuiGolombUELength;
 
 #[inline]
 pub fn CLIP3_QP_0_51(x: i32) -> usize {
@@ -144,15 +129,6 @@ pub fn IS_I_BL(mb_type: u32) -> bool {
     (mb_type & MB_TYPE_INTRA_BL) != 0
 }
 
-#[inline]
-pub fn WELS_CEILLOG2(v: u32) -> i32 {
-    if v <= 1 {
-        0
-    } else {
-        32 - (v - 1).leading_zeros() as i32
-    }
-}
-
 // ============================================================================
 // Core Macroblock, Cache, and Slice Data Structures
 // ============================================================================
@@ -171,11 +147,8 @@ pub struct SSliceHeader {
     pub uiDisableDeblockingFilterIdc: u8,
     pub iSliceAlphaC0Offset: i8,
     pub iSliceBetaOffset: i8,
-    pub iSpsId: i32,
-    pub iPpsId: i32,
     pub uiIdrPicId: u16,
     pub bNumRefIdxActiveOverrideFlag: bool,
-    pub uiPadding1Bytes: u8,
     pub sRefMarking: SRefPicMarking,
     pub sRefReordering: SRefPicListReorderSyntax,
 }
@@ -185,22 +158,12 @@ pub struct SSliceHeader {
 pub struct SSliceHeaderExt {
     pub sSliceHeader: SSliceHeader,
     pub uiNumMbsInSlice: u32,
-    pub bStoreRefBasePicFlag: bool,
-    pub bConstrainedIntraResamplingFlag: bool,
-    pub bSliceSkipFlag: bool,
-    pub bAdaptiveBaseModeFlag: bool,
-    pub bDefaultBaseModeFlag: bool,
-    pub bAdaptiveMotionPredFlag: bool,
-    pub bDefaultMotionPredFlag: bool,
-    pub bAdaptiveResidualPredFlag: bool,
-    pub bDefaultResidualPredFlag: bool,
-    pub bTcoeffLevelPredFlag: bool,
-    pub uiDisableInterLayerDeblockingFilterIdc: u8,
 }
 
 pub use crate::common::wels_common_defs::EWelsNalUnitType;
 use crate::encoder::paraset_strategy::CWelsParametersetIdStrategyObj;
 pub use crate::encoder::set_mb_syn_cabac::SCabacCtx;
+use crate::encoder::svc_motion_estimate::SeaScratch;
 pub use crate::encoder::svc_set_mb_syn_cavlc::MAX_MACROBLOCK_SIZE_IN_BYTE_x2;
 pub use crate::safe::bits::BsWriter;
 use crate::safe::mb_grid::MbArray;
@@ -232,6 +195,9 @@ pub struct SSlice {
     pub uiSliceConsumeTime: u32,
     pub iSliceComplexRatio: i32,
     pub sSlicingOverRc: SRCSlicing,
+    /// Temporary lease of the active worker's reusable SEA scratch buffer during
+    /// `WelsCodeOneSlice` (see [`with_sea_scratch`]); empty (`Vec::new()`) on idle slices.
+    pub sSeaScratch: SeaScratch,
 }
 
 impl SSlice {
@@ -267,8 +233,32 @@ impl SSlice {
             uiSliceConsumeTime: 0,
             iSliceComplexRatio: 0,
             sSlicingOverRc: SRCSlicing::default(),
+            sSeaScratch: SeaScratch::default(),
         }
     }
+}
+
+/// Temporarily swaps a worker's reusable [`SeaScratch`] into `slice` for the duration of
+/// `f`, restoring it unconditionally on return or panic unwind so one contiguous buffer
+/// stays hot across slices without allocating per [`SSlice`].
+#[inline]
+pub fn with_sea_scratch<R>(
+    slot: &mut SeaScratch,
+    slice: &mut SSlice,
+    f: impl FnOnce(&mut SSlice) -> R,
+) -> R {
+    struct RestoreGuard<'a> {
+        slot: &'a mut SeaScratch,
+        slice: &'a mut SSlice,
+    }
+    impl Drop for RestoreGuard<'_> {
+        fn drop(&mut self) {
+            std::mem::swap(self.slot, &mut self.slice.sSeaScratch);
+        }
+    }
+    std::mem::swap(slot, &mut slice.sSeaScratch);
+    let guard = RestoreGuard { slot, slice };
+    f(guard.slice)
 }
 
 impl Default for SSlice {
@@ -362,8 +352,6 @@ impl Default for SLayerInfo {
         }
     }
 }
-
-pub use crate::encoder::encoder_context::SRefList;
 
 /// A layer's position in `sWelsEncCtx::ppDqLayerList`.
 ///
@@ -484,14 +472,14 @@ pub fn current_layer_expect_mut(pCtx: &mut sWelsEncCtx) -> &mut SDqLayer {
     }
     #[cold]
     #[inline(never)]
-    fn alloc_layer(idx: LayerIdx) -> Box<SDqLayer> {
-        Box::new(SDqLayer::new(idx))
+    fn alloc_layer() -> Box<SDqLayer> {
+        Box::new(SDqLayer::new())
     }
     let idx = pCtx.iCurDqLayer.unwrap_or(LayerIdx(0));
     if pCtx.ppDqLayerList.len() <= idx.get() {
         grow_layers(&mut pCtx.ppDqLayerList, idx.get() + 1);
     }
-    pCtx.ppDqLayerList[idx.get()].get_or_insert_with(|| alloc_layer(idx))
+    pCtx.ppDqLayerList[idx.get()].get_or_insert_with(alloc_layer)
 }
 
 /// Make `kIdx` the current layer — the only writer of `sWelsEncCtx::iCurDqLayer`.
@@ -543,6 +531,7 @@ pub fn ctx_sps_ref(pCtx: &sWelsEncCtx) -> Option<&SWelsSPS> {
 }
 
 /// The context's active PPS as a shared reference.
+#[cfg(test)]
 #[inline]
 pub fn ctx_pps_ref(pCtx: &sWelsEncCtx) -> Option<&SWelsPPS> {
     pCtx.pps_array().get(pCtx.iPps?.get())
@@ -593,44 +582,11 @@ pub fn layer_ref_pic<'a>(pCtx: &'a sWelsEncCtx, pLayer: &SDqLayer) -> Option<&'a
     Some(pCtx.ref_list(did)?.pic(id))
 }
 
-/// [`layer_ref_pic`] for the motion-search and mode-decision bodies, which run only
-/// on an inter macroblock, where a reference picture is bound by construction.
-///
-/// The returned borrow is the context's, not the layer's.
-///
-/// As with [`layer_ref_pic`], the result must not be held across a call that
-/// resolves another handle in the same pool.
-#[inline(always)]
-pub fn layer_ref_pic_expect<'a>(pCtx: &'a sWelsEncCtx, pLayer: &SDqLayer) -> &'a SPicture {
-    #[cold]
-    #[inline(never)]
-    fn default_pic<'a>() -> &'a SPicture {
-        static DEFAULT_PIC: std::sync::OnceLock<SPicture> = std::sync::OnceLock::new();
-        DEFAULT_PIC.get_or_init(|| *SPicture::new(0, 0, false))
-    }
-    layer_ref_pic(pCtx, pLayer).unwrap_or_else(default_pic)
-}
-
-/// The reference picture's screen-content feature storage. `None` where no reference
-/// is bound, or there is no list.
-///
-/// Named by the layer's stamped reference list, so it is the current frame's only
-/// while the layer is stamped for the frame in progress.
-#[inline]
-pub fn layer_ref_feature_storage<'a>(
-    pCtx: &'a sWelsEncCtx,
-    pLayer: &SDqLayer,
-) -> Option<&'a SScreenBlockFeatureStorage> {
-    layer_ref_pic(pCtx, pLayer)?
-        .pScreenBlockFeatureStorage
-        .as_deref()
-}
-
 /// Temporarily moves out the mutable pixel planes and per-MB side arrays of the
 /// current layer's reconstruction picture (`pDecPic`), source picture (`pEncPic`), and
 /// optional distinct VAA current picture (`vaa.pCurPic`), so they can be safely carved
 /// into disjoint MB-row [`SlicePicBands`] while `&sWelsEncCtx` is borrowed shared across
-/// worker threads. Restored by [`restore`](Self::restore).
+/// worker threads. Restored by [`restore_mut`](Self::restore_mut).
 pub struct TakenFramePics {
     did: usize,
     id_dec: Option<RecPicId>,
@@ -659,7 +615,7 @@ impl TakenFramePics {
     }
 
     /// Takes the mutable pixel planes and per-MB side arrays for the current layer out of
-    /// `pCtx`. Must be paired with [`restore`](Self::restore) on every exit path.
+    /// `pCtx`. Must be paired with [`restore_mut`](Self::restore_mut) on every exit path.
     pub fn take(pCtx: &mut sWelsEncCtx) -> Self {
         let Some(pCurLayer) = current_layer_ref(pCtx) else {
             return Self::empty();
@@ -830,11 +786,6 @@ impl TakenFramePics {
             .collect()
     }
 
-    /// Restores every taken plane and side array back into `pCtx`.
-    pub fn restore(mut self, pCtx: &mut sWelsEncCtx) {
-        self.restore_mut(pCtx);
-    }
-
     /// Restores every taken plane and side array back into `pCtx`, leaving `self` empty.
     /// Safe to call from a `Drop` guard.
     pub fn restore_mut(&mut self, pCtx: &mut sWelsEncCtx) {
@@ -855,9 +806,6 @@ impl TakenFramePics {
 }
 
 pub struct SDqLayer {
-    /// This layer's own position in `ppDqLayerList`, stamped at construction.
-    pub iDqIdx: LayerIdx,
-
     pub sLayerInfo: SLayerInfo,
     /// The banks live in their own allocation: the layer holds one pointer, which
     /// the fork only ever reads, and every bank write lands in the boxed allocation,
@@ -883,9 +831,6 @@ pub struct SDqLayer {
     pub iLoopFilterDisableIdc: u8,
     pub iLoopFilterAlphaC0Offset: i8,
     pub iLoopFilterBetaOffset: i8,
-    pub uiDisableInterLayerDeblockingFilterIdc: u8,
-    pub iInterLayerSliceAlphaC0Offset: i8,
-    pub iInterLayerSliceBetaOffset: i8,
     pub bDeblockingParallelFlag: bool,
 
     /// `SDqLayer::pFeatureSearchPreparation` — `svc_enc_frame.h:126`.
@@ -932,9 +877,8 @@ pub struct SDqLayer {
 }
 
 impl SDqLayer {
-    pub fn new(idx: LayerIdx) -> Self {
+    pub fn new() -> Self {
         Self {
-            iDqIdx: idx,
             // `InitDqLayers` fills the whole of this from the parameter sets before
             // the first frame.
             sLayerInfo: SLayerInfo::default(),
@@ -964,9 +908,6 @@ impl SDqLayer {
             iLoopFilterDisableIdc: 0,
             iLoopFilterAlphaC0Offset: 0,
             iLoopFilterBetaOffset: 0,
-            uiDisableInterLayerDeblockingFilterIdc: 0,
-            iInterLayerSliceAlphaC0Offset: 0,
-            iInterLayerSliceBetaOffset: 0,
             bDeblockingParallelFlag: false,
             // Picture slots, aimed per frame; `None` is "no picture bound".
             pFeatureSearchPreparation: None,
@@ -998,43 +939,33 @@ impl SDqLayer {
 }
 
 impl Default for SDqLayer {
-    /// The layer at index 0, for the single-layer test fixtures.
     fn default() -> Self {
-        Self::new(LayerIdx(0))
+        Self::new()
     }
 }
 
 pub use crate::encoder::nal_encap::SWelsNalRaw;
 
-pub use crate::encoder::encoder_context::{SWelsFuncPtrList, SWelsRcFunc};
+pub use crate::encoder::encoder_context::SWelsFuncPtrList;
 
 pub use crate::encoder::rc::SWelsSvcRc;
-pub use crate::encoder::wels_encoder_ext::SSpatialLayerInternal;
 
-pub use crate::encoder::encoder_context::SDCTCoeff;
-pub use crate::encoder::encoder_context::SMVComponentUnit;
 pub use crate::encoder::encoder_context::SMVUnitXY;
-pub use crate::encoder::encoder_context::SPicData;
 pub use crate::encoder::encoder_context::sWelsEncCtx;
 pub use crate::encoder::md::SMB;
 pub use crate::encoder::md::SMbCache;
 pub use crate::encoder::md::SWelsMD;
 use crate::encoder::md::{best_pred_intra_chroma_off, mem_pred_chroma_off};
-pub use crate::encoder::nal_encap::SNalUnitHeader;
 pub use crate::encoder::nal_encap::SNalUnitHeaderExt;
 pub use crate::encoder::nal_encap::SWelsSliceBs;
-pub use crate::encoder::param_svc::SSpsSvcExt;
 pub use crate::encoder::param_svc::SSubsetSps;
 pub use crate::encoder::param_svc::SWelsPPS;
 pub use crate::encoder::param_svc::SWelsSPS;
 pub use crate::encoder::param_svc::{PpsId, SpsId, SubsetSpsId};
 pub use crate::encoder::rc::SRCSlicing;
-pub use crate::encoder::ref_list_mgr_svc::SMmcoRef;
 pub use crate::encoder::ref_list_mgr_svc::SRefPicListReorderSyntax;
 pub use crate::encoder::ref_list_mgr_svc::SRefPicMarking;
-pub use crate::encoder::ref_list_mgr_svc::SReorderingSyntax;
 pub use crate::encoder::slice_multi_threading::SSliceCtx;
-pub use crate::encoder::slice_multi_threading::SSliceThreading;
 
 // Function pointer dispatch table types
 //
@@ -1122,15 +1053,12 @@ pub fn slice_bs_writer_ref<'a>(
 // `codec/common/inc/golomb_common.h`.
 use crate::encoder::encoder_context::ctx_vpp_ref;
 use crate::encoder::md::{MbCursors, MbSideInfo, MdSliceCtx};
-use crate::encoder::picture::SScreenBlockFeatureStorage;
 use crate::encoder::rc::GomRCInitForOneSlice;
 use crate::encoder::set_mb_syn_cabac::WelsCabacEncodePos;
 use crate::encoder::slice_multi_threading::fill_mb_map;
 use crate::encoder::svc_base_layer_md::{WelsMdInterInit, WelsMdIntraMb};
 use crate::encoder::svc_motion_estimate::SFeatureSearchPreparation;
-pub use crate::encoder::vlc_encoder::{
-    BsGetBitsPos, BsWriteBits, BsWriteOneBit, BsWriteSE, BsWriteUE,
-};
+pub use crate::encoder::vlc_encoder::{BsWriteBits, BsWriteOneBit, BsWriteSE, BsWriteUE};
 
 // ============================================================================
 // Macroblock Topology & Cache Operations
@@ -1259,26 +1187,6 @@ pub fn UpdateMbNeighbourInfoForNextSlice(
 // Slice Header Initialization & Serialization
 // ============================================================================
 
-pub fn WelsSliceHeaderScalExtInit(pCurLayer: Option<&SDqLayer>, pSlice: &mut SSlice) {
-    let Some(pCurLayer) = pCurLayer else {
-        return;
-    };
-    let pSliceHeadExt = &mut pSlice.sSliceHeaderExt;
-    let pNalHeadExt = &pCurLayer.sLayerInfo.sNalHeaderExt;
-
-    pSliceHeadExt.bSliceSkipFlag = false;
-
-    if pNalHeadExt.uiDependencyId > 0 {
-        pSliceHeadExt.bAdaptiveBaseModeFlag = false;
-        pSliceHeadExt.bAdaptiveMotionPredFlag = false;
-        pSliceHeadExt.bAdaptiveResidualPredFlag = false;
-
-        pSliceHeadExt.bDefaultBaseModeFlag = false;
-        pSliceHeadExt.bDefaultMotionPredFlag = false;
-        pSliceHeadExt.bDefaultResidualPredFlag = false;
-    }
-}
-
 pub fn WelsSliceHeaderExtInit(
     pEncCtx: &sWelsEncCtx,
     pCurLayer: Option<&SDqLayer>,
@@ -1287,12 +1195,10 @@ pub fn WelsSliceHeaderExtInit(
     let Some(pCurLayer) = pCurLayer else {
         return;
     };
-    let pCurSliceExt = &mut pSlice.sSliceHeaderExt;
-    let pCurSliceHeader = &mut pCurSliceExt.sSliceHeader;
+    let pCurSliceHeader = &mut pSlice.sSliceHeaderExt.sSliceHeader;
     let uiDid = pEncCtx.uiDependencyId as usize;
 
     pCurSliceHeader.eSliceType = pEncCtx.eSliceType;
-    pCurSliceExt.bStoreRefBasePicFlag = false;
 
     // svc_encode_slice.cpp:97-98.
     let pParamInternal = &pEncCtx.param().sDependencyLayers[uiDid];
@@ -1324,20 +1230,6 @@ pub fn WelsSliceHeaderExtInit(
     pCurSliceHeader.uiDisableDeblockingFilterIdc = pCurLayer.iLoopFilterDisableIdc;
     pCurSliceHeader.iSliceAlphaC0Offset = pCurLayer.iLoopFilterAlphaC0Offset;
     pCurSliceHeader.iSliceBetaOffset = pCurLayer.iLoopFilterBetaOffset;
-    pCurSliceExt.uiDisableInterLayerDeblockingFilterIdc =
-        pCurLayer.uiDisableInterLayerDeblockingFilterIdc;
-
-    if pSlice.bSliceHeaderExtFlag {
-        WelsSliceHeaderScalExtInit(Some(pCurLayer), pSlice);
-    } else {
-        let pCurSliceExt = &mut pSlice.sSliceHeaderExt;
-        pCurSliceExt.bAdaptiveBaseModeFlag = false;
-        pCurSliceExt.bAdaptiveMotionPredFlag = false;
-        pCurSliceExt.bAdaptiveResidualPredFlag = false;
-        pCurSliceExt.bDefaultBaseModeFlag = false;
-        pCurSliceExt.bDefaultMotionPredFlag = false;
-        pCurSliceExt.bDefaultResidualPredFlag = false;
-    }
 }
 
 pub fn WriteReferenceReorder(buf: &mut [u8], pBs: &mut BsWriter, sSliceHeader: &mut SSliceHeader) {
@@ -1526,15 +1418,7 @@ fn write_slice_header<const EXT: bool>(
     if pNalHead.sNalUnitHeader.uiNalRefIdc != 0 {
         WriteRefPicMarking(buf, &mut *pBs, pSliceHeader, pNalHead);
         if EXT && pSubSps.is_some_and(|s| !s.sSpsSvcExt.bSliceHeaderRestrictionFlag) {
-            BsWriteOneBit(
-                buf,
-                &mut *pBs,
-                if pSliceHeadExt.bStoreRefBasePicFlag {
-                    1
-                } else {
-                    0
-                },
-            );
+            BsWriteOneBit(buf, &mut *pBs, 0); // bStoreRefBasePicFlag = false
         }
     }
 
@@ -3052,41 +2936,20 @@ pub fn DynSlcJudgeSliceBoundaryStepBack(
         && JUMPPACKETSIZE_JUDGE(uiLen, iCurMbIdx, pSliceCtx.uiSliceSizeConstraint)
         && kbCurMbNotLastMbOfCurPartition
     {
-        // `svc_encode_slice.cpp:1776-1791` brackets exactly these two statements in
-        // `WelsMutexLock(&pSliceThreading->mutexSliceNumUpdate)` when
-        // `iMultipleThreadIdc > 1`. `pSliceCtx` is the layer's slice context, shared
-        // by every worker on the dynamic path, so the `+= 1` is a read-modify-write
-        // racing across threads, and `AddSliceBoundary` writes `pOverallMbMap` and
-        // the next slice's header through the same shared parent. A lost increment
-        // leaves `iEncodeSliceNum != iSliceNumInFrame` in `ReOrderSliceInLayer`,
-        // which answers `ENC_RETURN_UNEXPECTED` and the frame comes back empty.
-        //
-        // When single-threaded (`iMultipleThreadIdc <= 1`), `pSliceThreading` is `None`
-        // and `with_wels_mutex` runs the closure unlocked.
-        let pSmtMutex: Option<&std::sync::Mutex<()>> = {
-            let bMt = pEncCtx.param_opt().is_some() && pEncCtx.param().iMultipleThreadIdc > 1;
-            if bMt {
-                pEncCtx
-                    .pSliceThreading
-                    .as_deref()
-                    .map(|pSmt| &pSmt.mutexSliceNumUpdate)
-            } else {
-                None
-            }
-        };
-        crate::encoder::slice_multi_threading::with_wels_mutex(pSmtMutex, || {
-            AddSliceBoundary(
-                pEncCtx,
-                pCurSlice,
-                pSliceCtx,
-                iCurMbIdx,
-                iCurMbIdx,
-                kiEndMbIdxOfPartition,
-                pMbs,
-                pNextSlice,
-            );
-            pSliceCtx.iSliceNumInFrame.fetch_add(1, Ordering::Relaxed);
-        });
+        // `AddSliceBoundary` only mutates this worker's exclusive slice bank,
+        // `pMbs`, and its disjoint partition of `pOverallMbMap` (`[AtomicU16]`),
+        // and `iSliceNumInFrame` is atomic (`fetch_add`), so no mutex is needed.
+        AddSliceBoundary(
+            pEncCtx,
+            pCurSlice,
+            pSliceCtx,
+            iCurMbIdx,
+            iCurMbIdx,
+            kiEndMbIdxOfPartition,
+            pMbs,
+            pNextSlice,
+        );
+        pSliceCtx.iSliceNumInFrame.fetch_add(1, Ordering::Relaxed);
         return true;
     }
 
@@ -3366,14 +3229,7 @@ pub fn InitSliceInLayer(
 }
 
 pub fn InitSliceHeadWithBase(pSlice: &mut SSlice, pBaseSlice: &SSlice) {
-    let pBaseSHExt = &pBaseSlice.sSliceHeaderExt;
-    let pSHExt = &mut pSlice.sSliceHeaderExt;
-
     pSlice.bSliceHeaderExtFlag = pBaseSlice.bSliceHeaderExtFlag;
-    // The ids only; the C++ also copies the pointers derived from them
-    // (`svc_encode_slice.cpp:1169-1172`).
-    pSHExt.sSliceHeader.iPpsId = pBaseSHExt.sSliceHeader.iPpsId;
-    pSHExt.sSliceHeader.iSpsId = pBaseSHExt.sSliceHeader.iSpsId;
 }
 
 pub fn InitSliceRefInfoWithBase(pSlice: &mut SSlice, pBaseSlice: &SSlice, kuiRefCount: u8) {
@@ -3883,11 +3739,6 @@ pub fn SliceLayerInfoUpdate(
     ENC_RETURN_SUCCESS
 }
 
-/// Preserved no-op compatibility stub for slice encoding function initialization.
-pub fn WelsInitSliceEncodingFuncs(_uiCpuFlag: u32) {
-    // Preserved no-op compatibility stub; function pointers are wired directly in Rust.
-}
-
 /// Gate for the differential-bisection dump; see `encoder::dump_enabled`.
 static MB_DUMP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
@@ -3898,17 +3749,7 @@ mod tests {
     use crate::api::codec_api::SliceModeEnum;
     use crate::api::codec_api::test_driver::{EncoderProbeOptions, drive_encoder_over};
 
-    /// Drive size: `small` under Miri, `full` natively and when `MIRI_FULL=1` is set.
-    /// The env read needs `-Zmiri-disable-isolation`.
-    fn miri_scaled(full: i32, small: i32) -> i32 {
-        if cfg!(miri) && std::env::var_os("MIRI_FULL").is_none() {
-            small
-        } else {
-            full
-        }
-    }
-
-    /// Encoder initialisation under the aliasing checker: `frames = 0` drives create,
+    /// Encoder initialisation: `frames = 0` drives create,
     /// `default_params`, `initialize_ext`, `encode_param_ext`, and `uninitialize`,
     /// which is where the context, the DQ layers, the slice buffers, the MVD cost
     /// table and the parameter sets are built.
@@ -3930,18 +3771,12 @@ mod tests {
         );
     }
 
-    /// The encode loop over a 3x2 macroblock grid: three frames natively, two under
-    /// Miri, with the second frame inter-coded so the ME/MD/reconstruction paths run.
-    /// Every assertion is on frames 0 and 1.
-    ///
-    /// Needs `-Zmiri-disable-isolation` for `WelsTime()` (`Instant::now()`, the
-    /// library's one clock site, which does not reach the bitstream). Ignored under
-    /// Miri on cost: its axes, CABAC over LOW_COMPLEXITY on a single slice, are
-    /// covered there by the size-limited and CAVLC probes.
+    /// The encode loop over a 3x2 macroblock grid: three frames, with the second frame
+    /// inter-coded so the ME/MD/reconstruction paths run. Every assertion is on frames 0
+    /// and 1.
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn encode_loop_runs_over_a_macroblock_grid_under_the_aliasing_checker() {
-        let kiFrames = miri_scaled(3, 2) as usize;
+        let kiFrames = 3usize;
         let (frames, dims) = drive_encoder_over(48, 32, kiFrames, EncoderProbeOptions::default());
 
         assert_eq!(
@@ -3978,12 +3813,10 @@ mod tests {
         );
     }
 
-    /// The fork/join under the aliasing checker: `SM_FIXEDSLCNUM_SLICE` with two
-    /// slices at two threads reaches `EncodeFixedSlicesForked` — two `SliceJobHandle`s
-    /// across two spawns on the worker pool's `scope`, each owning one bs scratch
-    /// slot, joined before `AppendSliceToFrameBs` walks the slices in index order.
-    /// The two workers' derivations of the shared context must not invalidate each
-    /// other, and the assembly must read what they wrote.
+    /// Multi-slice fork/join test: `SM_FIXEDSLCNUM_SLICE` with two slices at two
+    /// threads reaches `EncodeFixedSlicesForked` via `WorkerPool::for_each_mut`, each
+    /// worker writing its own bitstream scratch slot before `AppendSliceToFrameBs`
+    /// concatenates the slices in index order.
     ///
     /// 112x112 is forced: `MIN_NUM_MB_PER_SLICE` is 48 and
     /// `SliceArgumentValidationFixedSliceMode` silently rewrites a multi-slice request
@@ -4044,12 +3877,11 @@ mod tests {
 
     /// The `UpdateMbMapForked` fork. Builds the layer by hand rather than driving the
     /// encoder, and spawns the same shape: one scoped thread per slice, each walking
-    /// its own slice's macroblocks. Under Miri it refuses a `&mut` to layer state held
+    /// its own slice's macroblocks, refusing a `&mut` to layer state held
     /// across the fork; natively it is a neighbour-map correctness test.
     #[test]
     fn update_mb_map_forked_workers_share_the_layer_without_racing() {
-        use super::SDqLayer;
-        use crate::encoder::deblocking::{LEFT_MB_POS, TOP_MB_POS};
+        use super::{LEFT_MB_POS, SDqLayer, TOP_MB_POS};
         use crate::encoder::md::SMB;
         use crate::encoder::slice_multi_threading::UpdateMbListNeighborParallel;
         use crate::safe::mb_grid::{MbArray, MbDims};
@@ -4141,17 +3973,17 @@ mod tests {
         // other slice, so `UpdateMbNeighbor` must not mark it available.
         let mbs = dq.sMbDataP.as_slice();
         assert_eq!(
-            mbs[0].uiNeighborAvail & ((LEFT_MB_POS | TOP_MB_POS) as u8),
+            mbs[0].uiNeighborAvail & (LEFT_MB_POS | TOP_MB_POS),
             0,
             "the first macroblock of slice 0 has no left or top neighbour"
         );
         assert_ne!(
-            mbs[MB_W + 1].uiNeighborAvail & (LEFT_MB_POS as u8),
+            mbs[MB_W + 1].uiNeighborAvail & LEFT_MB_POS,
             0,
             "the second macroblock of slice 1 has a left neighbour in its own slice"
         );
         assert_eq!(
-            mbs[MB_W + 1].uiNeighborAvail & (TOP_MB_POS as u8),
+            mbs[MB_W + 1].uiNeighborAvail & TOP_MB_POS,
             0,
             "its top neighbour is in slice 0, so it must not be available"
         );
@@ -4391,12 +4223,12 @@ mod tests {
     ///
     /// One test rather than two: the two knobs are independent code selections that a
     /// single encode drives together. The assertions are the grid probe's — a 3x2
-    /// macroblock grid read back from the encoder, three frames (two under Miri) with
+    /// macroblock grid read back from the encoder, three frames with
     /// the second inter-coded, and an inter frame an order of magnitude above the
     /// all-skip floor.
     #[test]
     fn encode_loop_runs_with_cavlc_and_fine_mode_decision_under_the_aliasing_checker() {
-        let kiFrames = miri_scaled(3, 2) as usize;
+        let kiFrames = 3usize;
         let (frames, dims) = drive_encoder_over(
             48,
             32,
@@ -4469,16 +4301,11 @@ mod tests {
     /// `sLayerInfo[..].pNalLengthInByte`, which `FrameBsRealloc` invalidates and
     /// re-stamps, while `iFrameSizeInBytes` is accumulated as the slices are written.
     ///
-    /// 48x32 x 2 frames under Miri, 112x96 x 3 everywhere else. The small drive still
-    /// splits every frame through `DynSlcJudgeSliceBoundaryStepBack` /
-    /// `AddSliceBoundary` / stash-rollback, but cannot reach the realloc chain, so that
-    /// assertion is gated to the full drive.
     #[test]
     fn encode_loop_runs_over_size_limited_dynamic_slices_under_the_aliasing_checker() {
-        let kiFrames = miri_scaled(3, 2) as usize;
-        let kiWidth = miri_scaled(112, 48);
-        let kiHeight = miri_scaled(96, 32);
-        let kbFullDrive = kiWidth == 112;
+        let kiFrames = 3usize;
+        let kiWidth = 112;
+        let kiHeight = 96;
         let (frames, dims) = drive_encoder_over(
             kiWidth,
             kiHeight,
@@ -4526,16 +4353,14 @@ mod tests {
         // The realloc ran. `iMaxSliceNum` opens at 35 for this mode and
         // `WelsCodeOnePicPartition` reallocates before coding slice index
         // `iMaxSliceNum - iActiveThreadsNum` = 34, so >= 35 coded slices is the
-        // trigger itself. Full drive only: the small geometry cannot reach 35 slices.
-        if kbFullDrive {
-            assert!(
-                slices[0] >= 35,
-                "the IDR coded {} slices, under the 35 that make WelsCodeOnePicPartition \
-                 call DynSliceRealloc -> ReallocSliceBuffer -> ExtendLayerBuffer: the \
-                 realloc path this probe exists for did not run",
-                slices[0]
-            );
-        }
+        // trigger itself.
+        assert!(
+            slices[0] >= 35,
+            "the IDR coded {} slices, under the 35 that make WelsCodeOnePicPartition \
+             call DynSliceRealloc -> ReallocSliceBuffer -> ExtendLayerBuffer: the \
+             realloc path this probe exists for did not run",
+            slices[0]
+        );
 
         // The NAL-length cursors and the frame size are two independent
         // accountings of the same bytes; FrameBsRealloc moves the array the first
@@ -4560,5 +4385,36 @@ mod tests {
              source did not move, so motion estimation did nothing",
             frames[1].bytes
         );
+    }
+
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn with_sea_scratch_reuses_and_restores_on_return_and_unwind() {
+        use super::{SSlice, SeaScratch, with_sea_scratch};
+        let mut slot = SeaScratch::default();
+        let mut slice_a = SSlice::new();
+        let mut slice_b = SSlice::new();
+
+        // Normal return: grows inside slice_a, returns to slot, leaves slice_a empty.
+        let cap = with_sea_scratch(&mut slot, &mut slice_a, |s| {
+            s.sSeaScratch.reserve_for_test(512);
+            s.sSeaScratch.capacity()
+        });
+        assert!(cap >= 512);
+        assert_eq!(slot.capacity(), cap);
+        assert_eq!(slice_a.sSeaScratch.capacity(), 0);
+
+        // Reuse across slices + panic unwind: grows further inside slice_b, unwinds,
+        // still restores to slot and leaves slice_b empty.
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_sea_scratch(&mut slot, &mut slice_b, |s| {
+                assert_eq!(s.sSeaScratch.capacity(), cap);
+                s.sSeaScratch.reserve_for_test(1024);
+                panic!("simulated slice panic");
+            });
+        }));
+        assert!(res.is_err());
+        assert!(slot.capacity() >= 1024);
+        assert_eq!(slice_b.sSeaScratch.capacity(), 0);
     }
 }

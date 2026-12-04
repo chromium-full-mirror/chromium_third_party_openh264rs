@@ -38,12 +38,11 @@
 
 use crate::api::codec_api::EParameterSetStrategy;
 use crate::api::codec_api::RC_MODES::RC_OFF_MODE;
-use crate::common::wels_trace::{WELS_LOG_WARNING, WelsLog};
 use crate::encoder::au_set::{WelsInitPps, WelsInitSps, WelsInitSubsetSps};
 use crate::encoder::encoder_context::SWelsEncoderOutput;
 use crate::encoder::encoder_context::{
-    MAX_DQ_LAYER_NUM, MAX_PPS_COUNT, PARA_SET_TYPE, SLogContext, SParaSetOffset,
-    SParaSetOffsetVariable, sWelsEncCtx,
+    MAX_DQ_LAYER_NUM, MAX_PPS_COUNT, PARA_SET_TYPE, SParaSetOffset, SParaSetOffsetVariable,
+    sWelsEncCtx,
 };
 use crate::encoder::param_svc::{
     MAX_SPS_COUNT, SExistingParasetList, SSubsetSps, SWelsPPS, SWelsSPS, SWelsSvcCodingParam,
@@ -60,8 +59,7 @@ pub const INVALID_ID: i32 = -1;
 
 /// Which parameter-set id strategy an object implements.
 ///
-/// `Constant = 0` matters: [`SWelsFuncPtrList`](crate::encoder::wels_func_ptr_def::SWelsFuncPtrList)
-/// is built by `WelsMallocz`, so the all-zero pattern must be a declared variant.
+/// `Constant = 0` matches upstream's `CONSTANT_ID = 0` default strategy.
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ParasetIdKind {
@@ -449,35 +447,6 @@ impl CWelsParametersetIdStrategyObj {
         self.m_sParaSetOffset.uiInUsePpsNum = *pPpsNum as u32;
     }
 
-    /// `CheckParamCompatibility` — `paraset_strategy.h:116` (unconditionally true) /
-    /// `paraset_strategy.cpp:449` (the listing kinds).
-    ///
-    /// A listing strategy needs a single SVC spatial layer; with more it falls back to
-    /// `CONSTANT_ID`.
-    pub fn CheckParamCompatibility(
-        &mut self,
-        // `eSpsPpsIdStrategy` is written back when the listing strategy is refused.
-        pCodingParam: &mut SWelsSvcCodingParam,
-        pLogCtx: SLogContext,
-    ) -> bool {
-        if !self.eIdKind.is_listing() {
-            return true;
-        }
-        if pCodingParam.iSpatialLayerNum > 1 && !pCodingParam.bSimulcastAVC {
-            WelsLog(
-                pLogCtx,
-                WELS_LOG_WARNING,
-                &format!(
-                    "ParamValidationExt(), eSpsPpsIdStrategy setting ({:?}) with multiple svc SpatialLayers ({}) not supported! eSpsPpsIdStrategy adjusted to CONSTANT_ID",
-                    pCodingParam.eSpsPpsIdStrategy, pCodingParam.iSpatialLayerNum
-                ),
-            );
-            pCodingParam.eSpsPpsIdStrategy = EParameterSetStrategy::CONSTANT_ID;
-            return false;
-        }
-        true
-    }
-
     /// `CheckPpsGenerating` — `paraset_strategy.h:158` / `paraset_strategy.cpp:463`
     /// (SpsListing, always true) / `:586` (SpsPpsListing, false once the PPS list is
     /// full). `GenerateNewSps` is its only caller.
@@ -852,9 +821,8 @@ pub fn ctx_strategy_and_paraset_arrays(
     )
 }
 
-/// The strategy, the coding parameters and the three arrays, for `GenerateNewSps` —
-/// [`crate::encoder::encoder_context::sWelsEncCtx::param_and_paraset_arrays_mut`]'s
-/// four, with the strategy alongside them.
+/// The strategy, the coding parameters and the three parameter-set arrays, for
+/// `GenerateNewSps`, split as disjoint borrows of one context.
 #[inline]
 pub fn ctx_strategy_and_param_arrays(
     pCtx: &mut sWelsEncCtx,

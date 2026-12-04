@@ -46,21 +46,15 @@ pub const NAL_HEADER_SIZE: usize = 4;
 /// Return codes matching OpenH264 encoder error specifications.
 pub const ENC_RETURN_SUCCESS: i32 = 0;
 pub const ENC_RETURN_MEMALLOCERR: i32 = 0x01;
-pub const ENC_RETURN_UNSUPPORTED_PARA: i32 = 0x02;
 pub const ENC_RETURN_UNEXPECTED: i32 = 0x04;
-pub const ENC_RETURN_CORRECTED: i32 = 0x08;
 pub const ENC_RETURN_INVALIDINPUT: i32 = 0x10;
-pub const ENC_RETURN_MEMOVERFLOWFOUND: i32 = 0x20;
 pub const ENC_RETURN_VLCOVERFLOWFOUND: i32 = 0x40;
-pub const ENC_RETURN_KNOWN_ISSUE: i32 = 0x80;
 
 // ============================================================================
 // Enums & Structs
 // ============================================================================
 
-pub use crate::common::wels_common_defs::{
-    EWelsNalRefIdc, EWelsNalUnitType, SNalUnitHeader, SNalUnitHeaderExt,
-};
+pub use crate::common::wels_common_defs::{EWelsNalRefIdc, EWelsNalUnitType, SNalUnitHeaderExt};
 pub use crate::safe::bits::BsWriter;
 
 // `sNalLen`'s elements are `AtomicI32` so that the C-ABI pointer `nal_len_ptr`
@@ -214,9 +208,7 @@ impl Default for SWelsSliceBs {
 // ============================================================================
 
 // The writer family, from `vlc_encoder.rs` — C++ `codec/common/inc/golomb_common.h`.
-pub use crate::encoder::vlc_encoder::{
-    BsFlush, BsGetBitsPos, BsRbspTrailingBits, BsWriteBits, BsWriteOneBit,
-};
+pub use crate::encoder::vlc_encoder::{BsGetBitsPos, BsRbspTrailingBits, BsWriteOneBit};
 
 // ============================================================================
 // Core NAL Encapsulation Functions
@@ -432,6 +424,7 @@ pub fn WelsWriteSVCPrefixNal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoder::vlc_encoder::{BsFlush, BsWriteBits};
 
     #[test]
     fn test_wels_encode_nal_standard_avc() {

@@ -49,6 +49,7 @@ impl<'a> MvdCostCursor<'a> {
     }
 
     /// `table.as_ptr().add(at)`, as a cursor.
+    #[cfg(test)]
     pub const fn new(table: &'a [u16], at: usize) -> Self {
         Self { table, at }
     }

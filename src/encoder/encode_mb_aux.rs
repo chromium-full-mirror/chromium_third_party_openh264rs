@@ -35,7 +35,7 @@
 //! 1. Forward 4x4 integer DCT: `WelsDctT4_c`, `WelsDctFourT4_c`
 //! 2. Forward Hadamard transforms: `WelsHadamardT4Dc_c`, `WelsHadamardQuant2x2_c`, `WelsHadamardQuant2x2Skip_c`
 //! 3. Dead-zone forward quantization: `WelsQuant4x4_c`, `WelsQuant4x4Dc_c`, `WelsQuantFour4x4_c`, `WelsQuantFour4x4Max_c`
-//! 4. Zigzag coefficient scanning: `WelsScan4x4DcAc_c`, `WelsScan4x4Ac_c`, `WelsScan4x4Dc`
+//! 4. Zigzag coefficient scanning: `WelsScan4x4DcAc_c`, `WelsScan4x4Ac_c`
 //! 5. Non-zero count and bit-cost estimation: `WelsGetNoneZeroCount_c`, `WelsCalculateSingleCtr4x4_c`
 //! 6. SIMD dispatch table initialization: `WelsInitEncodingFuncs`
 
@@ -48,24 +48,6 @@ pub use crate::encoder::wels_func_ptr_def::SWelsFuncPtrList;
 // Quantization Lookup Tables
 // ============================================================================
 
-/// Inter macroblock dead-zone rounding offset table `g_kiQuantInterFF[58][8]`.
-/// Intra offset is indexed with an offset of +6 rows (`g_kiQuantInterFF[QP + 6]`).
-#[repr(align(16))]
-pub struct AlignedQuantTable58(pub [[i16; 8]; 58]);
-
-pub use crate::common::common_tables::{g_kiQuantInterFF, g_kiQuantMF};
-
-pub static G_KI_QUANT_INTER_FF: AlignedQuantTable58 = AlignedQuantTable58(g_kiQuantInterFF);
-
-/// Intra quantization offset row index shift (`#define g_iQuantIntraFF (g_kiQuantInterFF + 6)`).
-pub const G_I_QUANT_INTRA_FF_OFFSET: usize = 6;
-
-/// Forward Quantization Multiplication Factor table `g_kiQuantMF[52][8]`.
-#[repr(align(16))]
-pub struct AlignedQuantTable52(pub [[i16; 8]; 52]);
-
-pub static G_KI_QUANT_MF: AlignedQuantTable52 = AlignedQuantTable52(g_kiQuantMF);
-
 /// CAVLC JVT-O079 rate cost estimation run-length penalty table.
 pub const KI_TRUN_TABLE: [i32; 16] = [3, 2, 2, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
@@ -76,8 +58,7 @@ pub const KI_TRUN_TABLE: [i32; 16] = [3, 2, 2, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 
 /// The fixed-shape block-copy slot.
 pub type PCopyFunc = fn(pDst: &mut PlaneCursorMut<'_>, pSrc: &PlaneCursor<'_>);
 /// The forward-DCT slot.
-pub type PDctFunc =
-    fn(pDct: &mut [i16], pSample1: &PlaneCursor<'_>, pSample2: &PlaneCursor<'_>);
+pub type PDctFunc = fn(pDct: &mut [i16], pSample1: &PlaneCursor<'_>, pSample2: &PlaneCursor<'_>);
 
 // The odd lengths below are the reach, not the block: `hadamard_quant_2x2` and
 // its `Skip` twin read `rs[0]`, `rs[16]`, `rs[32]`, `rs[48]` — so their span is
@@ -440,7 +421,6 @@ pub fn hadamard_t4_dc(luma_dc: &mut [i16; 16], dct: &[i16; 241]) {
 /// All 16 coefficients of `dct`, zigzag-reordered into `level`.
 ///
 /// C++: `WelsScan4x4DcAc_c`, `codec/encoder/core/src/encode_mb_aux.cpp`.
-/// (`WelsScan4x4Dc` is the same permutation; its shim calls in here too.)
 #[inline(always)]
 pub fn scan_4x4_dc_ac(level: &mut [i16; 16], dct: &[i16; 16]) {
     *level = [
@@ -511,11 +491,7 @@ pub fn get_none_zero_count(level: &[i16; 16]) -> i32 {
 /// If `pDct` holds fewer than 16 coefficients, or if either cursor's 4x4 block
 /// leaves its plane.
 #[inline]
-pub fn WelsDctT4_c(
-    pDct: &mut [i16],
-    pPixel1: &PlaneCursor<'_>,
-    pPixel2: &PlaneCursor<'_>,
-) {
+pub fn WelsDctT4_c(pDct: &mut [i16], pPixel1: &PlaneCursor<'_>, pPixel2: &PlaneCursor<'_>) {
     let Some(dct) = pDct.first_chunk_mut::<16>() else {
         return;
     };
@@ -530,11 +506,7 @@ pub fn WelsDctT4_c(
 /// # Panics
 /// If either cursor's 8x8 block leaves its plane.
 #[inline]
-pub fn WelsDctFourT4_c(
-    pDct: &mut [i16],
-    pPixel1: &PlaneCursor<'_>,
-    pPixel2: &PlaneCursor<'_>,
-) {
+pub fn WelsDctFourT4_c(pDct: &mut [i16], pPixel1: &PlaneCursor<'_>, pPixel2: &PlaneCursor<'_>) {
     let Some(dct) = pDct.first_chunk_mut::<64>() else {
         return;
     };
@@ -542,11 +514,7 @@ pub fn WelsDctFourT4_c(
 }
 
 #[inline(always)]
-pub fn WelsDctT4_sse2(
-    pDct: &mut [i16],
-    pPixel1: &PlaneCursor<'_>,
-    pPixel2: &PlaneCursor<'_>,
-) {
+pub fn WelsDctT4_sse2(pDct: &mut [i16], pPixel1: &PlaneCursor<'_>, pPixel2: &PlaneCursor<'_>) {
     let Some(dct) = pDct.first_chunk_mut::<16>() else {
         return;
     };
@@ -554,28 +522,11 @@ pub fn WelsDctT4_sse2(
 }
 
 #[inline(always)]
-pub fn WelsDctFourT4_sse2(
-    pDct: &mut [i16],
-    pPixel1: &PlaneCursor<'_>,
-    pPixel2: &PlaneCursor<'_>,
-) {
+pub fn WelsDctFourT4_sse2(pDct: &mut [i16], pPixel1: &PlaneCursor<'_>, pPixel2: &PlaneCursor<'_>) {
     let Some(dct) = pDct.first_chunk_mut::<64>() else {
         return;
     };
     kernels::dct::dct_four_4x4(dct, pPixel1, pPixel2);
-}
-
-// ============================================================================
-// Zigzag Scanning Functions
-// ============================================================================
-
-/// Reorders 16 DC coefficients into 1D zigzag scan order (identical to `WelsScan4x4DcAc_c`).
-///
-/// Unlike its two neighbours this one is **not** installed in an `SWelsFuncPtrList`
-/// slot, and the encoder never calls it.
-#[inline]
-pub fn WelsScan4x4Dc(pLevel: &mut [i16; 16], pDct: &[i16; 16]) {
-    scan_4x4_dc_ac(pLevel, pDct);
 }
 
 // ============================================================================
@@ -602,24 +553,6 @@ pub fn copy_block_to_cursor<const W: usize, const H: usize>(
     }
 }
 
-/// Copies a 4x4 block of samples from `pSrc` to `pDst`.
-#[inline]
-pub fn WelsCopy4x4_c(pDst: &mut PlaneCursorMut<'_>, pSrc: &PlaneCursor<'_>) {
-    crate::common::mc::copy_rows::<4, _>(pSrc, pDst, 4);
-}
-
-/// Copies an 8-wide, 4-tall block of samples from `pSrc` to `pDst`.
-#[inline]
-pub fn WelsCopy8x4_c(pDst: &mut PlaneCursorMut<'_>, pSrc: &PlaneCursor<'_>) {
-    crate::common::mc::copy_rows::<8, _>(pSrc, pDst, 4);
-}
-
-/// Copies a 4-wide, 8-tall block of samples from `pSrc` to `pDst`.
-#[inline]
-pub fn WelsCopy4x8_c(pDst: &mut PlaneCursorMut<'_>, pSrc: &PlaneCursor<'_>) {
-    crate::common::mc::copy_rows::<4, _>(pSrc, pDst, 8);
-}
-
 /// Copies an 8x8 block of samples from `pSrc` to `pDst`.
 ///
 /// (The decoder's error-concealment module has its own same-named kernel —
@@ -627,18 +560,6 @@ pub fn WelsCopy4x8_c(pDst: &mut PlaneCursorMut<'_>, pSrc: &PlaneCursor<'_>) {
 #[inline]
 pub fn WelsCopy8x8_c(pDst: &mut PlaneCursorMut<'_>, pSrc: &PlaneCursor<'_>) {
     crate::common::mc::copy_rows::<8, _>(pSrc, pDst, 8);
-}
-
-/// Copies a 16-wide, 8-tall block of samples from `pSrc` to `pDst`.
-#[inline]
-pub fn WelsCopy16x8_c(pDst: &mut PlaneCursorMut<'_>, pSrc: &PlaneCursor<'_>) {
-    crate::common::mc::copy_rows::<16, _>(pSrc, pDst, 8);
-}
-
-/// Copies an 8-wide, 16-tall block of samples from `pSrc` to `pDst`.
-#[inline]
-pub fn WelsCopy8x16_c(pDst: &mut PlaneCursorMut<'_>, pSrc: &PlaneCursor<'_>) {
-    crate::common::mc::copy_rows::<8, _>(pSrc, pDst, 16);
 }
 
 /// Copies a 16x16 block of samples from `pSrc` to `pDst`.
@@ -660,12 +581,6 @@ pub extern "C" fn WelsInitEncodingFuncs(pFuncList: &mut SWelsFuncPtrList, uiCpuF
     // Baseline C fallback functions
     f.pfCopy8x8Aligned = WelsCopy8x8_c;
     f.pfCopy16x16Aligned = WelsCopy16x16_c;
-    f.pfCopy16x16NotAligned = WelsCopy16x16_c;
-    f.pfCopy16x8NotAligned = WelsCopy16x8_c;
-    f.pfCopy8x16Aligned = WelsCopy8x16_c;
-    f.pfCopy4x4 = WelsCopy4x4_c;
-    f.pfCopy8x4 = WelsCopy8x4_c;
-    f.pfCopy4x8 = WelsCopy4x8_c;
 
     f.pfQuantizationHadamard2x2 = hadamard_quant_2x2;
     f.pfQuantizationHadamard2x2Skip = hadamard_quant_2x2_skip;
@@ -686,11 +601,7 @@ pub extern "C" fn WelsInitEncodingFuncs(pFuncList: &mut SWelsFuncPtrList, uiCpuF
     f.pfQuantizationFour4x4Max = quant_four_4x4_max;
 
     if (uiCpuFlag & WELS_CPU_SSE2) != 0 {
-        // Both 16x16 slots take the unaligned kernel; see `simd/x86_64/copy.rs`.
         f.pfCopy16x16Aligned = kernels::copy::copy_16x16;
-        f.pfCopy16x16NotAligned = kernels::copy::copy_16x16;
-        f.pfCopy16x8NotAligned = kernels::copy::copy_16x8;
-        f.pfCopy8x16Aligned = kernels::copy::copy_8x16;
         f.pfCopy8x8Aligned = kernels::copy::copy_8x8;
 
         f.pfCalculateSingleCtr4x4 = kernels::score::calculate_single_ctr_4x4;
@@ -714,15 +625,12 @@ pub extern "C" fn WelsInitEncodingFuncs(pFuncList: &mut SWelsFuncPtrList, uiCpuF
 // ============================================================================
 
 // WELS_CPU_* flags: one definition, in `common/cpu_core.rs`.
-pub use crate::common::cpu_core::{
-    WELS_CPU_AVX, WELS_CPU_AVX2, WELS_CPU_FMA, WELS_CPU_LASX, WELS_CPU_LSX, WELS_CPU_MMI,
-    WELS_CPU_MMXEXT, WELS_CPU_MSA, WELS_CPU_NEON, WELS_CPU_SSE2, WELS_CPU_SSE41, WELS_CPU_SSE42,
-    WELS_CPU_SSSE3,
-};
+pub use crate::common::cpu_core::WELS_CPU_SSE2;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::common_tables::{g_kiQuantInterFF, g_kiQuantMF};
     use crate::safe::plane::PlaneCursor;
 
     /// `pfScan4x4` and `pfScan4x4Ac` hold the same kernel under the SIMD flag as

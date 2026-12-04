@@ -123,7 +123,6 @@ impl CComplexityAnalysis {
         pRefPixMap: &SPixMap,
         calc: &SVAACalcResult,
         pGomComplexity: &mut [i32],
-        pGomForegroundBlockNum: &mut [i32],
         pBackgroundMbFlag: &[i8],
         uiRefMbType: &[u32],
     ) -> i32 {
@@ -145,7 +144,6 @@ impl CComplexityAnalysis {
                 pSrcPixMap,
                 pRefPixMap,
                 calc,
-                pGomForegroundBlockNum,
                 pBackgroundMbFlag,
                 uiRefMbType,
             ),
@@ -154,17 +152,12 @@ impl CComplexityAnalysis {
                 pRefPixMap,
                 calc,
                 pGomComplexity,
-                pGomForegroundBlockNum,
                 pBackgroundMbFlag,
                 uiRefMbType,
             ),
-            GOM_VAR => self.AnalyzeGomComplexityViaVar(
-                pSrcPixMap,
-                pRefPixMap,
-                calc,
-                pGomComplexity,
-                pGomForegroundBlockNum,
-            ),
+            GOM_VAR => {
+                self.AnalyzeGomComplexityViaVar(pSrcPixMap, pRefPixMap, calc, pGomComplexity)
+            }
             _ => return RET_INVALIDPARAM,
         }
         RET_SUCCESS
@@ -176,7 +169,6 @@ impl CComplexityAnalysis {
         pSrcPixMap: &SPixMap,
         pRefPixMap: &SPixMap,
         calc: &SVAACalcResult,
-        pGomForegroundBlockNum: &mut [i32],
         pBackgroundMbFlag: &[i8],
         uiRefMbType: &[u32],
     ) {
@@ -187,7 +179,6 @@ impl CComplexityAnalysis {
                 pSrcPixMap,
                 pRefPixMap,
                 calc,
-                pGomForegroundBlockNum,
                 pBackgroundMbFlag,
                 uiRefMbType,
             ) as i64;
@@ -203,7 +194,6 @@ impl CComplexityAnalysis {
         pSrcPixMap: &SPixMap,
         _pRefPixMap: &SPixMap,
         calc: &SVAACalcResult,
-        pGomForegroundBlockNum: &mut [i32],
         pBackgroundMbFlag: &[i8],
         uiRefMbType: &[u32],
     ) -> i32 {
@@ -225,7 +215,6 @@ impl CComplexityAnalysis {
 
             for i in iGomMbStartIndex..iGomMbEndIndex {
                 if pBackgroundMbFlag[i as usize] == 0 || IS_INTRA(uiRefMbType[i as usize]) {
-                    pGomForegroundBlockNum[j as usize] += 1;
                     let sad8x8 = &calc.pSad8x8[(i as isize) as usize];
                     uiFrameSad = uiFrameSad.wrapping_add(sad8x8[0] as u32);
                     uiFrameSad = uiFrameSad.wrapping_add(sad8x8[1] as u32);
@@ -248,7 +237,6 @@ impl CComplexityAnalysis {
         _pRefPixMap: &SPixMap,
         calc: &SVAACalcResult,
         pGomComplexity: &mut [i32],
-        pGomForegroundBlockNum: &mut [i32],
         pBackgroundMbFlag: &[i8],
         uiRefMbType: &[u32],
     ) {
@@ -288,7 +276,6 @@ impl CComplexityAnalysis {
                         && pBackgroundMbFlag[i as usize] != 0
                         && !IS_INTRA(uiRefMbType[i as usize]);
                     if !bExceptBackground || !uiBackgroundMbFlag {
-                        pGomForegroundBlockNum[j as usize] += 1;
                         let sad8x8 = &calc.pSad8x8[(i as isize) as usize];
                         uiGomSad = uiGomSad.wrapping_add(sad8x8[0] as u32);
                         uiGomSad = uiGomSad.wrapping_add(sad8x8[1] as u32);
@@ -318,7 +305,6 @@ impl CComplexityAnalysis {
         _pRefPixMap: &SPixMap,
         calc: &SVAACalcResult,
         pGomComplexity: &mut [i32],
-        _pGomForegroundBlockNum: &mut [i32],
     ) {
         let iWidth = pSrcPixMap.sRect.iRectWidth;
         let iHeight = pSrcPixMap.sRect.iRectHeight;
@@ -864,7 +850,6 @@ mod screen_tests {
         let mut ca = CComplexityAnalysis::default();
         let calc = SVAACalcResult::default();
         let mut gom = [0i32; 8];
-        let mut fg = [0i32; 8];
         let bg = [0i8; 16];
         let mb_type = [0u32; 16];
 
@@ -878,7 +863,7 @@ mod screen_tests {
                 ca.Set(&p);
                 let map = pixmap(32, 32);
                 assert_eq!(
-                    ca.Process(&map, &map, &calc, &mut gom, &mut fg, &bg, &mb_type),
+                    ca.Process(&map, &map, &calc, &mut gom, &bg, &mb_type),
                     RET_INVALIDPARAM
                 );
             }
@@ -892,7 +877,7 @@ mod screen_tests {
         for &(w, h) in &[(0, 0), (8, 32), (32, 8)] {
             let map = pixmap(w, h);
             assert_eq!(
-                ca.Process(&map, &map, &calc, &mut gom, &mut fg, &bg, &mb_type),
+                ca.Process(&map, &map, &calc, &mut gom, &bg, &mb_type),
                 RET_INVALIDPARAM
             );
         }

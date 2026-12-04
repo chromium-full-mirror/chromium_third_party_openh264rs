@@ -6,6 +6,8 @@
 //! shared library in benchmarks (`benches/encode_bench.rs`) and SHA-1 regeneration
 //! (`tests/encoder_output_sha1_test.rs`).
 
+#![cfg(unix)]
+
 use openh264rs::api::codec_api::{
     CM_RESULT_SUCCESS, ENCODER_OPTION, OpenH264Version, SEncParamBase, SEncParamExt, SFrameBSInfo,
     SSourcePicture,

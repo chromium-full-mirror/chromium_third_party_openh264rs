@@ -940,10 +940,8 @@ mod tests {
     /// there.
     ///
     /// The comparison is function-pointer identity: both addresses come from the same
-    /// `WelsInitSampleSadFunc` instantiation, but Miri mints a fresh synthetic address
-    /// per reification and is excluded.
+    /// `WelsInitSampleSadFunc` instantiation.
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn init_sample_sad_installs_avx2_only_where_the_cpu_has_it() {
         use crate::common::cpu_core::{WELS_CPU_AVX2, WELS_CPU_SSE2};
         use crate::encoder::sample::WelsInitSampleSadFunc;

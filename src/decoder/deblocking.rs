@@ -40,7 +40,6 @@
 
 // Constants & Configuration Flags
 
-pub const NO_SUPPORTED_FILTER_IDX: i32 = -1;
 pub const LEFT_FLAG_BIT: i32 = 0;
 pub const TOP_FLAG_BIT: i32 = 1;
 pub const LEFT_FLAG_MASK: i32 = 0x01;
@@ -58,14 +57,8 @@ pub const MB_TYPE_INTRA4x4: u32 = 0x00000001;
 pub const MB_TYPE_INTRA16x16: u32 = 0x00000002;
 pub const MB_TYPE_INTRA8x8: u32 = 0x00000004;
 pub const MB_TYPE_16x16: u32 = 0x00000008;
-pub const MB_TYPE_16x8: u32 = 0x00000010;
-pub const MB_TYPE_8x16: u32 = 0x00000020;
-pub const MB_TYPE_8x8: u32 = 0x00000040;
-pub const MB_TYPE_8x8_REF0: u32 = 0x00000080;
 pub const MB_TYPE_SKIP: u32 = 0x00000100;
 pub const MB_TYPE_INTRA_PCM: u32 = 0x00000200;
-pub const MB_TYPE_INTRA_BL: u32 = 0x00000400;
-pub const MB_TYPE_DIRECT: u32 = 0x00000800;
 
 pub const MB_TYPE_INTRA: u32 =
     MB_TYPE_INTRA4x4 | MB_TYPE_INTRA16x16 | MB_TYPE_INTRA8x8 | MB_TYPE_INTRA_PCM;
@@ -98,11 +91,9 @@ pub static g_kuiTableB8x8Idx: [[u8; 16]; 2] = [
 
 pub use crate::common::deblocking_common::*;
 pub use crate::decoder::decoder_context::{MAX_DPB_COUNT, PicId, SDeblockingFilter, SRefPic};
-pub use crate::decoder::decoder_core::{DqLayerState, SLayerInfo, SSlice};
-pub use crate::decoder::parameter_sets::{SPps, SSps};
+pub use crate::decoder::decoder_core::DqLayerState;
 pub use crate::decoder::picture::SPicture;
 pub use crate::decoder::slice::EWelsSliceType;
-pub use crate::decoder::slice::{SSliceHeader, SSliceHeaderExt};
 use crate::safe::mb_grid::MbArray;
 
 pub type PDeblockingFilterMbFunc = fn(
@@ -112,7 +103,6 @@ pub type PDeblockingFilterMbFunc = fn(
     boundry_flag: i32,
 );
 
-pub use crate::decoder::decoder_context::SWelsDecoderContext;
 use crate::decoder::decoder_context::{SliceCtx, active_fmo};
 use crate::safe::plane::PlaneCursorMut;
 
@@ -2060,30 +2050,6 @@ pub fn WelsDeblockingFilterSlice(
     }
 }
 
-pub fn WelsDeblockingInitFilter(
-    pCtx: &SliceCtx<'_>,
-    pCurDqLayer: &DqLayerState,
-    pFilter: &mut SDeblockingFilter,
-    iFilterIdc: &mut i32,
-) {
-    let pSliceHeaderExt = &pCurDqLayer.sLayerInfo.sSliceInLayer.sSliceHeaderExt;
-
-    *pFilter = SDeblockingFilter::default();
-    *iFilterIdc = pSliceHeaderExt.sSliceHeader.uiDisableDeblockingFilterIdc as i32;
-
-    pFilter.eSliceType = pCurDqLayer.sLayerInfo.sSliceInLayer.eSliceType as i32;
-
-    pFilter.iSliceAlphaC0Offset = pSliceHeaderExt.sSliceHeader.iSliceAlphaC0Offset as i8;
-    pFilter.iSliceBetaOffset = pSliceHeaderExt.sSliceHeader.iSliceBetaOffset as i8;
-
-    pFilter.ref_ids = snapshot_ref_ids(pCtx.sRefPic);
-}
-
-// WELS_CPU_* flags: one definition, in `common/cpu_core.rs`.
-pub use crate::common::cpu_core::{
-    WELS_CPU_LSX, WELS_CPU_MMI, WELS_CPU_MSA, WELS_CPU_NEON, WELS_CPU_SSSE3,
-};
-pub use crate::decoder::decode_slice::g_kuiMbCountScan4Idx;
 use crate::decoder::fmo::FmoNextMb;
 
 #[cfg(test)]
@@ -2107,7 +2073,7 @@ mod tests {
     #[test]
     fn p3_mb_bs_mv_separates_distinct_references() {
         let (a, b) = two_refs();
-        let mvs = MbArray::from_vec(vec![[[0i16; MV_A]; MB_BLOCK4x4_NUM]; 2], MbDims::new(2, 1));
+        let mvs = MbArray::new(MbDims::new(2, 1), [[0i16; MV_A]; MB_BLOCK4x4_NUM]);
 
         {
             let mv = &mvs;
@@ -2156,10 +2122,8 @@ mod tests {
         // exceed the 4-quarter-pel threshold, crossed ones (l0 vs l1) do not. That
         // makes the `ref_p0 == ref_p1` arm — an AND of both — false while the
         // `ref_p0 != ref_p1, ref_p0 == ref_q0` arm is true.
-        let mut mv_l0 =
-            MbArray::from_vec(vec![[[0i16; MV_A]; MB_BLOCK4x4_NUM]; 2], MbDims::new(2, 1));
-        let mut mv_l1 =
-            MbArray::from_vec(vec![[[0i16; MV_A]; MB_BLOCK4x4_NUM]; 2], MbDims::new(2, 1));
+        let mut mv_l0 = MbArray::new(MbDims::new(2, 1), [[0i16; MV_A]; MB_BLOCK4x4_NUM]);
+        let mut mv_l1 = MbArray::new(MbDims::new(2, 1), [[0i16; MV_A]; MB_BLOCK4x4_NUM]);
         mv_l0.get_mut(0)[0][0] = 64; // current MB, list 0
         mv_l1.get_mut(1)[0][0] = 64; // neighbour MB, list 1
 

@@ -5,28 +5,14 @@
 //! Differential tests: `safe::bits` against the codec's other implementations of the
 //! same operations.
 //!
-//! `GetLeadingZeroBits` and `BsGetTrailingBits` (`dec_golomb.rs`) and `BsSizeUE` and
-//! `BsSizeSE` (`vlc_encoder.rs`) are table-driven versions still used in the crate. The
+//! `BsSizeUE` (`vlc_encoder.rs`) is the table-driven version still used in the crate. The
 //! `RawBs` CAVLC pair below is a fixed reference implementation kept for comparison.
 
-#![allow(non_snake_case)]
+use crate::safe::prng::Prng;
 
-#[path = "common/mod.rs"]
-mod common;
-
-use common::prng::Prng;
-
-use openh264rs::decoder::dec_golomb::{
-    BsGetBits, BsGetOneBit, BsGetSe, BsGetTrailingBits, BsGetUe, ERR_NONE, GetLeadingZeroBits,
-};
-use openh264rs::encoder::vlc_encoder::{BsSizeSE, BsSizeUE};
-use openh264rs::safe::bits::{BsCursor, BsWriter, size_se, size_ue, trailing_bits};
-
-/// Randomised round counts shrink under Miri, which runs ~100x slower; the shapes
-/// tested are unchanged.
-fn scale(n: usize) -> usize {
-    if cfg!(miri) { (n / 25).max(2) } else { n }
-}
+use crate::decoder::dec_golomb::{BsGetBits, BsGetOneBit, BsGetSe, BsGetUe, ERR_NONE};
+use crate::encoder::vlc_encoder::BsSizeUE;
+use crate::safe::bits::{BsCursor, BsWriter, size_ue};
 
 /// The RBSP plus the slack the reader relies on: `dump_bits_aux` may sit one byte past
 /// the logical end and read two bytes there, and `BsEndCavlc` primes four bytes at an
@@ -36,31 +22,6 @@ fn rbsp_with_slack(payload: &[u8]) -> Vec<u8> {
     let mut v = payload.to_vec();
     v.extend_from_slice(&[0u8; 8]);
     v
-}
-
-#[test]
-pub(crate) fn leading_zero_bits_matches_the_table() {
-    // `GetLeadingZeroBits` walks `g_kuiLeadingZeroTable`; the safe reader uses
-    // `leading_zeros()`. Compared over every byte-boundary case plus a PRNG sample.
-    let mut rng = Prng::new(0x8B17_0006);
-    let mut values: Vec<u32> = vec![0, 1, 2, 3, 0x80, 0xFF, 0x100, 0x8000, 0xFFFF, 0x80_0000];
-    values.extend((0..32).map(|i| 1u32 << i));
-    values.extend((0..32).map(|i| u32::MAX >> i));
-    values.extend((0..scale(2000)).map(|_| rng.next_u32()));
-
-    for v in values {
-        let old = GetLeadingZeroBits(v);
-        let new = if v == 0 { -1 } else { v.leading_zeros() as i32 };
-        assert_eq!(old, new, "GetLeadingZeroBits({v:#010x})");
-    }
-}
-
-#[test]
-pub(crate) fn trailing_bits_matches_for_every_byte() {
-    for b in 0..=255u8 {
-        let old = BsGetTrailingBits(&b);
-        assert_eq!(old, trailing_bits(b), "byte {b:#04x}");
-    }
 }
 
 // ===========================================================================
@@ -141,13 +102,13 @@ fn assert_cavlc_cycle_matches(
 }
 
 #[test]
-pub(crate) fn cavlc_mode_matches_the_raw_pair_from_prng_cursor_states() {
+fn cavlc_mode_matches_the_raw_pair_from_prng_cursor_states() {
     // The arithmetic is a function of (pos, left_bits), so cursor states are randomised
     // and not just buffers: reads of random widths walk `left_bits` through its whole
     // -16..=0 range and `pos` through every byte phase.
     let mut rng = Prng::new(0x8B17_0010);
 
-    for round in 0..scale(200) {
+    for round in 0..200 {
         let payload_len = 48 + rng.below(48) as usize;
         let payload = rng.bytes(payload_len);
         let buf = rbsp_with_slack(&payload);
@@ -156,7 +117,7 @@ pub(crate) fn cavlc_mode_matches_the_raw_pair_from_prng_cursor_states() {
         let mut c = BsCursor::init(&buf, size_bits).unwrap();
         let mut raw;
 
-        for step in 0..scale(24).max(4) {
+        for step in 0..24 {
             let n = 1 + rng.below(16) as i32;
             let mut code = 0u32;
             if BsGetBits(&buf, &mut c, n, &mut code) != 0 {
@@ -185,7 +146,7 @@ pub(crate) fn cavlc_mode_matches_the_raw_pair_from_prng_cursor_states() {
 }
 
 #[test]
-pub(crate) fn cavlc_mode_matches_at_every_bit_phase() {
+fn cavlc_mode_matches_at_every_bit_phase() {
     // Exhaustive over `idx & 7`, the axis the arithmetic turns on: every starting phase
     // crossed with every `iUsedBits` phase, so the `>> 3` reseat and the
     // `-16 + (idx & 7)` bias see all 64 combinations.
@@ -236,7 +197,7 @@ pub(crate) fn cavlc_mode_matches_at_every_bit_phase() {
 }
 
 #[test]
-pub(crate) fn cavlc_mode_matches_where_the_prime_leans_on_the_slop() {
+fn cavlc_mode_matches_where_the_prime_leans_on_the_slop() {
     // `BsEndCavlc` loads 4 bytes at `iIndex >> 3` with no bounds test of its own, the
     // same `READER_SLOP` regime as every other prime in the family. Here the mode
     // closes at and past the declared RBSP end, so the load reaches into the slack.
@@ -300,15 +261,12 @@ impl WriteOp {
 }
 
 #[test]
-pub(crate) fn exp_golomb_sizes_match_the_table_driven_versions() {
-    for v in 0..if cfg!(miri) { 2000 } else { 70000u32 } {
+fn exp_golomb_sizes_match_the_table_driven_versions() {
+    for v in 0..70000u32 {
         assert_eq!(BsSizeUE(v), size_ue(v), "BsSizeUE({v})");
     }
-    for v in if cfg!(miri) { -1000 } else { -35000i32 }..if cfg!(miri) { 1000 } else { 35000 } {
-        assert_eq!(BsSizeSE(v), size_se(v), "BsSizeSE({v})");
-    }
     let mut rng = Prng::new(0x77E1_0004);
-    for _ in 0..scale(20000) {
+    for _ in 0..20000 {
         // The canonical writer computes `kuiValue + 1`, so u32::MAX is out of contract
         // for both sides.
         let v = rng.next_u32() & 0x7FFF_FFFF;
@@ -317,10 +275,10 @@ pub(crate) fn exp_golomb_sizes_match_the_table_driven_versions() {
 }
 
 #[test]
-pub(crate) fn written_streams_read_back_through_the_old_reader() {
+fn written_streams_read_back_through_the_old_reader() {
     // `BsWriter` output read back through the table-driven reader.
     let mut rng = Prng::new(0x77E1_0005);
-    for round in 0..scale(100) {
+    for round in 0..100 {
         let mut out = vec![0u8; 4096];
         let mut w = BsWriter::new();
         let ops: Vec<WriteOp> = (0..rng.below(32) + 1)

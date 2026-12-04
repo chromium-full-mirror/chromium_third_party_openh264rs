@@ -33,7 +33,7 @@
 
 pub const MAX_DEPENDENCY_LAYER: usize = 4;
 
-use crate::{EUsageType, MAX_QUALITY_LAYER_NUM, MAX_TEMPORAL_LAYER_NUM};
+use crate::{EUsageType, MAX_TEMPORAL_LAYER_NUM};
 
 // Core Constants
 
@@ -43,11 +43,7 @@ pub const MAX_GOP_SIZE: usize = 1 << (MAX_TEMPORAL_LEVEL - 1);
 /// `wels_const.h:115` — `(MAX_GOP_SIZE>>1)` = 4, the encoder's own limit.
 pub const MAX_SHORT_REF_COUNT: usize = MAX_GOP_SIZE >> 1;
 pub const MAX_REF_PIC_COUNT: usize = 16;
-pub const MAX_QUALITY_LEVEL: usize = MAX_QUALITY_LAYER_NUM;
-pub const WELS_QP_MAX: usize = 51;
-pub const WELS_CONTEXT_COUNT: usize = 460;
 pub const MAX_THREADS_NUM: usize = 4;
-pub const I420_PLANES: usize = 3;
 pub const BASE_DEPENDENCY_ID: i32 = 0;
 pub const VGOP_SIZE: i32 = 8;
 
@@ -57,9 +53,7 @@ pub const ENC_RETURN_MEMALLOCERR: i32 = 1;
 // Complexity modes come from api::codec_api::ECOMPLEXITY_MODE.
 
 // Intra prediction mode count constants
-pub const I16_PRED_DC_A: usize = 7;
 pub const I4_PRED_A: usize = 14;
-pub const C_PRED_A: usize = 7;
 /// Last variant of `EStaticBlockIdc` (`IWelsVP.h:148`) — value 3.
 pub const BLOCK_STATIC_IDC_ALL: usize = 3;
 /// `wels_const.h:147` — last variant of the block-size enum, value 7.
@@ -90,6 +84,7 @@ pub struct SMVUnitXY {
 }
 
 impl SMVUnitXY {
+    #[cfg(test)]
     #[inline(always)]
     pub fn new(x: i16, y: i16) -> Self {
         Self { iMvX: x, iMvY: y }
@@ -155,19 +150,6 @@ pub struct SPicData {
 }
 
 impl SPicData {
-    /// This macroblock's origin as a byte offset into a plane of `stride` —
-    /// `((iMbX + iMbY * stride) << 4)` for luma and `<< 3` for chroma.
-    ///
-    /// Both chroma planes take stride index 1, not 2: passing `stride(2)` for plane 2
-    /// would be wrong on a picture whose chroma strides differ. `AllocPicture` builds
-    /// planes 1 and 2 with one `kuiChromaStride`, so a view-based resolver cannot get
-    /// this wrong.
-    #[inline]
-    pub fn mb_offset(&self, stride: i32, plane: usize) -> isize {
-        let shift = if plane == 0 { 4 } else { 3 };
-        ((self.iMbX + self.iMbY * stride) as isize) << shift
-    }
-
     /// Read cursor anchored at this macroblock in the source picture band.
     #[inline(always)]
     pub fn mb_cursor_enc<'a>(
@@ -176,26 +158,6 @@ impl SPicData {
         plane: usize,
     ) -> crate::safe::plane::PlaneCursor<'a> {
         enc.mb_cursor(plane, self.iMbX, self.iMbY)
-    }
-
-    /// Read cursor anchored at this macroblock in the reconstruction picture band.
-    #[inline(always)]
-    pub fn mb_cursor_rec<'a>(
-        &self,
-        rec: &'a crate::encoder::picture::RecPicBand<'_>,
-        plane: usize,
-    ) -> crate::safe::plane::PlaneCursor<'a> {
-        rec.mb_cursor(plane, self.iMbX, self.iMbY)
-    }
-
-    /// Write cursor anchored at this macroblock in the reconstruction picture band.
-    #[inline(always)]
-    pub fn mb_cursor_rec_mut<'a>(
-        &self,
-        rec: &'a mut crate::encoder::picture::RecPicBand<'_>,
-        plane: usize,
-    ) -> crate::safe::plane::PlaneCursorMut<'a> {
-        rec.mb_cursor_mut(plane, self.iMbX, self.iMbY)
     }
 
     /// The macroblock's origin in luma samples — `(iMbX << 4, iMbY << 4)`.
@@ -310,8 +272,6 @@ pub struct SDqIdc {
     pub uiSpatialId: i8,
 }
 
-pub use crate::encoder::svc_encode_slice::{SMB, SSlice};
-
 pub use crate::encoder::svc_encode_slice::SWelsSvcRc;
 
 use crate::encoder::svc_mode_decision::{
@@ -319,20 +279,15 @@ use crate::encoder::svc_mode_decision::{
     WelsMdUpdateBGDInfoNULL,
 };
 
-pub use crate::encoder::deblocking::DeblockingFunc as SDeblockingFunc;
-
 pub use crate::encoder::nal_encap::EWelsNalRefIdc;
 pub use crate::encoder::nal_encap::EWelsNalUnitType;
 pub use crate::encoder::param_svc::SSubsetSps;
 pub use crate::encoder::param_svc::SWelsPPS;
 pub use crate::encoder::param_svc::SWelsSPS;
-pub use crate::encoder::param_svc::{PpsId, SpsId, SubsetSpsId};
+pub use crate::encoder::param_svc::{PpsId, SpsId};
 pub use crate::encoder::picture::SPicture;
-pub use crate::encoder::picture::{RecPicId, RecPicPool, SrcPicId, SrcPicPool};
-pub use crate::encoder::rc::SWelsRcFunc;
-pub use crate::encoder::set_mb_syn_cabac::SStateCtx;
+pub use crate::encoder::picture::{RecPicId, RecPicPool, SrcPicId};
 pub use crate::encoder::slice_multi_threading::SSliceThreading;
-pub use crate::encoder::svc_encode_slice::SLayerInfo;
 pub use crate::encoder::wels_func_ptr_def::{EntropyCoder, SWelsFuncPtrList};
 pub use crate::encoder::wels_preprocess::ESceneChangeIdc;
 pub use crate::encoder::wels_preprocess::SVAAFrameInfo;
@@ -445,86 +400,6 @@ impl Default for SSpatialPicIndex {
     }
 }
 
-/// Stride and coordinate lookup tables across spatial dependency layers.
-///
-/// `AllocStrideTables` carves four regions: the decoder-side 4x4 block offsets, the
-/// encoder-side ones, and the two macroblock coordinate tables.
-///
-/// Every block-offset region is exactly 24 `i32`s (`kiUnit1Size`), and the coordinate
-/// tables are `i16` runs of one entry per macroblock: `blocks` holds the dec-side regions
-/// then the enc-side ones, `coords` the X table then the Y table. Two layers can share one
-/// region — a spatial layer absent from the temporal map is assigned the matching layer's
-/// table. `None` means the layer has no table.
-pub struct SStrideTables {
-    /// The 24-entry block-offset regions: dec-side first, then enc-side, in the
-    /// order `AllocStrideTables` carves them. Zero-filled.
-    blocks: Vec<[i32; 24]>,
-    /// The two macroblock coordinate tables: X's regions, then Y's.
-    coords: Vec<i16>,
-    /// Per-layer indices into `blocks`.
-    pub pStrideDecBlockOffset: [[Option<u32>; 2]; MAX_DEPENDENCY_LAYER],
-    pub pStrideEncBlockOffset: [Option<u32>; MAX_DEPENDENCY_LAYER],
-    /// Per-layer element indices into `coords`.
-    pub pMbIndexX: [Option<u32>; MAX_DEPENDENCY_LAYER],
-    pub pMbIndexY: [Option<u32>; MAX_DEPENDENCY_LAYER],
-}
-
-impl SStrideTables {
-    /// The tables with both stores sized and no layer wired yet.
-    pub fn new(kiBlockCount: usize, kiCoordLen: usize) -> Self {
-        Self {
-            blocks: vec![[0i32; 24]; kiBlockCount],
-            coords: vec![0i16; kiCoordLen],
-            pStrideDecBlockOffset: [[None; 2]; MAX_DEPENDENCY_LAYER],
-            pStrideEncBlockOffset: [None; MAX_DEPENDENCY_LAYER],
-            pMbIndexX: [None; MAX_DEPENDENCY_LAYER],
-            pMbIndexY: [None; MAX_DEPENDENCY_LAYER],
-        }
-    }
-
-    /// A coordinate-table region.
-    #[inline]
-    pub fn i16_region_mut(&mut self, kuiOff: u32, kiLen: usize) -> &mut [i16] {
-        &mut self.coords[kuiOff as usize..][..kiLen]
-    }
-
-    /// A block-offset region — the write twin of
-    /// [`EncBlockOffsets`](Self::EncBlockOffsets).
-    #[inline]
-    pub fn i32_block24_mut(&mut self, kuiIdx: u32) -> &mut [i32; 24] {
-        &mut self.blocks[kuiIdx as usize]
-    }
-
-    /// The enc-side block offsets of layer `kiDid` — 16 luma + 8 chroma.
-    ///
-    /// Filled once by `WelsGetEncBlockStrideOffset` at `InitDqLayers`, then read-only
-    /// for the rest of the encode.
-    #[inline]
-    pub fn EncBlockOffsets(&self, kiDid: usize) -> Option<&[i32; 24]> {
-        self.blocks.get(self.pStrideEncBlockOffset[kiDid]? as usize)
-    }
-
-    /// [`EncBlockOffsets`](Self::EncBlockOffsets)' dec-side twin. `kiTid0` is
-    /// `kbBaseTemporalFlag` — 1 for the base temporal layer.
-    #[inline]
-    pub fn DecBlockOffsets(&self, kiDid: usize, kiTid0: usize) -> Option<&[i32; 24]> {
-        self.blocks
-            .get(self.pStrideDecBlockOffset[kiDid][kiTid0]? as usize)
-    }
-
-    /// The macroblock X/Y coordinate tables of layer `kiDid` — one `i16` per macroblock,
-    /// written by `AllocStrideTables` from the same `iMbWidth * iMbHeight` the caller
-    /// passes.
-    #[inline]
-    pub fn MbIndexXY(&self, kiDid: usize, kiMbNum: usize) -> Option<(&[i16], &[i16])> {
-        let (x, y) = (
-            self.pMbIndexX[kiDid]? as usize,
-            self.pMbIndexY[kiDid]? as usize,
-        );
-        Some((&self.coords[x..][..kiMbNum], &self.coords[y..][..kiMbNum]))
-    }
-}
-
 /// The preprocess object as a shared reference — the only route an in-fork body may take.
 #[inline(always)]
 pub fn ctx_vpp_ref(pCtx: &sWelsEncCtx) -> &crate::encoder::wels_preprocess::CWelsPreProcess {
@@ -562,24 +437,23 @@ pub fn with_vpp<R>(
 ) -> R {
     struct RestoreVpp<'a> {
         ctx: &'a mut sWelsEncCtx,
-        vpp: Box<crate::encoder::wels_preprocess::CWelsPreProcess>,
+        vpp: Option<Box<crate::encoder::wels_preprocess::CWelsPreProcess>>,
     }
     impl Drop for RestoreVpp<'_> {
         #[inline]
         fn drop(&mut self) {
-            let vpp = std::mem::replace(
-                &mut self.vpp,
-                Box::new(crate::encoder::wels_preprocess::CWelsPreProcess::default()),
-            );
-            self.ctx.pVpp = Some(vpp);
+            self.ctx.pVpp = self.vpp.take();
         }
     }
     let vpp = pCtx
         .pVpp
         .take()
         .unwrap_or_else(|| Box::new(crate::encoder::wels_preprocess::CWelsPreProcess::default()));
-    let mut guard = RestoreVpp { ctx: pCtx, vpp };
-    f(&mut guard.vpp, guard.ctx)
+    let mut guard = RestoreVpp {
+        ctx: pCtx,
+        vpp: Some(vpp),
+    };
+    f(guard.vpp.as_deref_mut().expect("vpp present"), guard.ctx)
 }
 
 /// Dependency layer `kiDid`. `None` for an index past the list, or an unbuilt slot.
@@ -615,19 +489,6 @@ pub fn ctx_dq_idc_map(pCtx: &mut sWelsEncCtx) -> &mut [SDqIdc] {
     &mut pCtx.pDqIdcMap
 }
 
-/// The three parameter-set arrays as disjoint borrows: `LoadPrevious`
-/// (`paraset_strategy.rs`) writes all three in one call.
-#[inline]
-pub fn ctx_paraset_arrays(
-    pCtx: &mut sWelsEncCtx,
-) -> (&mut [SWelsSPS], &mut [SSubsetSps], &mut [SWelsPPS]) {
-    (
-        &mut pCtx.pSpsArray,
-        &mut pCtx.pSubsetArray,
-        &mut pCtx.pPPSArray,
-    )
-}
-
 /// The five disjoint borrows [`sWelsEncCtx::ltr_family_mut`] hands out.
 ///
 /// One owner per field, so the compiler grants all five at once.
@@ -647,12 +508,13 @@ pub struct LtrFamilyMut<'a> {
 impl sWelsEncCtx {
     /// The MVD cost table — `pCtx->pMvdCostTable`. Empty before `WelsInitEncoderExt`
     /// sizes it.
+    #[cfg(test)]
     #[inline]
     pub fn mvd_cost_table(&self) -> &[u16] {
         &self.pMvdCostTable
     }
 
-    /// [`mvd_cost_table`](Self::mvd_cost_table) for its one writer: `MvdCostInit` fills
+    /// Mutable access to `pMvdCostTable` for its one writer: `MvdCostInit` fills
     /// the whole table once, inside `WelsInitEncoderExt`. The fork only reads it.
     #[inline]
     pub fn mvd_cost_table_mut(&mut self) -> &mut [u16] {
@@ -689,34 +551,16 @@ impl sWelsEncCtx {
         &self.pSpsArray
     }
 
-    /// [`sps_array`](Self::sps_array), mutably. Single-threaded only.
-    #[inline]
-    pub fn sps_array_mut(&mut self) -> &mut [SWelsSPS] {
-        &mut self.pSpsArray
-    }
-
     /// The subset SPS array — see [`sps_array`](Self::sps_array).
     #[inline]
     pub fn subset_array(&self) -> &[SSubsetSps] {
         &self.pSubsetArray
     }
 
-    /// [`subset_array`](Self::subset_array), mutably. Single-threaded only.
-    #[inline]
-    pub fn subset_array_mut(&mut self) -> &mut [SSubsetSps] {
-        &mut self.pSubsetArray
-    }
-
     /// The PPS array — see [`sps_array`](Self::sps_array).
     #[inline]
     pub fn pps_array(&self) -> &[SWelsPPS] {
         &self.pPPSArray
-    }
-
-    /// [`pps_array`](Self::pps_array), mutably. Single-threaded only.
-    #[inline]
-    pub fn pps_array_mut(&mut self) -> &mut [SWelsPPS] {
-        &mut self.pPPSArray
     }
 
     /// A dependency layer's reference list and its long-term-reference state, from one
@@ -846,66 +690,6 @@ impl sWelsEncCtx {
         }
     }
 
-    /// [`ref_list_and_ltr_mut`](Self::ref_list_and_ltr_mut) plus the video-analysis block.
-    ///
-    /// Two LTR bodies (`HandleLTRMarkFeedback`, `LTRMarkProcess`) stamp
-    /// `SVAAFrameInfo::uiValidLongTermPicIdx` / `uiMarkLongTermPicIdx` from inside the loop
-    /// that walks the reference list, so the VAA write and the list borrow are wanted at
-    /// once.
-    #[inline]
-    pub fn vaa_ref_list_and_ltr_mut(
-        &mut self,
-        kiDid: usize,
-    ) -> (
-        Option<&mut SVAAFrameInfo>,
-        Option<&mut SRefList>,
-        &mut SLTRState,
-    ) {
-        let sWelsEncCtx {
-            pVaa,
-            ppRefPicListExt,
-            pLtr,
-            ..
-        } = self;
-        (
-            pVaa.as_deref_mut().map(VaaBlock::base_mut),
-            ppRefPicListExt
-                .get_mut(kiDid)
-                .and_then(|s| s.as_deref_mut()),
-            &mut pLtr[kiDid],
-        )
-    }
-
-    /// The coding parameters and the three parameter-set arrays, from one borrow, for
-    /// `paraset_strategy.rs`.
-    ///
-    /// `WelsGenerateNewSps` and `FindExistingSps` build an SPS from a layer's configuration
-    /// into the SPS array, and `WelsInitSps` writes `uiLevelIdc` back into that
-    /// configuration on the way, so both are mutably live in the same statement.
-    #[inline]
-    pub fn param_and_paraset_arrays_mut(
-        &mut self,
-    ) -> (
-        &mut SWelsSvcCodingParam,
-        &mut [SWelsSPS],
-        &mut [SSubsetSps],
-        &mut [SWelsPPS],
-    ) {
-        let sWelsEncCtx {
-            pSvcParam,
-            pSpsArray,
-            pSubsetArray,
-            pPPSArray,
-            ..
-        } = self;
-        (
-            pSvcParam.get_or_insert_with(|| Box::new(SWelsSvcCodingParam::default())),
-            pSpsArray,
-            pSubsetArray,
-            pPPSArray,
-        )
-    }
-
     /// The coding parameters and one layer's rate-control state, from one borrow.
     ///
     /// Bodies in `rc.rs` bind the layer's `sSpatialLayers[did]` /
@@ -919,26 +703,6 @@ impl sWelsEncCtx {
         } = self;
         (
             pSvcParam.get_or_insert_with(|| Box::new(SWelsSvcCodingParam::default())),
-            &mut pWelsSvcRc[kiDid],
-        )
-    }
-
-    /// The video-analysis block and one layer's rate-control state, from one borrow, for
-    /// `AnalyzePictureComplexity`.
-    ///
-    /// The complexity plugin is handed `&pVaa->sVaaCalcInfo` and the rate controller's two
-    /// GOM arrays `&mut` in the same call, and reads back into
-    /// `pVaa->sComplexityAnalysisParam`.
-    #[inline]
-    pub fn vaa_and_rc_at_mut(
-        &mut self,
-        kiDid: usize,
-    ) -> (Option<&mut SVAAFrameInfo>, &mut SWelsSvcRc) {
-        let sWelsEncCtx {
-            pVaa, pWelsSvcRc, ..
-        } = self;
-        (
-            pVaa.as_deref_mut().map(VaaBlock::base_mut),
             &mut pWelsSvcRc[kiDid],
         )
     }
@@ -1204,15 +968,12 @@ pub struct sWelsEncCtx {
     pub pSvcParam: Option<Box<SWelsSvcCodingParam>>,
     pub iMvRange: i32,
     /// The motion-vector-difference cost table: 52 QP rows of `iMvdCostTableStride`
-    /// entries each. Root: [`sWelsEncCtx::mvd_cost_table`]. Consumers index from the
-    /// zero-MVD origin, `iMvdCostTableSize` into the table so that a negative MVD is a
-    /// negative offset —
+    /// entries each. Consumers index from the zero-MVD origin, `iMvdCostTableSize`
+    /// into the table so that a negative MVD is a negative offset —
     /// [`MvdCostCursor::origin`](crate::safe::mvd_cost::MvdCostCursor::origin).
     pub pMvdCostTable: Vec<u16>,
     pub iMvdCostTableSize: i32,
     pub iMvdCostTableStride: i32,
-    /// `None` before `AllocStrideTables` runs.
-    pub pStrideTab: Option<Box<SStrideTables>>,
     /// The kernel dispatch table.
     ///
     /// A plain `Box`, not an `Option<Box<_>>` like [`pSvcParam`](Self::pSvcParam): the
@@ -1220,7 +981,7 @@ pub struct sWelsEncCtx {
     /// `InitFunctionPointers` writes over it. Root: [`sWelsEncCtx::func_list`].
     pub pFuncList: Box<SWelsFuncPtrList>,
     /// The slice-threading block, `Box`-built by
-    /// `RequestMtResource` and dropped by `ReleaseMtResource`; `None` is
+    /// `RequestMtResource` and torn down on `Drop`; `None` is
     /// "single-threaded encoder".
     pub pSliceThreading: Option<Box<SSliceThreading>>,
     /// The reference strategy's identity — `IWelsReferenceStrategy*` in
@@ -1287,13 +1048,12 @@ pub struct sWelsEncCtx {
     /// `RequestMemorySvc` sizes this from the strategy's `GetNeededSpsNum`; the active
     /// entry is [`iSps`](Self::iSps) below.
     pub pSpsArray: Vec<SWelsSPS>,
-    /// The active SPS, as its position in `pSpsArray`. Resolve it with
-    /// [`ctx_sps`](crate::encoder::svc_encode_slice::ctx_sps).
+    /// The active SPS, as its position in `pSpsArray`. Resolve it with [`ctx_sps_ref`].
     pub iSps: Option<SpsId>,
     /// See [`pSpsArray`](Self::pSpsArray).
     pub pPPSArray: Vec<SWelsPPS>,
     /// The active PPS, as its position in `pPPSArray` — see [`iSps`](Self::iSps). Resolve
-    /// it with [`ctx_pps`](crate::encoder::svc_encode_slice::ctx_pps).
+    /// it with [`layer_pps_ref`](crate::encoder::svc_encode_slice::layer_pps_ref).
     pub iPps: Option<PpsId>,
     /// See [`pSpsArray`](Self::pSpsArray).
     ///
@@ -1322,7 +1082,6 @@ pub struct sWelsEncCtx {
     pub sSpatialIndexMap: [SSpatialPicIndex; MAX_DEPENDENCY_LAYER],
     pub iSliceBufferSize: [i32; MAX_DEPENDENCY_LAYER],
     pub bRefOfCurTidIsLtr: [[bool; MAX_TEMPORAL_LEVEL]; MAX_DEPENDENCY_LAYER],
-    pub iMaxSliceCount: i32,
     pub iActiveThreadsNum: i16,
     /// One row per dependency layer. Root: [`ctx_dq_idc_map`].
     pub pDqIdcMap: Vec<SDqIdc>,
@@ -1335,6 +1094,9 @@ pub struct sWelsEncCtx {
     pub bDeliveryFlag: bool,
     pub uiLastTimestamp: i64,
     pub pDynamicBsBuffer: [Vec<u8>; MAX_THREADS_NUM],
+    /// One reusable single-buffer SEA scratchpad per worker slot, taken out by the
+    /// slice-coding guards and swapped into the active `SSlice` for each slice encode.
+    pub sSeaScratch: [crate::encoder::svc_motion_estimate::SeaScratch; MAX_THREADS_NUM],
 }
 
 impl sWelsEncCtx {
@@ -1359,7 +1121,6 @@ impl sWelsEncCtx {
             pMvdCostTable: Vec::new(),
             iMvdCostTableSize: 0, // paired with the table above
             iMvdCostTableStride: 0,
-            pStrideTab: None,
             pFuncList: Box::new(SWelsFuncPtrList::default()),
             pSliceThreading: None,
 
@@ -1443,7 +1204,6 @@ impl sWelsEncCtx {
             // Whether the reference for this (did, tid) is a long-term one; false until a
             // reference exists at all.
             bRefOfCurTidIsLtr: [[false; MAX_TEMPORAL_LEVEL]; MAX_DEPENDENCY_LAYER],
-            iMaxSliceCount: 0,
             iActiveThreadsNum: 0, // set from iMultipleThreadIdc
 
             pDqIdcMap: Vec::new(),
@@ -1465,6 +1225,11 @@ impl sWelsEncCtx {
             // One dynamic bitstream buffer per thread, allocated on the first slice
             // that needs one.
             pDynamicBsBuffer: std::array::from_fn(|_| Vec::new()),
+            // One reusable SEA scratchpad per worker slot, grown lazily on screen-content
+            // line searches and freed when the encoder drops.
+            sSeaScratch: std::array::from_fn(|_| {
+                crate::encoder::svc_motion_estimate::SeaScratch::default()
+            }),
         }
     }
 }
@@ -1523,7 +1288,7 @@ pub fn InitFunctionPointers(pEncCtx: &mut sWelsEncCtx, _uiCpuFlag: u32) -> i32 {
     );
 
     InitIntraAnalysisVaaInfo(&mut *fl, _uiCpuFlag);
-    InitCoeffFunc(&mut *fl, _uiCpuFlag, kiEntropyCodingModeFlag);
+    fl.eEntropyCoder = EntropyCoder::from_flag(kiEntropyCodingModeFlag);
 
     WelsInitEncodingFuncs(&mut *fl, _uiCpuFlag);
     WelsInitReconstructionFuncs(&mut *fl, _uiCpuFlag);
@@ -1550,17 +1315,6 @@ pub fn InitFunctionPointers(pEncCtx: &mut sWelsEncCtx, _uiCpuFlag: u32) -> i32 {
     }
 
     ENC_RETURN_SUCCESS
-}
-
-/// `set_mb_syn_cavlc.cpp:305`. Selects the coefficient-writing entry points for the
-/// configured entropy coder.
-fn InitCoeffFunc(pFuncList: &mut SWelsFuncPtrList, uiCpuFlag: u32, iEntropyCodingModeFlag: i32) {
-    pFuncList.pfCavlcParamCal = if (uiCpuFlag & WELS_CPU_SSE2) != 0 {
-        crate::simd::kernels::quant::cavlc_param_cal
-    } else {
-        CavlcParamCal_c
-    };
-    pFuncList.eEntropyCoder = EntropyCoder::from_flag(iEntropyCodingModeFlag);
 }
 
 /// Increments the H.264 slice header `frame_num` syntax element for spatial layer `kiDidx`.
@@ -1590,33 +1344,6 @@ pub fn UpdateFrameNum(pEncCtx: &mut sWelsEncCtx, kiDidx: i32) {
     }
 
     pEncCtx.eLastNalPriority[kiDidx as usize] = EWelsNalRefIdc::NRI_PRI_LOWEST;
-}
-
-/// Rolls back the `frame_num` counter if a reference frame encoding attempt fails.
-pub fn LoadBackFrameNum(pEncCtx: &mut sWelsEncCtx, kiDidx: i32) {
-    if pEncCtx.param_opt().is_none() {
-        return;
-    }
-    let Some(kpSps) = ctx_sps_ref(pEncCtx) else {
-        return;
-    };
-    let max_frame_num_minus1 = (1 << kpSps.uiLog2MaxFrameNum) - 1;
-    let kbLastNalWasRef =
-        pEncCtx.eLastNalPriority[kiDidx as usize] != EWelsNalRefIdc::NRI_PRI_LOWEST;
-    let pParamInternal = &mut pEncCtx.param_mut().sDependencyLayers[kiDidx as usize];
-    let mut bNeedFrameNumIncreasing = false;
-
-    if kbLastNalWasRef {
-        bNeedFrameNumIncreasing = true;
-    }
-
-    if bNeedFrameNumIncreasing {
-        if pParamInternal.iFrameNum != 0 {
-            pParamInternal.iFrameNum -= 1;
-        } else {
-            pParamInternal.iFrameNum = max_frame_num_minus1;
-        }
-    }
 }
 
 /// Reinitializes bitstream buffer write offsets and NAL indices.
@@ -1791,43 +1518,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stride_tables_share_regions_and_answer_none_off_the_end() {
-        // Two block-offset regions, then two coordinate ones: the shape
-        // `AllocStrideTables` carves, at its smallest.
-        let mut tab = SStrideTables::new(2, 64);
-        tab.pStrideDecBlockOffset[0][1] = Some(0);
-        // The shared region: two layers, one index.
-        tab.pStrideDecBlockOffset[1][1] = Some(0);
-        tab.pStrideEncBlockOffset[0] = Some(1);
-        tab.pMbIndexX[0] = Some(0);
-        tab.pMbIndexY[0] = Some(32);
-
-        tab.i32_block24_mut(0)[0] = 0x3C3C;
-        tab.i32_block24_mut(1)[0] = 7;
-        tab.i16_region_mut(0, 32)[0] = 3;
-        tab.i16_region_mut(32, 32)[0] = 4;
-
-        assert_eq!(
-            tab.DecBlockOffsets(0, 1).expect("layer 0's dec table")[0],
-            0x3C3C
-        );
-        assert_eq!(tab.EncBlockOffsets(0).expect("layer 0's enc table")[0], 7);
-        let (x, y) = tab.MbIndexXY(0, 32).expect("layer 0's coordinate tables");
-        assert_eq!((x[0], y[0]), (3, 4));
-
-        assert_eq!(
-            tab.DecBlockOffsets(1, 1).expect("layer 1's dec table")[0],
-            0x3C3C,
-            "two layers, one region"
-        );
-        assert!(
-            tab.MbIndexXY(3, 32).is_none(),
-            "None answers the null the field used to hold"
-        );
-        assert!(tab.EncBlockOffsets(3).is_none());
-    }
-
-    #[test]
     fn every_container_accessor_hands_out_sibling_cursors() {
         let mut ctx = Box::new(sWelsEncCtx::new());
 
@@ -1893,37 +1583,6 @@ mod tests {
         assert_eq!(ctx.pFrameBs.len(), ctx.iFrameBsSize as usize);
     }
 
-    /// The context-level read path, before and after the tables exist.
-    #[test]
-    fn ctx_stride_tables_answer_none_before_alloc_and_share_regions_after() {
-        let mut ctx = Box::new(sWelsEncCtx::new());
-        assert!(
-            ctx.pStrideTab.is_none(),
-            "no tables before AllocStrideTables"
-        );
-
-        let mut tab = SStrideTables::new(2, 0);
-        tab.pStrideEncBlockOffset[0] = Some(0);
-        tab.pStrideEncBlockOffset[1] = Some(1);
-        tab.i32_block24_mut(0)[0] = 11;
-        tab.i32_block24_mut(1)[0] = 22;
-        ctx.pStrideTab = Some(Box::new(tab));
-
-        let kpTab = ctx.pStrideTab.as_ref().expect("the tables are installed");
-        let (first, other) = (kpTab.EncBlockOffsets(0), kpTab.EncBlockOffsets(1));
-        let again = kpTab.EncBlockOffsets(0);
-        assert_eq!(
-            (
-                first.expect("layer 0")[0],
-                other.expect("layer 1")[0],
-                again.expect("layer 0")[0]
-            ),
-            (11, 22, 11),
-            "three reads, two regions, and the first answer still live at the third"
-        );
-        assert!(kpTab.EncBlockOffsets(3).is_none());
-    }
-
     /// `sWelsEncCtx::new()` reproduces the zeroed initial state across all fields,
     /// checked exhaustively by destructuring `sWelsEncCtx`.
     #[test]
@@ -1937,7 +1596,6 @@ mod tests {
             pMvdCostTable,
             iMvdCostTableSize,
             iMvdCostTableStride,
-            pStrideTab,
             pFuncList,
             pSliceThreading,
             eRefStrategy,
@@ -1983,7 +1641,6 @@ mod tests {
             sSpatialIndexMap,
             iSliceBufferSize,
             bRefOfCurTidIsLtr,
-            iMaxSliceCount,
             iActiveThreadsNum,
             pDqIdcMap,
             uiStartTimestamp,
@@ -1994,6 +1651,7 @@ mod tests {
             bDeliveryFlag,
             uiLastTimestamp,
             pDynamicBsBuffer,
+            sSeaScratch,
         } = &*built;
 
         assert!(sLogCtx.pfLog.is_none());
@@ -2002,7 +1660,6 @@ mod tests {
         assert!(pMvdCostTable.is_empty());
         assert_eq!(*iMvdCostTableSize, 0);
         assert_eq!(*iMvdCostTableStride, 0);
-        assert!(pStrideTab.is_none());
         assert!(pSliceThreading.is_none());
         assert_eq!(
             *eRefStrategy,
@@ -2060,7 +1717,6 @@ mod tests {
             *bRefOfCurTidIsLtr,
             [[false; MAX_TEMPORAL_LAYER_NUM]; MAX_DEPENDENCY_LAYER]
         );
-        assert_eq!(*iMaxSliceCount, 0);
         assert_eq!(*iActiveThreadsNum, 0);
         assert!(pDqIdcMap.is_empty());
         assert_eq!(*uiStartTimestamp, 0);
@@ -2070,6 +1726,7 @@ mod tests {
         assert!(!*bDeliveryFlag);
         assert_eq!(*uiLastTimestamp, 0);
         assert!(pDynamicBsBuffer.iter().all(Vec::is_empty));
+        assert!(sSeaScratch.iter().all(|s| s.is_empty()));
 
         let stats_are_zero = |s: &crate::encoder::wels_encoder_ext::TagVideoEncoderStatistics| {
             (s.uiWidth, s.uiHeight, s.uiBitRate, s.uiAverageFrameQP) == (0, 0, 0, 0)
@@ -2090,9 +1747,7 @@ mod tests {
         assert!(sEncoderStatistics.iter().all(stats_are_zero));
 
         let fl = &**pFuncList;
-        assert!(fl.pfGetLumaI16x16Pred.iter().all(Option::is_none));
         assert!(fl.pfGetLumaI4x4Pred.iter().all(Option::is_none));
-        assert!(fl.pfGetChromaPred.iter().all(Option::is_none));
         assert!(fl.pfMotionSearch.iter().all(Option::is_none));
         assert!(fl.sMeFuncs.pfSearchMethod.iter().all(Option::is_none));
         assert!(
@@ -2138,10 +1793,6 @@ mod tests {
         UpdateFrameNum(&mut ctx, 0);
         assert_eq!(frame_num(&ctx), 1);
         assert_eq!(ctx.eLastNalPriority[0], EWelsNalRefIdc::NRI_PRI_LOWEST);
-
-        ctx.eLastNalPriority[0] = EWelsNalRefIdc::NRI_PRI_HIGH;
-        LoadBackFrameNum(&mut ctx, 0);
-        assert_eq!(frame_num(&ctx), 0);
     }
 
     #[test]
@@ -2167,38 +1818,21 @@ mod tests {
         let ret = InitFunctionPointers(&mut ctx, 0);
         assert_eq!(ret, ENC_RETURN_SUCCESS);
 
-        // Each assertion reads the table back through its owner rather than binding one
-        // reference: the `InitCoeffFunc` call below writes the table.
-        //
         // The predictor table is the one installer whose slots are still `Option`, and
         // `WelsInitIntraPredFuncs` is the first call in the chain.
         assert!(
-            ctx.pFuncList
-                .pfGetLumaI16x16Pred
-                .iter()
-                .any(Option::is_some),
+            ctx.pFuncList.pfGetLumaI4x4Pred.iter().any(Option::is_some),
             "InitFunctionPointers must walk its installer chain"
         );
         // `pfInterMd` is not asserted: `InitFunctionPointers` never sets it, it is assigned
         // per slice (`svc_encode_slice.cpp:733/736`).
-        //
-        // What is asserted is that the flag reached the entropy coder. `param` defaults to
-        // `iEntropyCodingModeFlag == 0`; the other arm goes through `InitCoeffFunc` rather
-        // than a second `InitFunctionPointers`, which would allocate a second
-        // parameter-set strategy over the first.
         assert_eq!(ctx.pFuncList.eEntropyCoder, EntropyCoder::Cavlc);
-        InitCoeffFunc(ctx.func_list_mut(), 0, 1);
-        assert_eq!(ctx.pFuncList.eEntropyCoder, EntropyCoder::Cabac);
+        assert_eq!(EntropyCoder::from_flag(1), EntropyCoder::Cabac);
 
         assert!(ctx.pFuncList.pfDeblocking.pfDeblockingFilterSlice.is_some());
     }
 }
 
-// WELS_CPU_* flags: one definition, in `common/cpu_core.rs`.
-pub use crate::common::cpu_core::{
-    WELS_CPU_AVX, WELS_CPU_AVX2, WELS_CPU_FMA, WELS_CPU_MMX, WELS_CPU_MMXEXT, WELS_CPU_NEON,
-    WELS_CPU_SSE, WELS_CPU_SSE2, WELS_CPU_SSE3, WELS_CPU_SSE41, WELS_CPU_SSE42, WELS_CPU_SSSE3,
-};
 use crate::encoder::deblocking::DeblockingInit;
 use crate::encoder::decode_mb_aux::WelsInitReconstructionFuncs;
 use crate::encoder::encode_mb_aux::WelsInitEncodingFuncs;
@@ -2207,7 +1841,6 @@ use crate::encoder::sample::WelsInitSampleSadFunc;
 use crate::encoder::svc_encode_slice::{LayerIdx, ctx_sps_ref};
 use crate::encoder::svc_mode_decision::WelsInitSCDPskipFunc;
 use crate::encoder::svc_motion_estimate::WelsInitMeFunc;
-use crate::encoder::svc_set_mb_syn_cavlc::CavlcParamCal_c;
 use crate::encoder::vlc_encoder::BsWriter;
 
 #[cfg(test)]

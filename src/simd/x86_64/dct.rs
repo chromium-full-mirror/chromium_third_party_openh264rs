@@ -496,12 +496,6 @@ pub fn idct_t4_rec(rec: &mut PlaneCursorMut<'_>, pred: &PlaneCursor<'_>, dct: &[
     idct_t4_rec_sse2(rec, pred, dct, sse2_token());
 }
 
-/// [`idct_t4_rec`] in place on `rec`.
-#[inline(always)]
-pub fn idct_t4_rec_in_place(rec: &mut PlaneCursorMut<'_>, dct: &[i16; 16]) {
-    idct_res_add_pred(rec, dct)
-}
-
 /// IDCT over four 4x4 blocks forming an 8x8 quadrant.
 ///
 /// C++: `WelsIDctFourT4Rec_sse2`, `codec/common/x86/dct.asm`.
@@ -510,7 +504,7 @@ pub fn idct_four_t4_rec(rec: &mut PlaneCursorMut<'_>, pred: &PlaneCursor<'_>, dc
     idct_four_t4_rec_sse2(rec, pred, dct, sse2_token());
 }
 
-/// [`idct_t4_rec_in_place`] over four 4x4 blocks forming an 8x8 quadrant.
+/// 4x4 inverse integer DCT added in place over four 4x4 blocks forming an 8x8 quadrant.
 #[inline(always)]
 pub fn idct_four_t4_rec_in_place(rec: &mut PlaneCursorMut<'_>, dct: &[i16; 64]) {
     idct_four_t4_rec_in_place_sse2(rec, dct, sse2_token());
@@ -790,18 +784,6 @@ mod tests {
 
     const SUBS: [(isize, isize); 4] = [(0, 0), (4, 0), (0, 4), (4, 4)];
     const QUADS: [(isize, isize); 4] = [(0, 0), (8, 0), (0, 8), (8, 8)];
-
-    #[test]
-    fn idct_t4_rec_in_place_matches_the_scalar() {
-        let mut seed = 0x0DDB_1A5E_5BAD_5EEDu64;
-        let (mut pa, mut pb) = twin_planes(&mut seed);
-        let dct: [i16; 16] = coeffs(&mut seed);
-
-        idct_t4_rec_in_place_c(&mut pa.cursor_mut(5, 7), &dct);
-        idct_t4_rec_in_place(&mut pb.cursor_mut(5, 7), &dct);
-
-        assert_eq!(pa.as_slice(), pb.as_slice());
-    }
 
     #[test]
     fn idct_four_t4_rec_matches_four_scalar_blocks() {

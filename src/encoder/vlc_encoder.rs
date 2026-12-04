@@ -52,18 +52,6 @@ pub enum ECtxBlockCat {
 /// holding no buffer reference — the buffer arrives as `&mut [u8]` on every call.
 pub use crate::safe::bits::BsWriter;
 
-/// CAVLC codeword table item.
-/// Matches `TagCavlcTableItem` in `codec/encoder/core/inc/set_mb_syn_cavlc.h`.
-#[repr(C)]
-#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
-pub struct TagCavlcTableItem {
-    pub uiBits: u16,
-    pub uiLen: u8,
-    pub uiSuffixLength: u8,
-}
-
-pub type SCavlcTableItem = TagCavlcTableItem;
-
 // ============================================================================
 // CAVLC Lookup Tables
 // ============================================================================
@@ -685,20 +673,6 @@ pub fn BsSizeUE(kiValue: u32) -> u32 {
     }
 }
 
-/// Calculate the bit length of a signed Exp-Golomb code.
-#[inline(always)]
-pub fn BsSizeSE(kiValue: i32) -> u32 {
-    if kiValue == 0 {
-        1
-    } else if kiValue > 0 {
-        let iTmpValue = ((kiValue as u32) << 1) - 1;
-        BsSizeUE(iTmpValue)
-    } else {
-        let iTmpValue = ((-kiValue) as u32) << 1;
-        BsSizeUE(iTmpValue)
-    }
-}
-
 /// Write an unsigned Exp-Golomb code (`ue(v)`).
 #[inline(always)]
 pub fn BsWriteUE(buf: &mut [u8], pBs: &mut BsWriter, kuiValue: u32) -> i32 {
@@ -711,12 +685,6 @@ pub fn BsWriteUE(buf: &mut [u8], pBs: &mut BsWriter, kuiValue: u32) -> i32 {
 pub fn BsWriteSE(buf: &mut [u8], pBs: &mut BsWriter, kiValue: i32) -> i32 {
     pBs.write_se(buf, kiValue);
     if pBs.is_overflow() { -1 } else { 0 }
-}
-
-/// Write a truncated Exp-Golomb code (`te(v)`).
-#[inline(always)]
-pub fn BsWriteTE(buf: &mut [u8], pBs: &mut BsWriter, kiX: i32, kuiValue: u32) {
-    pBs.write_te(buf, kiX, kuiValue);
 }
 
 /// Get the current bitstream write cursor position in bits.

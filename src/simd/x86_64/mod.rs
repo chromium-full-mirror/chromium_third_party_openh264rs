@@ -13,7 +13,6 @@ pub(super) use crate::simd::tokens::{sse2_token, ssse3_token};
 /// LLVM lowers to single `movdqu`/`movq`/`movd`/`vmovdqu` instructions without raw
 /// pointers or `unsafe` blocks.
 #[forbid(unsafe_code)]
-#[allow(dead_code)]
 pub(super) mod lanes {
     use core::arch::x86_64::*;
 
@@ -91,12 +90,6 @@ pub(super) mod lanes {
     #[inline]
     pub(super) fn to8(v: __m128i) -> [u8; 8] {
         _mm_cvtsi128_si64(v).to_ne_bytes()
-    }
-
-    #[target_feature(enable = "sse2")]
-    #[inline]
-    pub(super) fn to4(v: __m128i) -> [u8; 4] {
-        _mm_cvtsi128_si32(v).to_ne_bytes()
     }
 
     #[target_feature(enable = "sse2")]

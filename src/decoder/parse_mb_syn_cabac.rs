@@ -80,33 +80,16 @@ pub const CTX_NUM_CBP: i32 = 4;
 pub const LIST_0: usize = 0;
 pub const LIST_1: usize = 1;
 pub const LIST_A: usize = 2;
-pub const MV_A: usize = 2;
 
-pub const REF_NOT_AVAIL: i8 = -2;
 pub const REF_NOT_IN_LIST: i8 = -1;
 
-pub const ERR_NONE: i32 = 0;
-pub const ERR_LEVEL_SLICE_DATA: i32 = 6;
-pub const ERR_LEVEL_MB_DATA: i32 = 7;
+use crate::decoder::error_code::{
+    ERR_CABAC_NO_BS_TO_READ, ERR_INFO_INVALID_REF_INDEX, ERR_INFO_INVALID_SUB_MB_TYPE,
+    ERR_INFO_REFERENCE_PIC_LOST, ERR_LEVEL_MB_DATA, ERR_LEVEL_SLICE_DATA, ERR_NONE,
+    GENERATE_ERROR_NO,
+};
 
-pub const ERR_INFO_INVALID_SUB_MB_TYPE: i32 = 1037;
-pub const ERR_INFO_INVALID_REF_INDEX: i32 = 1040;
-pub const ERR_INFO_REFERENCE_PIC_LOST: i32 = 1075;
-pub const ERR_CABAC_NO_BS_TO_READ: i32 = 201;
-
-pub const dsRefLost: i32 = 0x02;
 pub const dsBitstreamError: i32 = 0x04;
-pub const ERROR_CON_DISABLE: ERROR_CON_IDC = ERROR_CON_IDC::ERROR_CON_DISABLE;
-
-#[inline(always)]
-pub const fn GENERATE_ERROR_NO(iErrLevel: i32, iErrInfo: i32) -> i32 {
-    (iErrLevel << 16) | (iErrInfo & 0xFFFF)
-}
-
-// Slice Types
-pub const P_SLICE: u8 = 0;
-pub const B_SLICE: u8 = 1;
-pub const I_SLICE: u8 = 2;
 
 // Macroblock Types
 pub const MB_TYPE_INTRA4x4: u32 = 0x00000001;
@@ -121,9 +104,6 @@ pub const MB_TYPE_SKIP: u32 = 0x00000100;
 pub const MB_TYPE_INTRA_PCM: u32 = 0x00000200;
 pub const MB_TYPE_DIRECT: u32 = 0x00000800;
 pub const MB_TYPE_P0L0: u32 = 0x00001000;
-pub const MB_TYPE_P1L0: u32 = 0x00002000;
-pub const MB_TYPE_P0L1: u32 = 0x00004000;
-pub const MB_TYPE_P1L1: u32 = 0x00008000;
 
 pub const SUB_MB_TYPE_8x8: u32 = 0x00000001;
 pub const SUB_MB_TYPE_8x4: u32 = 0x00000002;
@@ -164,10 +144,6 @@ pub const fn IS_Inter_8x8(t: u32) -> bool {
 #[inline(always)]
 pub const fn IS_SUB_8x8(t: u32) -> bool {
     (t & SUB_MB_TYPE_8x8) != 0
-}
-#[inline(always)]
-pub const fn IS_SUB_8x4(t: u32) -> bool {
-    (t & SUB_MB_TYPE_8x4) != 0
 }
 #[inline(always)]
 pub const fn IS_SUB_4x8(t: u32) -> bool {
@@ -608,37 +584,21 @@ pub const g_kuiDequantCoeff8x8: [[u16; 64]; 52] = [
 
 pub use crate::decoder::parse_mb_syn_cavlc::SWelsNeighAvail;
 
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct SSubPictureLimits {
-    pub iMinVmv: i16,
-    pub iMaxVmv: i16,
-}
-
-pub use crate::decoder::decoder_context::{
-    Picture, SDecodingParam as SDecoderParam, SLogContext, SPicture, SRefPic, SWelsDecoderContext,
-};
-pub use crate::decoder::decoder_core::{DqLayerState, SLayerInfo};
-pub use crate::decoder::parameter_sets::SSps;
-pub use crate::decoder::slice::{EWelsSliceType, SSlice, SSliceHeader, SSliceHeaderExt};
+pub use crate::decoder::decoder_context::SPicture;
+pub use crate::decoder::decoder_core::DqLayerState;
+pub use crate::decoder::slice::EWelsSliceType;
 use crate::safe::mb_grid::MbArray;
 
 // ============================================================================
 // Helper Utilities & Math Primitives
 // ============================================================================
 
-pub use crate::common::macros::WelsMedian;
-
-pub use crate::decoder::decoder_core::GetThreadCount;
 // Used by the B-slice motion-info branches in ParseInterBMotionInfoCabac.
 pub use crate::decoder::decode_slice::WELS_MIN;
 pub use crate::decoder::decode_slice::{
-    SPartMbInfo, g_ksInterBSubMbTypeInfo, g_ksInterPSubMbTypeInfo,
-};
-pub use crate::decoder::decode_slice::{
     g_kCacheNzcScanIdx, g_kuiCache30ScanIdx, g_kuiDequantCoeff, g_kuiScan4,
 };
-use crate::decoder::error_concealment::ERROR_CON_IDC;
+pub use crate::decoder::decode_slice::{g_ksInterBSubMbTypeInfo, g_ksInterPSubMbTypeInfo};
 pub use crate::decoder::mv_pred::{
     FillSpatialDirect8x8Mv, FillTemporalDirect8x8Mv, PredInter8x16Mv, PredInter16x8Mv, PredMv,
     SubMbType, Update8x8RefIdx, UpdateP8x16MotionInfo, UpdateP16x8MotionInfo,
@@ -857,19 +817,6 @@ pub fn UpdateP8x8DirectCabac(pCurDqLayer: &mut DqLayerState, iPartIdx: i32) {
     pDirect[iScan4Idx + 1] = 1;
     pDirect[iScan4Idx + 4] = 1;
     pDirect[iScan4Idx + 5] = 1;
-}
-
-pub fn UpdateP16x16DirectCabac(pCurDqLayer: &mut DqLayerState) {
-    let iMbXy = pCurDqLayer.iMbXyIndex as usize;
-    let pDirect = pCurDqLayer.grid.direct.get_mut(iMbXy);
-    for i in (0..16).step_by(4) {
-        let kuiScan4Idx = g_kuiScan4[i] as usize;
-        let kuiScan4IdxPlus4 = 4 + kuiScan4Idx;
-        pDirect[kuiScan4Idx] = 1;
-        pDirect[kuiScan4Idx + 1] = 1;
-        pDirect[kuiScan4IdxPlus4] = 1;
-        pDirect[kuiScan4IdxPlus4 + 1] = 1;
-    }
 }
 
 pub fn UpdateP16x16MvdCabac(pCurDqLayer: &mut DqLayerState, pMvd: &[i16; 2], iListIdx: i8) {
@@ -1967,7 +1914,7 @@ pub fn ParseInterPMotionInfoCabac(
             pMv[0] = pMv[0].wrapping_add(pMvd[0]);
             pMv[1] = pMv[1].wrapping_add(pMvd[1]);
 
-            UpdateP16x16MotionInfo(&mut *pCurDqLayer, Some(&mut *pDec), LIST_0, iRef[0], &pMv);
+            UpdateP16x16MotionInfo(&mut *pCurDqLayer, &mut *pDec, LIST_0, iRef[0], &pMv);
             UpdateP16x16MvdCabac(pCurDqLayer, &pMvd, LIST_0 as i8);
         }
         MB_TYPE_16x8 => {
@@ -2060,7 +2007,7 @@ pub fn ParseInterPMotionInfoCabac(
 
                 UpdateP16x8MotionInfo(
                     &mut *pCurDqLayer,
-                    Some(&mut *pDec),
+                    &mut *pDec,
                     pMotionVector,
                     pRefIndex,
                     LIST_0,
@@ -2154,7 +2101,7 @@ pub fn ParseInterPMotionInfoCabac(
 
                 UpdateP8x16MotionInfo(
                     &mut *pCurDqLayer,
-                    Some(&mut *pDec),
+                    &mut *pDec,
                     pMotionVector,
                     pRefIndex,
                     LIST_0,
@@ -2523,13 +2470,7 @@ pub fn ParseInterBMotionInfoCabac(
             }
             let mv2: [i16; 2] = [pMv[0], pMv[1]];
             let mvd2: [i16; 2] = [pMvd[0], pMvd[1]];
-            UpdateP16x16MotionInfo(
-                &mut *pCurDqLayer,
-                Some(&mut *pDec),
-                listIdx,
-                iRef[listIdx],
-                &mv2,
-            );
+            UpdateP16x16MotionInfo(&mut *pCurDqLayer, &mut *pDec, listIdx, iRef[listIdx], &mv2);
             UpdateP16x16MvdCabac(pCurDqLayer, &mvd2, listIdx as i8);
         }
     } else if IS_INTER_16x8(mbType) {
@@ -2623,7 +2564,7 @@ pub fn ParseInterBMotionInfoCabac(
                 let mvd2: [i16; 2] = [pMvd[0], pMvd[1]];
                 UpdateP16x8MotionInfo(
                     &mut *pCurDqLayer,
-                    Some(&mut *pDec),
+                    &mut *pDec,
                     pMotionVector,
                     pRefIndex,
                     listIdx,
@@ -2725,7 +2666,7 @@ pub fn ParseInterBMotionInfoCabac(
                 let mvd2: [i16; 2] = [pMvd[0], pMvd[1]];
                 UpdateP8x16MotionInfo(
                     &mut *pCurDqLayer,
-                    Some(&mut *pDec),
+                    &mut *pDec,
                     pMotionVector,
                     pRefIndex,
                     listIdx,
@@ -2839,7 +2780,7 @@ pub fn ParseInterBMotionInfoCabac(
                 if iDirectSpatialMvPredFlag != 0 {
                     FillSpatialDirect8x8Mv(
                         &mut *pCurDqLayer,
-                        Some(&mut *pDec),
+                        &mut *pDec,
                         iIdx8,
                         pSubPartCount[i],
                         pPartW[i],
@@ -2876,7 +2817,7 @@ pub fn ParseInterBMotionInfoCabac(
                     ref_idx_list[LIST_1][i] = iRef[LIST_1];
                     FillTemporalDirect8x8Mv(
                         &mut *pCurDqLayer,
-                        Some(&mut *pDec),
+                        &mut *pDec,
                         iIdx8,
                         pSubPartCount[i],
                         pPartW[i],

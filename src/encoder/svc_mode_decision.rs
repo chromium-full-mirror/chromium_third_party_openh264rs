@@ -40,7 +40,6 @@ use crate::encoder::encode_mb_aux::copy_block_to_cursor;
 pub use crate::encoder::encoder_context::EWelsSliceType;
 pub use crate::encoder::encoder_context::SMVComponentUnit;
 pub use crate::encoder::encoder_context::SMVUnitXY;
-pub use crate::encoder::encoder_context::SPicData;
 pub use crate::encoder::encoder_context::sWelsEncCtx;
 pub use crate::encoder::md::SMB;
 pub use crate::encoder::md::SMbCache;
@@ -48,13 +47,10 @@ pub use crate::encoder::md::SWelsMD;
 pub use crate::encoder::md::{MB_BLOCK4x4_NUM, MB_BLOCK8x8_NUM, MB_LUMA_CHROMA_BLOCK4x4_NUM};
 use crate::encoder::md::{PredictSad, PredictSadSkip, WelsMedian};
 use crate::encoder::md::{mem_pred_chroma_off, mem_pred_luma_off};
-pub use crate::encoder::param_svc::SWelsPPS;
-pub use crate::encoder::picture::SPicture;
 pub use crate::encoder::picture::SScreenBlockFeatureStorage;
 use crate::encoder::picture::{EncPicBand, RecPicBand, SlicePicBands};
 use crate::encoder::svc_encode_mb::{WelsEncInterY, WelsEncRecI16x16Y};
 pub use crate::encoder::svc_encode_slice::SDqLayer;
-pub use crate::encoder::svc_encode_slice::SLayerInfo;
 pub use crate::encoder::svc_encode_slice::SSlice;
 use crate::encoder::svc_encode_slice::current_layer_expect;
 use crate::encoder::svc_encode_slice::{
@@ -65,9 +61,6 @@ use crate::encoder::svc_set_mb_syn_cavlc::IS_INTRA16x16;
 use crate::encoder::vlc_encoder::BsSizeUE;
 pub use crate::encoder::wels_func_ptr_def::SWelsFuncPtrList;
 pub use crate::encoder::wels_preprocess::EStaticBlockIdc;
-pub use crate::encoder::wels_preprocess::SScrollDetectionParam;
-pub use crate::encoder::wels_preprocess::SVAACalcResult;
-pub use crate::encoder::wels_preprocess::SVAAFrameInfo;
 pub use crate::encoder::wels_preprocess::SVAAFrameInfoExt;
 use crate::safe::mvd_cost::MvdCostCursor;
 use crate::safe::plane::{PlaneCursor, PlaneCursorMut};
@@ -160,11 +153,9 @@ pub const MB_TYPE_16x16: Mb_Type = 0x00000008;
 pub const MB_TYPE_16x8: Mb_Type = 0x00000010;
 pub const MB_TYPE_8x16: Mb_Type = 0x00000020;
 pub const MB_TYPE_8x8: Mb_Type = 0x00000040;
-pub const MB_TYPE_8x8_REF0: Mb_Type = 0x00000080;
 pub const MB_TYPE_SKIP: Mb_Type = 0x00000100;
 pub const MB_TYPE_INTRA_PCM: Mb_Type = 0x00000200;
 pub const MB_TYPE_INTRA_BL: Mb_Type = 0x00000400;
-pub const MB_TYPE_DIRECT: Mb_Type = 0x00000800;
 pub const MB_TYPE_BACKGROUND: Mb_Type = 0x00010000;
 
 pub const MB_TYPE_INTRA: Mb_Type =
@@ -174,8 +165,6 @@ pub const MB_TYPE_INTRA: Mb_Type =
 pub const SUB_MB_TYPE_8x8: u8 = 0x01;
 
 // Slice Types
-pub const P_SLICE: i32 = 0;
-pub const B_SLICE: i32 = 1;
 pub const I_SLICE: i32 = 2;
 
 // Block Sizes for Cost Functions
@@ -198,6 +187,7 @@ pub const g_kuiMbCountScan4Idx: [u8; 24] = [
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[allow(clippy::upper_case_acronyms)]
 pub enum ESkipModes {
     STATIC = 0,
     SCROLLED = 1,
@@ -215,25 +205,6 @@ pub type pJudgeSkipFun = fn(
 // Core Structures
 // ============================================================================
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct SSampleDealingPicData {
-    pub pEncMb: [*mut u8; 3],
-    pub pRefMb: [*mut u8; 3],
-    pub pCsMb: [*mut u8; 3],
-}
-
-impl Default for SSampleDealingPicData {
-    fn default() -> Self {
-        Self {
-            pEncMb: [std::ptr::null_mut(); 3],
-            pRefMb: [std::ptr::null_mut(); 3],
-            pCsMb: [std::ptr::null_mut(); 3],
-        }
-    }
-}
-
-// wels_func_ptr_def.h:127 takes uint8_t*, not const uint8_t*.
 use crate::encoder::encoder_context::dq_layer_ref;
 use crate::encoder::md::MdSliceCtx;
 pub use crate::encoder::md::PSampleSadSatdCostFunc;
@@ -478,6 +449,9 @@ fn VaaBackgroundMbDataUpdate(sc: &MdSliceCtx<'_>, enc: &mut EncPicBand<'_>, pCur
 ///
 /// C++: `WelsMdBackgroundMbEnc`,
 /// `codec/encoder/core/src/svc_base_layer_md.cpp:1352`.
+// Keep out-of-line so LLVM's single-caller internal-linkage inliner does not
+// bloat `WelsMdInterJudgeBGDPskip`'s fast P-Skip path with a large stack frame.
+#[inline(never)]
 pub fn WelsMdBackgroundMbEnc(
     pEncCtx: &sWelsEncCtx,
     pWelsMd: &mut SWelsMD<'_>,
@@ -1762,6 +1736,8 @@ pub fn JudgeScrollSkip(
     bTryScrollSkip
 }
 
+// Keep out-of-line so `MdInterSCDPskipProcess`'s skip fast path stays compact.
+#[inline(never)]
 pub fn SvcMdSCDMbEnc(
     pEncCtx: &sWelsEncCtx,
     pWelsMd: &mut SWelsMD<'_>,
@@ -2168,6 +2144,8 @@ pub fn SetScrollingMvToMdNull(_pVaaExt: Option<&SVAAFrameInfoExt>, _pWelsMd: &mu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoder::encoder_context::SPicData;
+    use crate::encoder::picture::SPicture;
 
     /// `SetBlockStaticIdcToMd` reads the right four bytes of the right row: the store
     /// is given three rows with different contents and the second is selected.

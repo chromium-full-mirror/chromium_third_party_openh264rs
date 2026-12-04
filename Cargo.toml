@@ -27,6 +27,10 @@ cxx-api = ["dep:cxx", "dep:cxx-build"]
 # entry point to the scalar body, and clears the feature word so the `pfXxx` tables
 # install the scalar directly.
 scalar = []
+# Exposes internal codec modules (`common`, `decoder`, `encoder`, `processing`, `safe`,
+# `simd`) for `benches/kernel_bench.rs`. Off in production and default test builds so
+# `#![deny(dead_code, unused_imports)]` enforces internal reachability.
+bench-internals = []
 
 [[bin]]
 name = "gen_sources_gni"
@@ -37,18 +41,20 @@ name = "encode_bench"
 harness = false
 
 # Per-kernel scalar / intrinsics timing.
+# Run with: `cargo bench --bench kernel_bench --features bench-internals`
+# (gated on `bench-internals` because internal modules are `pub(crate)` by default).
 [[bench]]
 name = "kernel_bench"
 harness = false
+required-features = ["bench-internals"]
 
 [[bench]]
 name = "decode_1080p_bench"
 harness = false
 
 # This is a DSP codec, and unoptimised it decodes like one: at Cargo's default
-# `opt-level = 0` a single 1280x720 CABAC conformance asset took 62s, and the large
-# `VID_*_temporal_direct` streams were the whole of the debug suite's tail. `opt-level =
-# 3` cuts that to 4.5s for a few seconds of extra build time.
+# `opt-level = 0` a single 1280x720 CABAC conformance asset took ~62s. `opt-level = 3`
+# cuts that to ~4.5s for a few seconds of extra build time.
 #
 # Both check flags stay on, and they are the reason a debug test run exists at all:
 # `overflow-checks` turns a C++ signed overflow into a loud Rust panic, and
@@ -56,11 +62,7 @@ harness = false
 # release — cost worth keeping, and never to be traded away for speed.
 #
 # `[profile.bench]` inherits from `release`, not from here, so benchmark numbers are
-# untouched. `rust_enc` is its own workspace root with its own identical profile.
-#
-# One consequence to watch: a debug build running at near-release speed widens every
-# thread window, so a load-sensitive race that the old pace held shut can appear here.
-# `multithread_decoder_test` is the exposed surface.
+# untouched.
 [profile.dev]
 opt-level = 3
 debug-assertions = true

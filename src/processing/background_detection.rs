@@ -44,7 +44,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::encoder::wels_preprocess::{SBGDInterface, SPixMap, SVAACalcResult};
+use crate::encoder::wels_preprocess::{SPixMap, SVAACalcResult};
 
 use super::vaacalc::{RET_INVALIDPARAM, RET_SUCCESS};
 
@@ -123,11 +123,6 @@ pub struct BgdPlanes<'a> {
 }
 
 impl CBackgroundDetection {
-    /// `CBackgroundDetection::Set`. It has no state to take.
-    pub fn Set(&mut self, _param: &SBGDInterface) -> i32 {
-        RET_SUCCESS
-    }
-
     /// `CBackgroundDetection::Process` — `BackgroundDetection.cpp`. `calc` is the
     /// VAA statistics of this picture pair.
     pub fn Process(
@@ -551,7 +546,6 @@ mod tests {
                 iRectWidth: w,
                 iRectHeight: h,
             },
-            ..SPixMap::default()
         }
     }
 

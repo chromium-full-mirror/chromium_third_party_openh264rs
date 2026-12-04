@@ -34,18 +34,7 @@
 //!
 //! `codec/decoder/core/inc/bit_stream.h`, `codec/decoder/core/src/bit_stream.cpp`.
 
-// Error codes matching `codec/decoder/core/inc/error_code.h`
-pub const ERR_NONE: i32 = 0;
-pub const ERR_INVALID_PARAMETERS: i32 = 1;
-pub const ERR_MALLOC_FAILED: i32 = 2;
-pub const ERR_API_FAILED: i32 = 3;
-
-pub const ERR_INFO_COMMON_BASE: i32 = 1;
-pub const ERR_INFO_OUT_OF_MEMORY: i32 = ERR_INFO_COMMON_BASE;
-pub const ERR_INFO_INVALID_ACCESS: i32 = ERR_INFO_COMMON_BASE + 1; // 2
-pub const ERR_INFO_INVALID_PTR: i32 = ERR_INFO_COMMON_BASE + 2;
-pub const ERR_INFO_INVALID_PARAM: i32 = ERR_INFO_COMMON_BASE + 3;
-pub const ERR_INFO_READ_OVERFLOW: i32 = ERR_INFO_COMMON_BASE + 10;
+pub use crate::decoder::error_code::{ERR_INFO_OUT_OF_MEMORY, ERR_INVALID_PARAMETERS, ERR_NONE};
 
 use crate::safe::bits::BsCursor;
 
@@ -89,6 +78,7 @@ impl RawDataBuffer {
 
     /// Wraps existing bytes (tests; the write position starts at the end so the
     /// content reads as already-appended payload).
+    #[cfg(test)]
     pub fn from_vec(buf: Vec<u8>) -> Self {
         let cur = buf.len();
         Self { buf, cur }
@@ -98,11 +88,6 @@ impl RawDataBuffer {
     #[inline]
     pub fn len(&self) -> usize {
         self.buf.len()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.buf.is_empty()
     }
 
     /// The write position — `pCurPos - pHead`.
@@ -342,7 +327,7 @@ pub fn InitReadBits(buf: &[u8], cursor: &mut BsCursor, iEndOffset: isize) -> i32
 /// Matches `int32_t DecInitBits (PBitStringAux pBitString, const uint8_t* kpBuf, const int32_t kiSize)`
 /// in `bit_stream.cpp`. The body is [`BsCursor::init`] over the window derived from the
 /// owning buffer at `start` ([`RawDataBuffer::window_from`]). The
-/// `(kiSize + 7) >> 3 <= 0` case returns [`ERR_INFO_INVALID_ACCESS`] from `init`.
+/// `(kiSize + 7) >> 3 <= 0` case returns `ERR_INFO_INVALID_ACCESS` from `init`.
 pub fn DecInitBits(pReader: &mut BsReader, raw: &RawDataBuffer, start: usize, kiSize: i32) -> i32 {
     match BsCursor::init(raw.window_from(start), kiSize) {
         Ok(cursor) => {
@@ -384,6 +369,7 @@ pub fn rbsp_to_ebsp(src: &[u8], dst: &mut [u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decoder::error_code::{ERR_INFO_INVALID_ACCESS, ERR_INFO_READ_OVERFLOW};
 
     /// The reader reads [`READER_SLOP`] bytes past the RBSP it is handed; these tests
     /// supply the slack the decoder's raw buffer always has.

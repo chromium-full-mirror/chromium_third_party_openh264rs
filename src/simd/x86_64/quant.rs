@@ -708,15 +708,15 @@ pub fn cavlc_param_cal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::common_tables::{g_kiQuantInterFF, g_kiQuantMF};
     use crate::encoder::decode_mb_aux::{
         dequant_4x4 as scalar_dequant_4x4, dequant_four_4x4 as scalar_dequant_four_4x4,
         dequant_ihadamard_4x4 as scalar_dequant_ihadamard_4x4,
     };
     use crate::encoder::encode_mb_aux::{
-        G_KI_QUANT_INTER_FF, g_kiQuantMF, get_none_zero_count as scalar_get_none_zero_count,
-        hadamard_t4_dc as scalar_hadamard_t4_dc, quant_4x4 as scalar_quant_4x4,
-        quant_4x4_dc as scalar_quant_4x4_dc, quant_four_4x4 as scalar_quant_four_4x4,
-        quant_four_4x4_max as scalar_quant_four_4x4_max,
+        get_none_zero_count as scalar_get_none_zero_count, hadamard_t4_dc as scalar_hadamard_t4_dc,
+        quant_4x4 as scalar_quant_4x4, quant_4x4_dc as scalar_quant_4x4_dc,
+        quant_four_4x4 as scalar_quant_four_4x4, quant_four_4x4_max as scalar_quant_four_4x4_max,
     };
 
     fn lcg(seed: &mut u64) -> i16 {
@@ -729,7 +729,7 @@ mod tests {
     #[test]
     fn test_quant_4x4_parity() {
         let mut seed = 42u64;
-        let ff = G_KI_QUANT_INTER_FF.0[16];
+        let ff = g_kiQuantInterFF[16];
         let mf = g_kiQuantMF[16];
 
         for _ in 0..100 {
@@ -769,7 +769,7 @@ mod tests {
     #[test]
     fn test_quant_four_4x4_parity() {
         let mut seed = 999u64;
-        let ff = G_KI_QUANT_INTER_FF.0[22];
+        let ff = g_kiQuantInterFF[22];
         let mf = g_kiQuantMF[22];
 
         for _ in 0..50 {
@@ -789,7 +789,7 @@ mod tests {
     #[test]
     fn test_quant_four_4x4_max_parity() {
         let mut seed = 7777u64;
-        let ff = G_KI_QUANT_INTER_FF.0[28];
+        let ff = g_kiQuantInterFF[28];
         let mf = g_kiQuantMF[28];
 
         for _ in 0..50 {
@@ -1080,7 +1080,7 @@ mod tests {
         // (cycling inter and intra FF rows so every QP table entry is exercised).
         for qp in 0..52usize {
             let mf = g_kiQuantMF[qp];
-            for &ff in &[G_KI_QUANT_INTER_FF.0[qp], G_KI_QUANT_INTER_FF.0[qp + 6]] {
+            for &ff in &[g_kiQuantInterFF[qp], g_kiQuantInterFF[qp + 6]] {
                 // Edge-case 16-lane and 64-lane blocks at every (qp, intra/inter) pair.
                 let edge16: [i16; 16] = [
                     i16::MIN,
@@ -1129,7 +1129,7 @@ mod tests {
             }
 
             // Full -32768..=32767 sweep across all 52 QPs.
-            let ff = G_KI_QUANT_INTER_FF.0[qp + (qp & 1) * 6];
+            let ff = g_kiQuantInterFF[qp + (qp & 1) * 6];
             let (dc_ff, dc_mf) = (ff[0] << 1, mf[0] >> 1);
             for chunk_idx in 0..1024usize {
                 let base = (chunk_idx * 64) as i32 + (i16::MIN as i32);

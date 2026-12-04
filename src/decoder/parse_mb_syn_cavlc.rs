@@ -62,35 +62,13 @@ pub const fn max_level_prefix_for_profile(profile_idc: u8) -> i32 {
 pub const LIST_0: usize = 0;
 pub const LIST_1: usize = 1;
 pub const LIST_A: usize = 2;
-pub const MV_A: usize = 2;
 
 pub const REF_NOT_AVAIL: i8 = -2;
 pub const REF_NOT_IN_LIST: i8 = -1;
 
-pub const ERR_NONE: i32 = 0;
-pub const ERR_LEVEL_SLICE_DATA: i32 = 6;
-pub const ERR_LEVEL_MB_DATA: i32 = 7;
-
-pub const ERR_INVALID_INTRA4X4_MODE: i32 = -1;
-pub const ERR_INFO_INVALID_SUB_MB_TYPE: i32 = 1037;
-pub const ERR_INFO_INVALID_REF_INDEX: i32 = 1040;
-pub const ERR_INFO_CAVLC_INVALID_LEVEL: i32 = 1044;
-pub const ERR_INFO_CAVLC_INVALID_TOTAL_COEFF_OR_TRAILING_ONES: i32 = 1045;
-pub const ERR_INFO_CAVLC_INVALID_ZERO_LEFT: i32 = 1046;
-pub const ERR_INFO_CAVLC_INVALID_RUN_BEFORE: i32 = 1047;
-pub const ERR_INFO_INVALID_I4x4_PRED_MODE: i32 = 1050;
-pub const ERR_INFO_INVALID_I16x16_PRED_MODE: i32 = 1051;
-pub const ERR_INFO_INVALID_I_CHROMA_PRED_MODE: i32 = 1052;
-pub const ERR_INFO_UNSUPPORTED_ILP: i32 = 1064;
-pub const ERR_INFO_REFERENCE_PIC_LOST: i32 = 1075;
+use crate::decoder::error_code::*;
 
 pub const dsBitstreamError: i32 = 0x04;
-pub const ERROR_CON_DISABLE: i32 = 0;
-
-#[inline(always)]
-pub const fn GENERATE_ERROR_NO(iErrLevel: i32, iErrInfo: i32) -> i32 {
-    (iErrLevel << 16) | (iErrInfo & 0xFFFF)
-}
 
 // AVC Macroblock Types
 pub const MB_TYPE_INTRA4x4: u32 = 0x00000001;
@@ -105,17 +83,12 @@ pub const MB_TYPE_SKIP: u32 = 0x00000100;
 pub const MB_TYPE_INTRA_PCM: u32 = 0x00000200;
 pub const MB_TYPE_DIRECT: u32 = 0x00000800;
 pub const MB_TYPE_P0L0: u32 = 0x00001000;
-pub const MB_TYPE_P1L0: u32 = 0x00002000;
-pub const MB_TYPE_P0L1: u32 = 0x00004000;
-pub const MB_TYPE_P1L1: u32 = 0x00008000;
 
 pub const SUB_MB_TYPE_8x8: u32 = 0x00000001;
 pub const SUB_MB_TYPE_8x4: u32 = 0x00000002;
 pub const SUB_MB_TYPE_4x8: u32 = 0x00000004;
 pub const SUB_MB_TYPE_4x4: u32 = 0x00000008;
 
-pub const MB_TYPE_INTRA: u32 =
-    MB_TYPE_INTRA4x4 | MB_TYPE_INTRA16x16 | MB_TYPE_INTRA8x8 | MB_TYPE_INTRA_PCM;
 pub const MB_TYPE_INTER: u32 = MB_TYPE_16x16
     | MB_TYPE_16x8
     | MB_TYPE_8x16
@@ -125,24 +98,12 @@ pub const MB_TYPE_INTER: u32 = MB_TYPE_16x16
     | MB_TYPE_DIRECT;
 
 #[inline(always)]
-pub const fn IS_INTRA4x4(t: u32) -> bool {
-    t == MB_TYPE_INTRA4x4
-}
-#[inline(always)]
-pub const fn IS_INTRA8x8(t: u32) -> bool {
-    t == MB_TYPE_INTRA8x8
-}
-#[inline(always)]
 pub const fn IS_INTRANxN(t: u32) -> bool {
     (t & (MB_TYPE_INTRA4x4 | MB_TYPE_INTRA8x8)) != 0
 }
 #[inline(always)]
 pub const fn IS_INTRA16x16(t: u32) -> bool {
     (t & MB_TYPE_INTRA16x16) != 0
-}
-#[inline(always)]
-pub const fn IS_INTRA(t: u32) -> bool {
-    (t & MB_TYPE_INTRA) != 0
 }
 #[inline(always)]
 pub const fn IS_INTER(t: u32) -> bool {
@@ -242,10 +203,6 @@ pub const CHROMA_AC_U_INTER: i32 = 15;
 pub const CHROMA_AC_V_INTER: i32 = 16;
 pub const LUMA_DC_AC_INTRA_8: i32 = 17;
 pub const LUMA_DC_AC_INTER_8: i32 = 18;
-
-pub const P_SLICE: i32 = 0;
-pub const B_SLICE: i32 = 1;
-pub const I_SLICE: i32 = 2;
 
 // ============================================================================
 // Core Data Structures
@@ -386,18 +343,12 @@ pub fn InitVlcTable(pVlcTable: &mut SVlcTable) {
 use crate::decoder::decoder_context::{PicRefs, SliceCtx};
 pub use crate::decoder::picture::SPicture;
 
-pub use crate::decoder::parameter_sets::{SLevelLimits, SPps, SSps};
-pub use crate::decoder::slice::{SSliceHeader, SSliceHeaderExt};
-
-pub use crate::decoder::dec_golomb::g_kuiPrefix8BitsTable;
 use crate::decoder::dec_golomb::{BsGetOneBit, BsGetSe, BsGetTe0, BsGetUe};
-pub use crate::decoder::decode_slice::{
-    ERR_INFO_BS_INCOMPLETE, SPartMbInfo, g_ksInterBSubMbTypeInfo, g_ksInterPSubMbTypeInfo,
-};
+pub use crate::decoder::decode_slice::{g_ksInterBSubMbTypeInfo, g_ksInterPSubMbTypeInfo};
 pub use crate::decoder::decode_slice::{
     g_kuiCache30ScanIdx, g_kuiCache48CountScan4Idx, g_kuiDequantCoeff, g_kuiScan4, g_kuiScan8,
 };
-pub use crate::decoder::decoder_core::{DqLayerState, SLayerInfo, SSlice, SWelsDecoderContext};
+pub use crate::decoder::decoder_core::DqLayerState;
 use crate::decoder::mv_pred::{
     FillSpatialDirect8x8Mv, FillTemporalDirect8x8Mv, MapColToList0, PredBDirectTemporal,
     PredInter8x16Mv, PredInter16x8Mv, PredMv, PredMvBDirectSpatial, SubMbType, Update8x8RefIdx,
@@ -432,25 +383,6 @@ pub fn SHIFT_BUFFER(pBitsCache: &mut SReadBitsCache<'_>) {
         let shift = 32u32.wrapping_sub(pBitsCache.uiRemainBits as u32);
         pBitsCache.uiCache32Bit |= b23.wrapping_shl(shift);
     }
-}
-
-#[inline(always)]
-pub fn GetPrefixBits(mut uiValue: u32) -> u32 {
-    let mut iNumBit = 0u32;
-    if (uiValue & 0xffff0000) != 0 {
-        uiValue >>= 16;
-        iNumBit += 16;
-    }
-    if (uiValue & 0xff00) != 0 {
-        uiValue >>= 8;
-        iNumBit += 8;
-    }
-    if (uiValue & 0xf0) != 0 {
-        uiValue >>= 4;
-        iNumBit += 4;
-    }
-    iNumBit += g_kuiPrefix8BitsTable[(uiValue & 0x0f) as usize];
-    32 - iNumBit
 }
 
 #[inline(always)]
@@ -662,7 +594,7 @@ pub static g_kuiVlcTrailingOneTotalCoeffTable: [[u8; 2]; 62] = [
 pub fn GetNeighborAvailMbType(
     pNeighAvail: &mut SWelsNeighAvail,
     pCurDqLayer: Option<&DqLayerState>,
-    pDec: Option<&SPicture>,
+    pDec: &SPicture,
 ) {
     let Some(pCurDqLayer) = pCurDqLayer else {
         return;
@@ -736,31 +668,23 @@ pub fn GetNeighborAvailMbType(
             na.iTopCbp = 0;
         }
 
-        na.iLeftType = if na.iLeftAvail != 0
-            && let Some(pic) = pDec
-        {
-            *pic.pMbType.get(iLeftXy as usize)
+        na.iLeftType = if na.iLeftAvail != 0 {
+            *pDec.pMbType.get(iLeftXy as usize)
         } else {
             0
         };
-        na.iTopType = if na.iTopAvail != 0
-            && let Some(pic) = pDec
-        {
-            *pic.pMbType.get(iTopXy as usize)
+        na.iTopType = if na.iTopAvail != 0 {
+            *pDec.pMbType.get(iTopXy as usize)
         } else {
             0
         };
-        na.iLeftTopType = if na.iLeftTopAvail != 0
-            && let Some(pic) = pDec
-        {
-            *pic.pMbType.get(iLeftTopXy as usize)
+        na.iLeftTopType = if na.iLeftTopAvail != 0 {
+            *pDec.pMbType.get(iLeftTopXy as usize)
         } else {
             0
         };
-        na.iRightTopType = if na.iRightTopAvail != 0
-            && let Some(pic) = pDec
-        {
-            *pic.pMbType.get(iRightTopXy as usize)
+        na.iRightTopType = if na.iRightTopAvail != 0 {
+            *pDec.pMbType.get(iRightTopXy as usize)
         } else {
             0
         };
@@ -1294,7 +1218,7 @@ pub fn ParseInterInfo(
                 return ret;
             }
             iMv[1] = iMv[1].wrapping_add(iCode as i16);
-            UpdateP16x16MotionInfo(&mut *pCurDqLayer, Some(&mut *pDec), 0, iRefIdx as i8, &iMv);
+            UpdateP16x16MotionInfo(&mut *pCurDqLayer, &mut *pDec, 0, iRefIdx as i8, &iMv);
         }
         MB_TYPE_16x8 => {
             let mut iRefIdx = [0i32; 2];
@@ -1358,7 +1282,7 @@ pub fn ParseInterInfo(
                 iMv[1] = iMv[1].wrapping_add(iCode as i16);
                 UpdateP16x8MotionInfo(
                     &mut *pCurDqLayer,
-                    Some(&mut *pDec),
+                    &mut *pDec,
                     iMvArray,
                     iRefIdxArray,
                     0,
@@ -1434,7 +1358,7 @@ pub fn ParseInterInfo(
                 iMv[1] = iMv[1].wrapping_add(iCode as i16);
                 UpdateP8x16MotionInfo(
                     &mut *pCurDqLayer,
-                    Some(&mut *pDec),
+                    &mut *pDec,
                     iMvArray,
                     iRefIdxArray,
                     0,
@@ -1779,7 +1703,7 @@ pub fn ParseInterBInfo(
             }
             UpdateP16x16MotionInfo(
                 &mut *pCurDqLayer,
-                Some(&mut *pDec),
+                &mut *pDec,
                 listIdx,
                 ref_idx_list[listIdx][0],
                 &iMv,
@@ -1847,7 +1771,7 @@ pub fn ParseInterBInfo(
                 }
                 UpdateP16x8MotionInfo(
                     &mut *pCurDqLayer,
-                    Some(&mut *pDec),
+                    &mut *pDec,
                     iMvArray,
                     iRefIdxArray,
                     listIdx,
@@ -1917,7 +1841,7 @@ pub fn ParseInterBInfo(
                 }
                 UpdateP8x16MotionInfo(
                     &mut *pCurDqLayer,
-                    Some(&mut *pDec),
+                    &mut *pDec,
                     iMvArray,
                     iRefIdxArray,
                     listIdx,
@@ -2041,7 +1965,7 @@ pub fn ParseInterBInfo(
                 if iDirectSpatialMvPredFlag != 0 {
                     FillSpatialDirect8x8Mv(
                         &mut *pCurDqLayer,
-                        Some(&mut *pDec),
+                        &mut *pDec,
                         iIdx8,
                         pSubPartCount[i],
                         pPartW[i],
@@ -2077,7 +2001,7 @@ pub fn ParseInterBInfo(
                     Update8x8RefIdx(&mut *pCurDqLayer, &mut *pDec, iIdx8, LIST_1, iRef[LIST_1]);
                     FillTemporalDirect8x8Mv(
                         &mut *pCurDqLayer,
-                        Some(&mut *pDec),
+                        &mut *pDec,
                         iIdx8,
                         pSubPartCount[i],
                         pPartW[i],
@@ -2682,25 +2606,6 @@ pub fn CavlcGetTrailingOnesAndTotalCoeff(
 }
 
 #[inline(always)]
-pub fn ParseCoeffToken(
-    uiTotalCoeff: &mut u8,
-    uiTrailingOnes: &mut u8,
-    pBitsCache: &mut SReadBitsCache<'_>,
-    pVlcTable: &SVlcTable,
-    bChromaDc: bool,
-    nC: i8,
-) -> i32 {
-    CavlcGetTrailingOnesAndTotalCoeff(
-        uiTotalCoeff,
-        uiTrailingOnes,
-        pBitsCache,
-        pVlcTable,
-        bChromaDc,
-        nC,
-    )
-}
-
-#[inline(always)]
 pub fn CavlcGetLevelVal(
     iLevel: &mut [i32; 16],
     pBitsCache: &mut SReadBitsCache<'_>,
@@ -2828,17 +2733,6 @@ pub fn CavlcGetTotalZeros(
 }
 
 #[inline(always)]
-pub fn ParseTotalZeros(
-    iZerosLeft: &mut i32,
-    pBitsCache: &mut SReadBitsCache<'_>,
-    uiTotalCoeff: u8,
-    pVlcTable: &SVlcTable,
-    bChromaDc: bool,
-) -> i32 {
-    CavlcGetTotalZeros(iZerosLeft, pBitsCache, uiTotalCoeff, pVlcTable, bChromaDc)
-}
-
-#[inline(always)]
 pub fn CavlcGetRunBefore(
     iRun: &mut [i32; 16],
     pBitsCache: &mut SReadBitsCache<'_>,
@@ -2891,17 +2785,6 @@ pub fn CavlcGetRunBefore(
     }
     iRun[total - 1] = iZerosLeft;
     iUsedBits
-}
-
-#[inline(always)]
-pub fn ParseRunBefore(
-    iRun: &mut [i32; 16],
-    pBitsCache: &mut SReadBitsCache<'_>,
-    uiTotalCoeff: u8,
-    pVlcTable: &SVlcTable,
-    iZerosLeft: i32,
-) -> i32 {
-    CavlcGetRunBefore(iRun, pBitsCache, uiTotalCoeff, pVlcTable, iZerosLeft)
 }
 
 #[inline(always)]
@@ -3237,37 +3120,6 @@ pub fn WelsResidualBlockCavlc8x8(
     ERR_NONE
 }
 
-#[inline(always)]
-pub fn WelsParseMbCavlcResidual(
-    pVlcTable: &SVlcTable,
-    pNonZeroCountCache: &mut [u8; 48],
-    buf: &[u8],
-    pBs: &mut BsCursor,
-    iIndex: i32,
-    iMaxNumCoeff: i32,
-    kpZigzagTable: &[u8],
-    iResidualProperty: i32,
-    pTCoeff: &mut [i16],
-    uiQp: u8,
-    pCtx: &mut SliceCtx<'_>,
-) -> i32 {
-    {
-        WelsResidualBlockCavlc(
-            pVlcTable,
-            pNonZeroCountCache,
-            buf,
-            pBs,
-            iIndex,
-            iMaxNumCoeff,
-            kpZigzagTable,
-            iResidualProperty,
-            pTCoeff,
-            uiQp,
-            pCtx,
-        )
-    }
-}
-
 // ============================================================================
 // Unit Tests
 // ============================================================================
@@ -3275,6 +3127,7 @@ pub fn WelsParseMbCavlcResidual(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decoder::decoder_context::SWelsDecoderContext;
 
     #[test]
     fn test_non_zero_count_average() {
@@ -3339,7 +3192,7 @@ mod tests {
         {
             let mut ctx = SWelsDecoderContext::new_boxed();
             let mut view = crate::decoder::decoder_context::test_slice_ctx(&mut ctx, &vlc_table);
-            let res = WelsParseMbCavlcResidual(
+            let res = WelsResidualBlockCavlc(
                 view.pVlcTable,
                 &mut non_zero_cache,
                 &buf,
@@ -3375,7 +3228,7 @@ mod tests {
 
         let mut ctx = SWelsDecoderContext::new_boxed();
         let mut view = crate::decoder::decoder_context::test_slice_ctx(&mut ctx, &vlc_table);
-        let res = WelsParseMbCavlcResidual(
+        let res = WelsResidualBlockCavlc(
             view.pVlcTable,
             &mut non_zero_cache,
             &buf,

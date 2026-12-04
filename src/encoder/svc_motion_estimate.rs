@@ -44,7 +44,6 @@ pub use crate::encoder::encoder_context::SMVUnitXY;
 pub use crate::encoder::md::SSampleDealingFunc;
 pub use crate::encoder::picture::SPicture;
 pub use crate::encoder::picture::SScreenBlockFeatureStorage;
-pub use crate::encoder::slice_multi_threading::SSliceCtx;
 pub use crate::encoder::svc_encode_slice::SDqLayer;
 pub use crate::encoder::svc_encode_slice::SSlice;
 pub use crate::encoder::wels_func_ptr_def::SWelsFuncPtrList;
@@ -58,27 +57,21 @@ pub const CAMERA_STARTMV_RANGE: i32 = 64;
 pub const ITERATIVE_TIMES: i32 = 16;
 pub const CAMERA_MV_RANGE: i32 = CAMERA_STARTMV_RANGE + ITERATIVE_TIMES; // 80
 pub const CAMERA_MVD_RANGE: i32 = (CAMERA_MV_RANGE + 1) << 1; // 162
-pub const MB_WIDTH_LUMA: i32 = 16;
-pub const BASE_MV_MB_NMB: i32 = (2 * CAMERA_MV_RANGE / MB_WIDTH_LUMA) - 1; // 9
 pub const CAMERA_HIGHLAYER_MVD_RANGE: i32 = 243;
 pub const EXPANDED_MV_RANGE: i32 = 504;
 pub const EXPANDED_MVD_RANGE: i32 = (504 + 1) << 1; // 1010
 pub const INTPEL_NEEDED_MARGIN: i32 = 3;
-pub const MAX_VERTICAL_MV_RANGE: i32 = 1024;
 
 // Motion Search Method Bitmask Flags
 pub const ME_DIA: u32 = 0x01;
 pub const ME_CROSS: u32 = 0x02;
 pub const ME_FME: u32 = 0x04;
-pub const ME_FULL: u32 = 0x10;
 pub const ME_DIA_CROSS: u32 = ME_DIA | ME_CROSS; // 0x03
 pub const ME_DIA_CROSS_FME: u32 = ME_DIA_CROSS | ME_FME; // 0x07
 
 // Feature Search Hash and Threshold Constants
 pub const LIST_SIZE_SUM_16x16: usize = 0x0FF01; // 65281
 pub const LIST_SIZE_SUM_8x8: usize = 0x03FC1; // 16321
-pub const LIST_SIZE_MSE_16x16: usize = 0x00878; // 2168
-pub const LIST_SIZE: i32 = 0x10000; // 65536
 
 pub const FME_DEFAULT_FEATURE_INDEX: i32 = 0;
 pub const FMESWITCH_DEFAULT_GOODFRAME_NUM: u8 = 2;
@@ -95,12 +88,6 @@ pub const BLOCK_4x4: usize = 4;
 pub const BLOCK_8x4: usize = 5;
 pub const BLOCK_4x8: usize = 6;
 pub const BLOCK_SIZE_ALL: usize = 7;
-
-// Return Codes
-pub const ENC_RETURN_SUCCESS: i32 = 0;
-pub const ENC_RETURN_MEMALLOCERR: i32 = 0x01;
-pub const ENC_RETURN_UNSUPPORTED_PARA: i32 = 0x02;
-pub const ENC_RETURN_UNEXPECTED: i32 = 0x04;
 
 /// Quantization Step Lookup Table ($16 \times Q_{\text{step}}$ for $\text{QP} \in [0, 51]$)
 pub static QStepx16ByQp: [i32; 52] = [
@@ -273,6 +260,7 @@ pub type PLineFullSearchFunc = fn(
     kiMinMv: i16,
     kiMaxMv: i16,
     bVerticalSearch: bool,
+    pSeaScratch: &mut SeaScratch,
 );
 
 pub type PInitializeHashforFeatureFunc = fn(
@@ -907,33 +895,73 @@ pub fn CheckDirectionalMvFalse(
 // min(best, pMe.uiSadCost) is skipped. The first minimum below uiSadCost always
 // passes, so the result the caller uses is unchanged.
 
-/// Per-thread scratch for [`sea_line_search`]; grown on demand, never cleared.
-#[derive(Default)]
-struct SeaScratch {
-    a0: Vec<u16>,
-    a1: Vec<u16>,
-    w0: Vec<u16>,
-    w1: Vec<u16>,
-    bound: Vec<u16>,
+/// Reusable single-buffer scratch for [`sea_line_search`]; grown on demand, never cleared.
+///
+/// One instance lives per worker slot on [`crate::encoder::encoder_context::sWelsEncCtx::sSeaScratch`]
+/// (at most `MAX_THREADS_NUM` allocations per encoder, freed when the encoder drops) and is
+/// temporarily swapped into the active [`SSlice::sSeaScratch`] for each slice encode via
+/// [`crate::encoder::svc_encode_slice::with_sea_scratch`].
+#[derive(Default, Debug)]
+pub struct SeaScratch {
+    buf: Vec<u16>,
 }
 
 impl SeaScratch {
-    #[inline]
-    fn reserve(&mut self, line: usize, n: usize) {
-        for v in [&mut self.a0, &mut self.a1, &mut self.w0, &mut self.w1] {
-            if v.len() < line {
-                v.resize(line, 0);
-            }
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, total: usize) {
+        self.buf.resize(total, 0);
+    }
+
+    /// Ensures `buf` holds the five contiguous scratch slices needed for a line search
+    /// over `n` candidates (`line = n + N - 1`, `win = n + N / 2`) and returns
+    /// `(a0, a1, w0, w1, bound)`.
+    ///
+    /// Each sub-slice stride is rounded up to 32 `u16`s (64 bytes) so `a1`, `w0`, `w1`,
+    /// and `bound` start on cache-line-aligned offsets instead of odd `u16` boundaries
+    /// that split SIMD loads and stores across cache lines.
+    #[inline(always)]
+    fn partition(
+        &mut self,
+        line: usize,
+        win: usize,
+        n: usize,
+    ) -> (&mut [u16], &mut [u16], &mut [u16], &mut [u16], &mut [u16]) {
+        let line_stride = (line + 31) & !31;
+        let win_stride = (win + 31) & !31;
+        let total = 2 * line_stride + 2 * win_stride + n;
+        if self.buf.len() < total {
+            self.grow(total);
         }
-        if self.bound.len() < n {
-            self.bound.resize(n, 0);
+        let (a0, rest) = self.buf[..total].split_at_mut(line_stride);
+        let (a1, rest) = rest.split_at_mut(line_stride);
+        let (w0, rest) = rest.split_at_mut(win_stride);
+        let (w1, bound) = rest.split_at_mut(win_stride);
+        (
+            &mut a0[..line],
+            &mut a1[..line],
+            &mut w0[..win],
+            &mut w1[..win],
+            bound,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserve_for_test(&mut self, len: usize) {
+        if self.buf.len() < len {
+            self.buf.resize(len, 0);
         }
     }
-}
-
-thread_local! {
-    static SEA_SCRATCH: std::cell::RefCell<SeaScratch> =
-        std::cell::RefCell::new(SeaScratch::default());
 }
 
 /// Quadrant sums `[TL, TR, BL, BR]` of the `N`x`N` block at `c`.
@@ -973,6 +1001,7 @@ fn sea_window_sum<const H: usize>(src: &[u16], dst: &mut [u16]) {
 /// Line search over `n` candidates; candidate `i`'s MV cost is `mvd[4 * i]`.
 /// Returns `(cost, index)`, matching the plain loop whenever `cost < uiAccept`.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn sea_line_search<const N: usize>(
     sad_fn: PSampleSadSatdCostFunc,
     cEnc: &PlaneCursor<'_>,
@@ -982,81 +1011,70 @@ fn sea_line_search<const N: usize>(
     iFixedMvd: u16,
     mvd: &[u16],
     uiAccept: u32,
+    s: &mut SeaScratch,
 ) -> (u32, usize) {
     let half = N / 2;
     let line = n + N - 1;
     let [eTL, eTR, eBL, eBR] = sea_block_quads::<N>(cEnc);
 
-    SEA_SCRATCH.with_borrow_mut(|s| {
-        s.reserve(line, n);
-        let SeaScratch {
-            a0,
-            a1,
-            w0,
-            w1,
-            bound,
-        } = s;
-        let (a0, a1) = (&mut a0[..line], &mut a1[..line]);
-        let (w0, w1) = (&mut w0[..n + half], &mut w1[..n + half]);
-        let bound = &mut bound[..n];
+    let (a0, a1, w0, w1, bound) = s.partition(line, n + half, n);
 
-        // `w0`/`w1`: left/right (vertical) or top/bottom (horizontal) half sums
-        // over a window of `half` along the line.
-        let e;
-        if vertical {
-            kernels::me::sea_row_half_sums::<N>(&cRefStart, a0, a1);
-            e = [eTL, eBL, eTR, eBR];
-        } else {
-            kernels::me::sea_col_half_sums::<N>(&cRefStart, a0, a1);
-            e = [eTL, eTR, eBL, eBR];
-        }
-        if N == 16 {
-            sea_window_sum::<8>(a0, w0);
-            sea_window_sum::<8>(a1, w1);
-        } else {
-            sea_window_sum::<4>(a0, w0);
-            sea_window_sum::<4>(a1, w1);
-        }
-        kernels::me::sea_bounds(w0, w1, half, e, iFixedMvd, mvd, bound);
+    // `w0`/`w1`: left/right (vertical) or top/bottom (horizontal) half sums
+    // over a window of `half` along the line.
+    let e;
+    if vertical {
+        kernels::me::sea_row_half_sums::<N>(&cRefStart, a0, a1);
+        e = [eTL, eBL, eTR, eBR];
+    } else {
+        kernels::me::sea_col_half_sums::<N>(&cRefStart, a0, a1);
+        e = [eTL, eTR, eBL, eBR];
+    }
+    if N == 16 {
+        sea_window_sum::<8>(a0, w0);
+        sea_window_sum::<8>(a1, w1);
+    } else {
+        sea_window_sum::<4>(a0, w0);
+        sea_window_sum::<4>(a1, w1);
+    }
+    kernels::me::sea_bounds(w0, w1, half, e, iFixedMvd, mvd, bound);
 
-        // Visit candidates in order, skipping those with bound >= min(best, uiAccept).
-        let mut uiThresh = uiAccept;
-        let mut uiBestCost = u32::MAX;
-        let mut iBest = 0usize;
-        let mut visit = |i: usize, b: u16, uiThresh: &mut u32| {
-            if (b as u32) < *uiThresh {
-                let cRef = if vertical {
-                    cRefStart.advance(0, i as isize)
-                } else {
-                    cRefStart.advance(i as isize, 0)
-                };
-                let uiCost = (sad_fn(cEnc, &cRef) as u32) + iFixedMvd as u32 + mvd[4 * i] as u32;
-                if uiCost < uiBestCost {
-                    uiBestCost = uiCost;
-                    iBest = i;
-                    *uiThresh = (*uiThresh).min(uiCost);
-                }
-            }
-        };
-        const GROUP: usize = 16;
-        let (groups, rest) = bound.as_chunks::<GROUP>();
-        for (g, group) in groups.iter().enumerate() {
-            let mut mask = 0u32;
-            for (j, &b) in group.iter().enumerate() {
-                mask |= (((b as u32) < uiThresh) as u32) << j;
-            }
-            while mask != 0 {
-                let j = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                visit(g * GROUP + j, group[j], &mut uiThresh);
+    // Visit candidates in order, skipping those with bound >= min(best, uiAccept).
+    let mut uiThresh = uiAccept;
+    let mut uiBestCost = u32::MAX;
+    let mut iBest = 0usize;
+    let mut visit = |i: usize, b: u16, uiThresh: &mut u32| {
+        if (b as u32) < *uiThresh {
+            let cRef = if vertical {
+                cRefStart.advance(0, i as isize)
+            } else {
+                cRefStart.advance(i as isize, 0)
+            };
+            let uiCost = (sad_fn(cEnc, &cRef) as u32) + iFixedMvd as u32 + mvd[4 * i] as u32;
+            if uiCost < uiBestCost {
+                uiBestCost = uiCost;
+                iBest = i;
+                *uiThresh = (*uiThresh).min(uiCost);
             }
         }
-        let base = n - rest.len();
-        for (j, &b) in rest.iter().enumerate() {
-            visit(base + j, b, &mut uiThresh);
+    };
+    const GROUP: usize = 16;
+    let (groups, rest) = bound.as_chunks::<GROUP>();
+    for (g, group) in groups.iter().enumerate() {
+        let mut mask = 0u32;
+        for (j, &b) in group.iter().enumerate() {
+            mask |= (((b as u32) < uiThresh) as u32) << j;
         }
-        (uiBestCost, iBest)
-    })
+        while mask != 0 {
+            let j = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            visit(g * GROUP + j, group[j], &mut uiThresh);
+        }
+    }
+    let base = n - rest.len();
+    for (j, &b) in rest.iter().enumerate() {
+        visit(base + j, b, &mut uiThresh);
+    }
+    (uiBestCost, iBest)
 }
 
 /// Left/right half sums of each `N`-wide row at `c`, one row per entry of `a0`.
@@ -1152,6 +1170,7 @@ pub fn sea_bounds_c(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn LineFullSearch_c(
     sdf: &SSampleDealingFunc,
     pMe: &mut SWelsME<'_>,
@@ -1161,6 +1180,7 @@ pub fn LineFullSearch_c(
     iMinMv: i16,
     iMaxMv: i16,
     bVerticalSearch: bool,
+    pSeaScratch: &mut SeaScratch,
 ) {
     let block_size = pMe.uiBlockSize as usize;
     let pSad = sdf.pfSampleSad[block_size];
@@ -1220,6 +1240,7 @@ pub fn LineFullSearch_c(
                 iFixedMvd,
                 mvd,
                 pMe.uiSadCost,
+                pSeaScratch,
             )
         } else {
             sea_line_search::<8>(
@@ -1231,6 +1252,7 @@ pub fn LineFullSearch_c(
                 iFixedMvd,
                 mvd,
                 pMe.uiSadCost,
+                pSeaScratch,
             )
         };
         uiBestCost = uiCost;
@@ -1317,6 +1339,7 @@ pub fn WelsMotionCrossSearch(
             pSlice.sMvStartMin.iMvY,
             pSlice.sMvStartMax.iMvY,
             true,
+            &mut pSlice.sSeaScratch,
         );
     }
 
@@ -1331,6 +1354,7 @@ pub fn WelsMotionCrossSearch(
                 pSlice.sMvStartMin.iMvX,
                 pSlice.sMvStartMax.iMvX,
                 false,
+                &mut pSlice.sSeaScratch,
             );
         }
     }
@@ -1416,7 +1440,7 @@ pub fn SetMeMethod(uiMethod: u32, pSearchMethodFunc: &mut Option<PSearchMethodFu
 
 // Feature Search (FME / Screen Content Coding)
 
-/// The per-block twin of [`SumOf8x8SingleBlock_c`] — what the
+/// Per-block 8x8 pixel sum (`SumOf8x8SingleBlock_c`) — what the
 /// `pfCalculateSingleBlockFeature` slot holds.
 pub fn sum_of_8x8_single_block(cRef: &PlaneCursor<'_>) -> i32 {
     let mut iSum = 0i32;
@@ -1439,46 +1463,6 @@ pub fn sum_of_16x16_single_block(cRef: &PlaneCursor<'_>) -> i32 {
         for &b in row {
             iSum += b as i32;
         }
-    }
-    iSum
-}
-
-pub fn SumOf8x8SingleBlock_c(kpRef: &[u8], kiRefStride: i32) -> i32 {
-    let mut iSum = 0i32;
-    for r in 0..8 {
-        let kiOff = r * kiRefStride as usize;
-        iSum += kpRef[kiOff] as i32
-            + kpRef[kiOff + 1] as i32
-            + kpRef[kiOff + 2] as i32
-            + kpRef[kiOff + 3] as i32
-            + kpRef[kiOff + 4] as i32
-            + kpRef[kiOff + 5] as i32
-            + kpRef[kiOff + 6] as i32
-            + kpRef[kiOff + 7] as i32;
-    }
-    iSum
-}
-
-pub fn SumOf16x16SingleBlock_c(kpRef: &[u8], kiRefStride: i32) -> i32 {
-    let mut iSum = 0i32;
-    for r in 0..16 {
-        let kiOff = r * kiRefStride as usize;
-        iSum += kpRef[kiOff] as i32
-            + kpRef[kiOff + 1] as i32
-            + kpRef[kiOff + 2] as i32
-            + kpRef[kiOff + 3] as i32
-            + kpRef[kiOff + 4] as i32
-            + kpRef[kiOff + 5] as i32
-            + kpRef[kiOff + 6] as i32
-            + kpRef[kiOff + 7] as i32
-            + kpRef[kiOff + 8] as i32
-            + kpRef[kiOff + 9] as i32
-            + kpRef[kiOff + 10] as i32
-            + kpRef[kiOff + 11] as i32
-            + kpRef[kiOff + 12] as i32
-            + kpRef[kiOff + 13] as i32
-            + kpRef[kiOff + 14] as i32
-            + kpRef[kiOff + 15] as i32;
     }
     iSum
 }
@@ -2047,12 +2031,9 @@ pub fn UpdateFMESwitchNull(_pCurLayer: &mut SDqLayer) {}
 pub struct SFeatureSearchPreparation {
     /// Feature of every block (8x8), begin with the point — `svc_enc_frame.h:62`.
     pub pFeatureOfBlock: Vec<u16>,
-    /// index of hash strategy
-    pub uiFeatureStrategyIndex: u8,
     /* for FME frame-level switch */
     pub bFMESwitchFlag: bool,
     pub uiFMEGoodFrameCount: u8,
-    pub iHighFreMbCount: i32,
 }
 
 impl SFeatureSearchPreparation {
@@ -2072,10 +2053,8 @@ impl SFeatureSearchPreparation {
         };
         Self {
             pFeatureOfBlock: vec![0u16; len],
-            uiFeatureStrategyIndex: kiFeatureStrategyIndex,
             bFMESwitchFlag: true,
             uiFMEGoodFrameCount: FMESWITCH_DEFAULT_GOODFRAME_NUM,
-            iHighFreMbCount: 0,
         }
     }
 }
@@ -2086,7 +2065,7 @@ impl SFeatureSearchPreparation {
 static ME_DUMP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 // WELS_CPU_* flags: one definition, in `common/cpu_core.rs`.
-pub use crate::common::cpu_core::{WELS_CPU_LSX, WELS_CPU_NEON, WELS_CPU_SSE2, WELS_CPU_SSE41};
+pub use crate::common::cpu_core::{WELS_CPU_NEON, WELS_CPU_SSE2};
 use crate::encoder::svc_encode_slice::slice_in_layer_mut;
 
 #[cfg(test)]
@@ -2099,7 +2078,6 @@ mod tests {
         assert_eq!(ITERATIVE_TIMES, 16);
         assert_eq!(CAMERA_MV_RANGE, 80);
         assert_eq!(CAMERA_MVD_RANGE, 162);
-        assert_eq!(BASE_MV_MB_NMB, 9);
         assert_eq!(EXPANDED_MV_RANGE, 504);
         assert_eq!(EXPANDED_MVD_RANGE, 1010);
         assert_eq!(QStepx16ByQp[0], 10);
@@ -2122,15 +2100,6 @@ mod tests {
         let table_data = [10u16, 20, 30, 40, 50, 60, 70, 80];
         let cost = COST_MVD(MvdCostCursor::new(&table_data, 0), 2, 5);
         assert_eq!(cost, 30 + 60);
-    }
-
-    #[test]
-    fn test_single_block_sums() {
-        let buf8 = [1u8; 64];
-        assert_eq!(SumOf8x8SingleBlock_c(&buf8, 8), 64);
-
-        let buf16 = [2u8; 256];
-        assert_eq!(SumOf16x16SingleBlock_c(&buf16, 16), 512);
     }
 
     #[test]
@@ -2281,11 +2250,9 @@ mod tests {
     fn feature_search_preparation_sizes_and_flags_match_the_cpp() {
         let prep = SFeatureSearchPreparation::new(320, 192, 0x0307);
         assert_eq!(prep.pFeatureOfBlock.len(), 312 * 184);
-        assert_eq!(prep.uiFeatureStrategyIndex, 0);
         assert!(prep.bFMESwitchFlag);
         assert_eq!(prep.uiFMEGoodFrameCount, FMESWITCH_DEFAULT_GOODFRAME_NUM);
         assert_eq!(prep.uiFMEGoodFrameCount, 2);
-        assert_eq!(prep.iHighFreMbCount, 0);
         // 16x16 FME instead: margin 16.
         let prep16 = SFeatureSearchPreparation::new(320, 192, 0x0703);
         assert_eq!(prep16.pFeatureOfBlock.len(), 304 * 176);
@@ -2318,8 +2285,9 @@ mod tests {
             WelsDiamondCrossFeatureSearch as PSearchMethodFunc
         ));
 
-        // The two `false` cases: `ME_FULL`, and anything else. Both still fill the
+        // The two `false` cases: `ME_FULL` (0x10), and anything else. Both still fill the
         // slot, with the diamond search.
+        const ME_FULL: u32 = 0x10;
         slot = None;
         assert!(!SetMeMethod(ME_FULL, &mut slot));
         assert!(eq(&slot, WelsDiamondSearch as PSearchMethodFunc));
@@ -2748,7 +2716,12 @@ mod sea_tests {
     #[test]
     fn sea_line_search_matches_the_plain_loop() {
         let mut rng = Prng::new(0x5EA_0002);
-        fn case<const N: usize>(rng: &mut Prng, n: usize, vertical: bool) {
+        fn case<const N: usize>(
+            rng: &mut Prng,
+            scratch: &mut SeaScratch,
+            n: usize,
+            vertical: bool,
+        ) {
             let enc = pixels(rng, N * N);
             // Copies of the block create ties; the first must win.
             let (rows, cols) = if vertical {
@@ -2805,8 +2778,9 @@ mod sea_tests {
                 rng.next_u32() % 70_000,
             ] {
                 let sad_fn: PSampleSadSatdCostFunc = sad::<N>;
-                let got =
-                    sea_line_search::<N>(sad_fn, &cEnc, cRef, n, vertical, fixed, &mvd, accept);
+                let got = sea_line_search::<N>(
+                    sad_fn, &cEnc, cRef, n, vertical, fixed, &mvd, accept, scratch,
+                );
                 if want.0 < accept {
                     assert_eq!(got, want, "N={N} n={n} vertical={vertical} accept={accept}");
                 } else {
@@ -2817,12 +2791,13 @@ mod sea_tests {
                 }
             }
         }
-        for n in (1..=48).chain([63, 64, 65, 100, 257]) {
+        let mut scratch = SeaScratch::default();
+        for n in (1..=48).chain([63, 64, 65, 100, 257, 17]) {
             for _ in 0..3 {
-                case::<16>(&mut rng, n, true);
-                case::<16>(&mut rng, n, false);
-                case::<8>(&mut rng, n, true);
-                case::<8>(&mut rng, n, false);
+                case::<16>(&mut rng, &mut scratch, n, true);
+                case::<16>(&mut rng, &mut scratch, n, false);
+                case::<8>(&mut rng, &mut scratch, n, true);
+                case::<8>(&mut rng, &mut scratch, n, false);
             }
         }
     }

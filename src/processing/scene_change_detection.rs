@@ -79,12 +79,6 @@ pub struct CSceneChangeDetection {
 }
 
 impl CSceneChangeDetection {
-    /// `CSceneChangeDetection::Set`.
-    pub fn Set(&mut self, param: &SSceneChangeResult) -> i32 {
-        self.m_sSceneChangeParam = *param;
-        RET_SUCCESS
-    }
-
     /// `CSceneChangeDetection::Get`.
     pub fn Get(&self, param: &mut SSceneChangeResult) -> i32 {
         *param = self.m_sSceneChangeParam;

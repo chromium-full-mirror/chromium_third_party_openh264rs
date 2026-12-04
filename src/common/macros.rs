@@ -119,12 +119,6 @@ pub fn WELS_ROUND_f(x: f32) -> i32 {
     (0.5 + x) as i32
 }
 
-/// Non-negative `f64` to `i64` rounding (`(i64)(0.5 + (x))`).
-#[inline(always)]
-pub fn WELS_ROUND64(x: f64) -> i64 {
-    (0.5 + x) as i64
-}
-
 /// Rounded integer division `((y) == 0 ? ((x) / ((y) + 1)) : (((y) / 2 + (x)) / (y)))`.
 #[inline(always)]
 pub const fn WELS_DIV_ROUND(x: i32, y: i32) -> i32 {

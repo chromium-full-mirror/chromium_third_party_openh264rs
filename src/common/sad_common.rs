@@ -34,25 +34,6 @@
 //!
 //! C++: `codec/common/inc/sad_common.h`, `codec/common/src/sad_common.cpp`.
 
-pub use crate::encoder::md::PSampleSadSatdCostFunc;
-pub use crate::encoder::svc_motion_estimate::PSample4SadCostFunc;
-
-/// Block partition types matching OpenH264's `Sub_Block_Multiple_T`.
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum SubBlockMultiple {
-    BLOCK_16x16 = 0,
-    BLOCK_16x8 = 1,
-    BLOCK_8x16 = 2,
-    BLOCK_8x8 = 3,
-    BLOCK_4x4 = 4,
-    BLOCK_8x4 = 5,
-    BLOCK_4x8 = 6,
-    BLOCK_SIZE_ALL = 7,
-}
-
-pub use crate::common::macros::WELS_ABS;
-
 //=================== Safe kernels =====================//
 
 // Each shape is summed in a single pass. The largest accumulates 16 x 16 terms of at
@@ -118,6 +99,7 @@ pub fn sample_sad_four<const W: usize, const H: usize, S: RefSamples>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::macros::WELS_ABS;
 
     #[test]
     fn test_wels_abs() {

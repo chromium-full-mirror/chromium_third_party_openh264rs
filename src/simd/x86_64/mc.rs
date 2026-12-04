@@ -29,20 +29,6 @@ use core::arch::x86_64::*;
 // Block shapes and lane moves
 // ============================================================================
 
-/// Eight bytes of a window row widened to eight words.
-#[target_feature(enable = "sse2")]
-#[inline]
-fn w8<R: BlockRows>(r: &R, y: usize, x: usize) -> __m128i {
-    _mm_unpacklo_epi8(ld8(&r.row::<8>(y, x)), _mm_setzero_si128())
-}
-
-/// Four bytes of a window row widened to four words in the low half.
-#[target_feature(enable = "sse2")]
-#[inline]
-fn w4<R: BlockRows>(r: &R, y: usize, x: usize) -> __m128i {
-    _mm_unpacklo_epi8(ld4(&r.row::<4>(y, x)), _mm_setzero_si128())
-}
-
 // ============================================================================
 // Pixel Averaging (SSE2)
 // ============================================================================
@@ -154,37 +140,6 @@ pub fn pixel_avg<A: RefSamples, B: RefSamples>(
 // ============================================================================
 // Chroma MC (SSE2 / SSSE3)
 // ============================================================================
-
-/// One output row of the bilinear filter at width 8 or 4, over the two one-row
-/// windows `r0` and `r1`.
-#[allow(dead_code)]
-#[target_feature(enable = "sse2")]
-fn chroma_row<R: BlockRows, const W: usize>(
-    out: &mut [u8; W],
-    r0: &R,
-    r1: &R,
-    vA: __m128i,
-    vB: __m128i,
-    vC: __m128i,
-    vD: __m128i,
-) {
-    let (p00, p01, p10, p11) = if W == 8 {
-        (w8(r0, 0, 0), w8(r0, 0, 1), w8(r1, 0, 0), w8(r1, 0, 1))
-    } else {
-        (w4(r0, 0, 0), w4(r0, 0, 1), w4(r1, 0, 0), w4(r1, 0, 1))
-    };
-    let sum = _mm_add_epi16(
-        _mm_add_epi16(_mm_mullo_epi16(p00, vA), _mm_mullo_epi16(p01, vB)),
-        _mm_add_epi16(_mm_mullo_epi16(p10, vC), _mm_mullo_epi16(p11, vD)),
-    );
-    let shifted = _mm_srli_epi16(_mm_add_epi16(sum, _mm_set1_epi16(32)), 6);
-    let packed = _mm_packus_epi16(shifted, _mm_setzero_si128());
-    if W == 8 {
-        st8(out, packed);
-    } else {
-        st4(out, packed);
-    }
-}
 
 #[cold]
 #[inline(never)]
@@ -467,33 +422,6 @@ fn mc_chroma_frac<S: RefSamples + Copy>(
 // ============================================================================
 // 6-Tap Filter Helpers (SSE2)
 // ============================================================================
-
-/// Vectorized 6-tap Wiener filter on 8 samples:
-/// `val = (p0 + p5) - 5 * (p1 + p4) + 20 * (p2 + p3)`
-/// `res = WelsClip1((val + 16) >> 5)`
-///
-/// Implemented using the identity:
-/// `x = 4 * (p2 + p3) - (p1 + p4)`
-/// `val = (p0 + p5) + x + (x << 2)`
-#[allow(dead_code)]
-#[target_feature(enable = "sse2")]
-fn filter_6tap_8_samples(
-    p0: __m128i,
-    p1: __m128i,
-    p2: __m128i,
-    p3: __m128i,
-    p4: __m128i,
-    p5: __m128i,
-) -> __m128i {
-    let p14 = _mm_add_epi16(p1, p4);
-    let p23 = _mm_add_epi16(p2, p3);
-    let x = _mm_sub_epi16(_mm_slli_epi16(p23, 2), p14);
-    let p05 = _mm_add_epi16(p0, p5);
-    let sum = _mm_add_epi16(p05, _mm_add_epi16(x, _mm_slli_epi16(x, 2)));
-    let rounded = _mm_add_epi16(sum, _mm_set1_epi16(16));
-    let shifted = _mm_srai_epi16(rounded, 5);
-    _mm_packus_epi16(shifted, _mm_setzero_si128())
-}
 
 /// Computes the unclipped 16-bit intermediate for 2D filter:
 /// `val = (p0 + p5) - 5 * (p1 + p4) + 20 * (p2 + p3)`
@@ -1645,8 +1573,9 @@ pub fn mc_hor_ver22<S: RefSamples + Copy>(
 // Luma Quarter-Pel MC (SSE2 / SSSE3)
 // ============================================================================
 
-/// The SSE2 leaf set — `McLeaves` with the four kernels in this file. The twelve
-/// quarter-pel composites live once, in [`crate::common::mc::McLeaves`].
+/// The x86_64 SIMD leaf set (SSSE3 baseline with runtime AVX2 dispatch for `ver_block`) —
+/// `McLeaves` with the four kernels in this file. The twelve quarter-pel composites live
+/// once, in [`crate::common::mc::McLeaves`].
 pub struct Sse2Leaves;
 
 impl McLeaves for Sse2Leaves {

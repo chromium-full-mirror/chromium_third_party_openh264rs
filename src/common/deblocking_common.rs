@@ -35,7 +35,7 @@
 
 // Arithmetic and Clipping Helpers
 
-pub use crate::common::macros::{WELS_ABS, WELS_CLIP3, WelsClip1};
+pub use crate::common::macros::{WELS_CLIP3, WelsClip1};
 
 // H.264 Deblocking Lookup Tables
 

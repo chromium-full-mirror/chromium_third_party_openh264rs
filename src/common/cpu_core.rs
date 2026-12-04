@@ -36,6 +36,9 @@
 //! `0x4`, `WELS_CPU_MMI` and `WELS_CPU_MMX` both `0x1`): the bits are namespaced by
 //! target, not by value.
 
+// Full upstream `cpu_core.h` flag table; all values are verified in `tests`.
+#![allow(dead_code)]
+
 pub const WELS_CPU_MMX: u32 = 0x00000001;
 pub const WELS_CPU_MMXEXT: u32 = 0x00000002;
 pub const WELS_CPU_SSE: u32 = 0x00000004;

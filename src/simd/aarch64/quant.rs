@@ -362,9 +362,9 @@ pub fn cavlc_param_cal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::common_tables::{g_kiQuantInterFF, g_kiQuantMF};
     use crate::encoder::decode_mb_aux as dec;
     use crate::encoder::encode_mb_aux as enc;
-    use crate::encoder::encode_mb_aux::{G_KI_QUANT_INTER_FF, g_kiQuantMF};
 
     fn lcg(seed: &mut u64) -> i16 {
         *seed = seed
@@ -376,7 +376,7 @@ mod tests {
     #[test]
     fn test_quant_4x4_parity() {
         let mut seed = 42u64;
-        let ff = G_KI_QUANT_INTER_FF.0[16];
+        let ff = g_kiQuantInterFF[16];
         let mf = g_kiQuantMF[16];
         for _ in 0..100 {
             let mut want = [0i16; 16];
@@ -408,7 +408,7 @@ mod tests {
     #[test]
     fn test_quant_four_4x4_parity() {
         let mut seed = 999u64;
-        let ff = G_KI_QUANT_INTER_FF.0[22];
+        let ff = g_kiQuantInterFF[22];
         let mf = g_kiQuantMF[22];
         for _ in 0..50 {
             let mut want = [0i16; 64];
@@ -425,7 +425,7 @@ mod tests {
     #[test]
     fn test_quant_four_4x4_max_parity() {
         let mut seed = 7777u64;
-        let ff = G_KI_QUANT_INTER_FF.0[28];
+        let ff = g_kiQuantInterFF[28];
         let mf = g_kiQuantMF[28];
         for _ in 0..50 {
             let mut want = [0i16; 64];
@@ -459,7 +459,7 @@ mod tests {
         ];
         // `g_kiQuantMF` has 52 rows to the FF table's 58; every QP has both.
         for qp in 0..g_kiQuantMF.len() {
-            let ff = G_KI_QUANT_INTER_FF.0[qp];
+            let ff = g_kiQuantInterFF[qp];
             let mf = g_kiQuantMF[qp];
             for &v in &extremes {
                 let mut want = [v; 16];

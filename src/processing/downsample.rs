@@ -284,13 +284,6 @@ pub struct DownsampleDst<'a> {
     pub height: i32,
 }
 
-impl CDownsampling {
-    /// `CDownsampling::Process` — `downsample.cpp`. See [`Downsample`].
-    pub fn Process(&mut self, pSrc: &DownsampleSrc<'_>, pDst: &mut DownsampleDst<'_>) -> i32 {
-        Downsample(&mut self.m_pSampleBuffer, pSrc, pDst)
-    }
-}
-
 /// `CDownsampling::Process`'s body — `downsample.cpp`.
 ///
 /// Free rather than a method: the caller holds the two pictures and the plugin through
@@ -652,14 +645,14 @@ mod tests {
                 height: h,
             };
             assert_eq!(
-                ds.Process(&src, &mut dst),
+                Downsample(&mut ds.m_pSampleBuffer, &src, &mut dst),
                 RET_INVALIDPARAM,
                 "{w}x{h} from 32x32"
             );
         }
     }
 
-    /// The scratch is grown once and reused; a second `Process` must not reallocate
+    /// The scratch is grown once and reused; a second `Downsample` must not reallocate
     /// or carry state between frames that changes the answer.
     #[test]
     fn scratch_is_reusable_and_idempotent() {
@@ -683,7 +676,10 @@ mod tests {
                 width: 16,
                 height: 16,
             };
-            assert_eq!(ds.Process(&src, &mut dst), RET_SUCCESS);
+            assert_eq!(
+                Downsample(&mut ds.m_pSampleBuffer, &src, &mut dst),
+                RET_SUCCESS
+            );
             (dy, du, dv)
         };
         let a = run(&mut ds);

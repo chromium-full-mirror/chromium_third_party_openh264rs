@@ -4,11 +4,16 @@
 
 //! SHA-1 hasher implementation for bitstream and frame verification.
 
-#[derive(Default)]
 pub struct Sha1Hasher {
     state: [u32; 5],
     buffer: Vec<u8>,
     count: u64,
+}
+
+impl Default for Sha1Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Sha1Hasher {

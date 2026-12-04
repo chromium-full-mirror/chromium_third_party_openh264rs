@@ -28,9 +28,9 @@
 
 //! Safe Rust H.264 / SVC Encoder core (`Encoder`).
 //!
-//! Wraps [`crate::encoder::wels_encoder_ext::CWelsH264SVCEncoder`] without C ABI vtables
-//! or raw pointers on the main encoding path. Used by both safe Rust callers and the `cxx`
-//! C++ API (`cxx_api`).
+//! Wraps the internal `CWelsH264SVCEncoder` without C ABI vtables or raw pointers
+//! on the main encoding path. Used by both safe Rust callers and the `cxx` C++ API
+//! (`cxx_api`).
 
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 #![deny(unsafe_code)]
@@ -92,8 +92,9 @@ impl Encoder {
     ///
     /// `src`'s `pData` plane slices are borrowed for this call only.
     /// On success `bs` describes layers inside this encoder's internal output
-    /// buffer, readable via [`SLayerBSInfo::bs_buf`], [`SLayerBSInfo::nal_lengths`],
-    /// and [`SLayerBSInfo::nals`].
+    /// buffer, readable via [`crate::api::types::SLayerBSInfo::bs_buf`],
+    /// [`crate::api::types::SLayerBSInfo::nal_lengths`], and
+    /// [`crate::api::types::SLayerBSInfo::nals`].
     ///
     /// # Output Window
     ///

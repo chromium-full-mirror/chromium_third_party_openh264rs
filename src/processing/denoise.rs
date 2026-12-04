@@ -233,13 +233,6 @@ pub struct DenoisePlanes<'a> {
     pub stride: [usize; 3],
 }
 
-impl CDenoiser {
-    /// `CDenoiser::Process` — `denoise.cpp`. [`Denoise`] is the body.
-    pub fn Process(&mut self, pSrc: &SPixMap, planes: &mut DenoisePlanes<'_>) -> i32 {
-        Denoise(self.m_uiType, pSrc, planes)
-    }
-}
-
 /// `CDenoiser::Process`'s body — `denoise.cpp`. Denoising is in place; an empty
 /// plane or a non-positive rectangle yields `RET_INVALIDPARAM`.
 pub fn Denoise(m_uiType: u16, pSrc: &SPixMap, planes: &mut DenoisePlanes<'_>) -> i32 {

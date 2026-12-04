@@ -152,7 +152,8 @@ mod tests {
         let expected = generate_sources_gni(manifest_dir);
         let gni_path = manifest_dir.join("sources.gni");
         let actual = std::fs::read_to_string(&gni_path)
-            .unwrap_or_else(|e| panic!("failed to read {}: {e}", gni_path.display()));
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", gni_path.display()))
+            .replace("\r\n", "\n");
         assert_eq!(
             actual, expected,
             "sources.gni is out of date; run `cargo run --bin gen_sources_gni` to regenerate"

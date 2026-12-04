@@ -37,25 +37,16 @@
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 #![forbid(unsafe_code)]
 
-use crate::encoder::decode_mb_aux::{
-    idct_four_t4_rec, idct_rec_i16x16_dc, idct_t4_rec,
-};
+use crate::encoder::decode_mb_aux::{idct_four_t4_rec, idct_rec_i16x16_dc, idct_t4_rec};
 use crate::encoder::encode_mb_aux::{
     blk_four4x4, blk_four4x4_mut, blk4x4, blk4x4_mut, copy_block_to_cursor, hadamard_dc_span,
     hadamard2x2_span, hadamard2x2_span_mut,
 };
-pub use crate::encoder::encoder_context::SDCTCoeff;
-pub use crate::encoder::encoder_context::SMVUnitXY;
-pub use crate::encoder::encoder_context::SPicData;
-pub use crate::encoder::encoder_context::SStrideTables;
 pub use crate::encoder::encoder_context::sWelsEncCtx;
 pub use crate::encoder::md::SMB;
 pub use crate::encoder::md::SMbCache;
 use crate::encoder::md::{best_pred_i4x4_blk4_off, mem_pred_luma_off};
-pub use crate::encoder::param_svc::SWelsPPS;
 use crate::encoder::picture::SlicePicBands;
-pub use crate::encoder::svc_encode_slice::SDqLayer;
-pub use crate::encoder::svc_encode_slice::SLayerInfo;
 use crate::encoder::svc_encode_slice::{current_layer_expect, layer_pps_ref};
 pub use crate::encoder::wels_func_ptr_def::SWelsFuncPtrList;
 use crate::safe::plane::PlaneCursor;
@@ -86,32 +77,13 @@ pub fn get_quant_intra_ff(qp: usize) -> &'static [i16; 8] {
     &g_kiQuantInterFF[qp + 6]
 }
 
-// ============================================================================
-// Core Struct Definitions
-// ============================================================================
-
-pub const MAX_DEPENDENCY_LAYER: usize = 4;
-
 // Function pointer signatures for SWelsFuncPtrList
 use crate::encoder::decode_mb_aux::{
     dequant_ihadamard_2x2_dc, dequant_luma_dc_4x4, ihadamard_4x4_dc,
 };
 pub use crate::encoder::encode_mb_aux::PDctFunc;
-pub type PTransformHadamard4x4Func = unsafe extern "C" fn(*mut i16, *mut i16);
-pub type PQuantizationFunc = unsafe extern "C" fn(*mut i16, *const i16, *const i16);
-pub type PQuantizationDcFunc = unsafe extern "C" fn(*mut i16, i16, i16);
-pub type PQuantizationFour4x4Func = unsafe extern "C" fn(*mut i16, *const i16, *const i16);
-pub type PQuantizationMaxFunc = unsafe extern "C" fn(*mut i16, *const i16, *const i16, *mut i16);
-pub type PQuantizationHadamardFunc =
-    unsafe extern "C" fn(*mut i16, i16, i16, *mut i16, *mut i16) -> i32;
-pub type PQuantizationHadamardSkipFunc = unsafe extern "C" fn(*mut i16, i16, i16) -> i32;
-pub type PScanFunc = unsafe extern "C" fn(*mut i16, *mut i16);
-pub type PCalculateSingleCtrFunc = unsafe extern "C" fn(*mut i16) -> i32;
-pub type PGetNoneZeroCountFunc = unsafe extern "C" fn(*mut i16) -> i32;
 pub type PDeQuantizationFunc = fn(pRes: &mut [i16; 64], kpMF: &[u16; 8]);
 pub type PDeQuantization4x4Func = fn(pRes: &mut [i16; 16], kpMF: &[u16; 8]);
-pub type PDeQuantizationIHadamard4x4Func = unsafe extern "C" fn(*mut i16, u16);
-pub type PCopyAlignedFunc = unsafe extern "C" fn(*mut u8, i32, *mut u8, i32);
 
 // ============================================================================
 // Math & Transform Helpers

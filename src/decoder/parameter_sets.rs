@@ -38,8 +38,6 @@
 pub const MAX_SLICEGROUP_IDS: usize = 8;
 pub const MAX_SPS_COUNT: usize = 32;
 pub const MAX_PPS_COUNT: usize = 256;
-pub const MAX_REF_PIC_COUNT: usize = 16;
-pub const SPS_MAX_NUM_REF_FRAMES_MAX: usize = 16;
 pub const MAX_MB_SIZE: u32 = 36864;
 
 /// H.264 Profile IDC definitions.
@@ -291,10 +289,10 @@ pub struct TagSps {
     pub bFrameCroppingFlag: bool,
 
     pub bVuiParamPresentFlag: bool,
-    pub bConstraintSet0Flag: bool,
-    pub bConstraintSet1Flag: bool,
-    pub bConstraintSet2Flag: bool,
-    pub bConstraintSet3Flag: bool,
+    /// True iff `uiLevelIdc == 11 && constraint_set3_flag == 1` (Level 1b).
+    /// Matches upstream's stored `pSLevelLimits` distinction without altering
+    /// `parse_only_write_subset_sps` or `OVERWRITE_SPS` checks for `cs0..cs2`.
+    pub bLevel1b: bool,
     pub bSeparateColorPlaneFlag: bool,
     pub bQpPrimeYZeroTransfBypassFlag: bool,
     pub bSeqScalingMatrixPresentFlag: bool,
@@ -335,10 +333,7 @@ impl Default for TagSps {
             bDirect8x8InferenceFlag: false,
             bFrameCroppingFlag: false,
             bVuiParamPresentFlag: false,
-            bConstraintSet0Flag: false,
-            bConstraintSet1Flag: false,
-            bConstraintSet2Flag: false,
-            bConstraintSet3Flag: false,
+            bLevel1b: false,
             bSeparateColorPlaneFlag: false,
             bQpPrimeYZeroTransfBypassFlag: false,
             bSeqScalingMatrixPresentFlag: false,
@@ -467,34 +462,6 @@ impl Default for TagPps {
     }
 }
 
-impl TagSps {
-    #[inline(always)]
-    pub fn frame_width_in_pixels(&self) -> u32 {
-        self.iMbWidth * 16
-    }
-
-    #[inline(always)]
-    pub fn frame_height_in_pixels(&self) -> u32 {
-        self.iMbHeight * 16
-    }
-
-    /// Returns the active cropped display rectangle `(left, top, right, bottom)` in pixels.
-    pub fn get_crop_rectangle(&self) -> (u32, u32, u32, u32) {
-        let width = self.frame_width_in_pixels();
-        let height = self.frame_height_in_pixels();
-        if !self.bFrameCroppingFlag {
-            return (0, 0, width, height);
-        }
-        let left = (self.sFrameCrop.iLeftOffset.max(0) as u32).saturating_mul(2);
-        let top = (self.sFrameCrop.iTopOffset.max(0) as u32).saturating_mul(2);
-        let right =
-            width.saturating_sub((self.sFrameCrop.iRightOffset.max(0) as u32).saturating_mul(2));
-        let bottom =
-            height.saturating_sub((self.sFrameCrop.iBottomOffset.max(0) as u32).saturating_mul(2));
-        (left, top, right, bottom)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,26 +473,6 @@ mod tests {
         assert_eq!(vui.uiAspectRatioIdc, 0);
         assert_eq!(vui.uiSarWidth, 0);
         assert_eq!(vui.uiSarHeight, 0);
-    }
-
-    #[test]
-    fn test_sps_defaults_and_geometry() {
-        let mut sps = SSps::default();
-        sps.iMbWidth = 20; // 320 px
-        sps.iMbHeight = 15; // 240 px
-        assert_eq!(sps.frame_width_in_pixels(), 320);
-        assert_eq!(sps.frame_height_in_pixels(), 240);
-
-        let (l, t, r, b) = sps.get_crop_rectangle();
-        assert_eq!((l, t, r, b), (0, 0, 320, 240));
-
-        sps.bFrameCroppingFlag = true;
-        sps.sFrameCrop.iLeftOffset = 2; // 4 px
-        sps.sFrameCrop.iTopOffset = 4; // 8 px
-        sps.sFrameCrop.iRightOffset = 2; // 4 px
-        sps.sFrameCrop.iBottomOffset = 4; // 8 px
-        let (cl, ct, cr, cb) = sps.get_crop_rectangle();
-        assert_eq!((cl, ct, cr, cb), (4, 8, 316, 232));
     }
 
     #[test]

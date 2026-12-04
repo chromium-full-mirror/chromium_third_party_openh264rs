@@ -55,14 +55,10 @@ use crate::decoder::nalu::{EWelsNalUnitType, IS_PARAM_SETS_NALS};
 
 /// The H.264 decoder, as a Rust type.
 ///
-/// Owns the decoder context and the trace object; core decoding methods are safe
-/// and take references and slices, while unsafe raw pointer methods are provided
-/// for C option compatibility.
-///
-/// The one thing that cannot be a Rust type is the output window: a decoded frame
-/// is handed back as three plane pointers into this decoder's own picture buffer,
-/// valid until the next call on it. That is `codec_api.h`'s contract and the
-/// methods that return it say so.
+/// Owns the decoder context and the trace object. Decoded frames stay in the
+/// decoder's own picture buffer until the next decode call and are read through
+/// [`SBufferInfo::y_rows`], [`SBufferInfo::u_rows`], and [`SBufferInfo::v_rows`]
+/// (with raw plane pointers exposed only at the `cxx_api` C++ boundary).
 pub struct Decoder {
     /// The allocation root for the decoder context; every teardown site is `take()`.
     /// One context per decoder, so the context owns the reordering buffer, the
@@ -73,9 +69,9 @@ pub struct Decoder {
     /// This object's own record of `DECODER_OPTION_END_OF_STREAM`, which `GetOption`
     /// reads back.
     pub(crate) end_of_stream: bool,
-    /// Plane addresses (`pDst[0..3]`) from the most recent `decode` or `flush` call
-    /// that produced a picture (`iBufferStatus == 1`), or `[0; 3]` otherwise.
-    pub(crate) last_output_dst: [usize; 3],
+    /// O(1) pool slot + cropped slice offsets from the most recent `decode` or `flush`
+    /// call that produced a picture (`iBufferStatus == 1`), or `None` otherwise.
+    pub(crate) last_output: Option<crate::decoder::decoder_context::OutputPicRef>,
 }
 
 impl Default for Decoder {
@@ -128,17 +124,18 @@ impl Decoder {
             ctx: None,
             trace,
             end_of_stream: false,
-            last_output_dst: [0; 3],
+            last_output: None,
         }
     }
 
     /// Initializes the decoder context with the specified parameters.
     ///
-    /// Returns `cmResultSuccess` or a `CM_*` code. The caller's block has already
-    /// been sanitised by the time it gets here: the range clamp and the bitstream
-    /// type's normalisation run on the wire values, at the thunk.
+    /// Returns `cmResultSuccess` or a `CM_*` code. Safe Rust callers supply typed
+    /// enum fields (`VIDEO_BITSTREAM_DEFAULT` is an alias for `VIDEO_BITSTREAM_SVC`);
+    /// raw wire values from C++ are clamped and normalized in `cxx_api` before reaching
+    /// this method.
     pub fn initialize(&mut self, pParam: &SDecodingParam) -> i32 {
-        self.last_output_dst = [0; 3];
+        self.last_output = None;
         // A second `Initialize` on a live decoder rebuilds: the previous session's
         // reordering buffer, statistics, last decoded-picture record and decode
         // timestamps do not survive the teardown.
@@ -146,9 +143,7 @@ impl Decoder {
             crate::decoder::decoder_core::WelsEndDecoder(&mut pCtx);
         }
         {
-            // In-place heap construction: the context is several MiB and owns `Vec`s,
-            // so neither `Box::default()` (stack round-trip) nor
-            // `new_zeroed().assume_init()` (invalid zeroed `Vec`) is usable.
+            // Heap-allocated context (its large inline tables are boxed inside `Default`).
             let mut ctx_box = crate::decoder::decoder_context::SWelsDecoderContext::new_boxed();
             // The caller's parameters go in before `WelsDecoderDefaults`, because
             // everything built below this line may read them.
@@ -197,7 +192,7 @@ impl Decoder {
 
     /// Uninitializes the decoder context and frees active resources.
     pub fn uninitialize(&mut self) -> i32 {
-        self.last_output_dst = [0; 3];
+        self.last_output = None;
         if let Some(mut pCtx) = self.ctx.take() {
             crate::decoder::decoder_core::WelsEndDecoder(&mut pCtx);
         }
@@ -293,10 +288,9 @@ impl Decoder {
     }
 
     // -----------------------------------------------------------------------
-    // `CWelsDecoder::GetOption` option dispatch — `welsDecoderExt.cpp`.
+    // Typed `CWelsDecoder::GetOption` queries — `welsDecoderExt.cpp`.
     //
-    // The option-id dispatch, the pointer types and the error codes stay in the
-    // thunk, which is where the C interface's rules live.
+    // `cxx_api` adapts raw option IDs and pointers onto these typed methods.
     // -----------------------------------------------------------------------
 
     /// Whether the context exists yet. `GetOption` answers `cmInitExpected` for
@@ -462,10 +456,11 @@ impl Decoder {
         ppDst: &mut [*mut u8; 3],
         pDstInfo: &mut SBufferInfo,
     ) -> DECODING_STATE {
-        self.last_output_dst = [0; 3];
+        self.last_output = None;
         let Some(p_ctx) = self.ctx.as_deref_mut() else {
             return DECODING_STATE::dsInitialOptExpected;
         };
+        p_ctx.last_output_pic = None;
         p_ctx.iErrorCode = DECODING_STATE::dsErrorFree.0;
         // `dDecTime` is a millisecond accumulator; its one reader is
         // `DECODER_OPTION_GET_STATISTICS`'s two speed fields.
@@ -484,24 +479,17 @@ impl Decoder {
         *pDstInfo = SBufferInfo::default();
         pDstInfo.uiInBsTimeStamp = uiInBsTimeStamp;
         // Reset long-term reference fields.
-        p_ctx.bReferenceLostAtT0Flag = false;
         p_ctx.bCurAuContainLtrMarkSeFlag = false;
         p_ctx.iFrameNumOfAuMarkedLtr = 0;
         p_ctx.iFrameNum = -1;
         // Reset feedback fields.
         p_ctx.iFeedbackTidInAu = -1;
         p_ctx.iFeedbackNalRefIdc = -1;
-        // `pDstInfo` is a reference here: `decoder_decode_frame2_c` has already
-        // returned `dsInitialOptExpected` for a null.
         pDstInfo.uiOutYuvTimeStamp = 0;
         p_ctx.uiTimeStamp = uiInBsTimeStamp;
 
         if let Some(src) = src {
             p_ctx.bEndOfStreamFlag = false;
-            if crate::decoder::decoder_core::GetThreadCount(&*p_ctx) <= 0 {
-                p_ctx.uiDecodeTimeStamp += 1;
-                p_ctx.uiDecodingTimeStamp = p_ctx.uiDecodeTimeStamp;
-            }
             crate::decoder::decoder_core::WelsDecodeBs(
                 &mut *p_ctx,
                 src,
@@ -650,7 +638,7 @@ impl Decoder {
             ReorderPicturesInDisplay(&mut *p_ctx, ppDst, pDstInfo);
             let error_code = p_ctx.iErrorCode;
             if pDstInfo.iBufferStatus == 1 {
-                self.last_output_dst = pDstInfo.pDst.map(|p| p as usize);
+                self.last_output = p_ctx.last_output_pic;
             }
             // The accumulated error code, whole.
             return DECODING_STATE(error_code);
@@ -670,7 +658,7 @@ impl Decoder {
         p_ctx.dDecTime += dec_started.elapsed().as_secs_f64() * 1e3;
         ReorderPicturesInDisplay(&mut *p_ctx, ppDst, pDstInfo);
         if pDstInfo.iBufferStatus == 1 {
-            self.last_output_dst = pDstInfo.pDst.map(|p| p as usize);
+            self.last_output = p_ctx.last_output_pic;
         }
 
         DECODING_STATE::dsErrorFree
@@ -702,7 +690,7 @@ impl Decoder {
         pDstInfo.pDstBuff = ptr::null_mut();
         pDstInfo.iSpsWidthInPixel = 0;
         pDstInfo.iSpsHeightInPixel = 0;
-        self.last_output_dst = [0; 3];
+        self.last_output = None;
         let Some(p_ctx) = self.ctx.as_deref_mut() else {
             crate::common::wels_trace::WelsLog(
                 self.trace.m_sLogCtx,
@@ -838,16 +826,17 @@ impl Decoder {
         let uiInBsTimeStamp = pDstInfo.uiInBsTimeStamp;
         *pDstInfo = SBufferInfo::default();
         pDstInfo.uiInBsTimeStamp = uiInBsTimeStamp;
-        self.last_output_dst = [0; 3];
+        self.last_output = None;
         // With no context there is no reordering state to drain: the buffers are the
         // context's own fields.
         let Some(p_ctx) = self.ctx.as_deref_mut() else {
             return DECODING_STATE::dsErrorFree;
         };
+        p_ctx.last_output_pic = None;
         if p_ctx.bEndOfStreamFlag && p_ctx.pPictReoderingStatus.iNumOfPicts > 0 {
             ReleaseBufferedReadyPictureReorder(&mut *p_ctx, ppDst, pDstInfo, true);
             if pDstInfo.iBufferStatus == 1 {
-                self.last_output_dst = pDstInfo.pDst.map(|p| p as usize);
+                self.last_output = p_ctx.last_output_pic;
             }
         }
         DECODING_STATE::dsErrorFree
@@ -859,36 +848,25 @@ impl Decoder {
         y_len: usize,
         uv_len: usize,
     ) -> Option<(&[u8], &[u8], &[u8])> {
-        if dst[0].is_null() || dst.map(|p| p as usize) != self.last_output_dst {
+        let out = self.last_output?;
+        if dst[0].is_null() || dst.map(|p| p as usize) != out.dst {
             return None;
         }
         let p_ctx = self.ctx.as_deref()?;
         let pool = p_ctx.pPicBuff.as_deref()?;
-        for i in 0..pool.capacity().max(0) as usize {
-            let Some(pic) = pool.slot(pool.id(i)) else {
-                continue;
-            };
-            let p0 = pic.plane(0).as_slice();
-            let p1 = pic.plane(1).as_slice();
-            let p2 = pic.plane(2).as_slice();
-            if p0.is_empty() || p1.is_empty() || p2.is_empty() {
-                continue;
-            }
-            let Some(off0) = (dst[0] as usize).checked_sub(p0.as_ptr() as usize) else {
-                continue;
-            };
-            if off0 >= p0.len() {
-                continue;
-            }
-            let off1 = (dst[1] as usize).checked_sub(p1.as_ptr() as usize)?;
-            let off2 = (dst[2] as usize).checked_sub(p2.as_ptr() as usize)?;
-            return Some((
-                p0.get(off0..off0.checked_add(y_len)?)?,
-                p1.get(off1..off1.checked_add(uv_len)?)?,
-                p2.get(off2..off2.checked_add(uv_len)?)?,
-            ));
-        }
-        None
+        let pic = pool.slot(out.id)?;
+        let [off0, off1, off2] = out.offsets;
+        Some((
+            pic.plane(0)
+                .as_slice()
+                .get(off0..off0.checked_add(y_len)?)?,
+            pic.plane(1)
+                .as_slice()
+                .get(off1..off1.checked_add(uv_len)?)?,
+            pic.plane(2)
+                .as_slice()
+                .get(off2..off2.checked_add(uv_len)?)?,
+        ))
     }
 
     pub(crate) fn slice_parser_nal_lengths(&self, ptr: *const i32, count: usize) -> &[i32] {
@@ -924,17 +902,24 @@ impl Decoder {
         p.pDstBuff.get(..len).unwrap_or(&[])
     }
 
-    /// `WelsGetDecoderCapability` — `welsDecoderExt.cpp`.
+    /// Returns the decoder's actual H.264 capability descriptor (`WelsGetDecoderCapability`).
+    ///
+    /// Advertises Progressive High Profile (`profile_idc = 100`, `constraint_set4_flag = 1`,
+    /// ITU-T H.264 Annex A.2.4.1) at Level 5.2 (`level_idc = 52`), matching what `ParseSps`
+    /// and `GetLevelLimits` actually decode (8-bit 4:2:0/4:0:0 progressive, CABAC, B-slices,
+    /// 8x8 transform, custom scaling lists, weighted prediction; no interlaced/MBAFF and no
+    /// redundant pictures). High Profile `MaxCPB` and `MaxBR` include Annex A.3.3's 1.25x
+    /// factor over Table A-1's 240,000 base.
     pub const fn capability() -> SDecoderCapability {
         SDecoderCapability {
-            iProfileIdc: 66,
-            iProfileIop: 0xE0,
-            iLevelIdc: 32,
-            iMaxMbps: 216000,
-            iMaxFs: 5120,
-            iMaxCpb: 20000,
-            iMaxDpb: 20480,
-            iMaxBr: 20000,
+            iProfileIdc: 100,
+            iProfileIop: 0x08,
+            iLevelIdc: 52,
+            iMaxMbps: 2_073_600,
+            iMaxFs: 36_864,
+            iMaxCpb: 300_000,
+            iMaxDpb: 184_320,
+            iMaxBr: 300_000,
             bRedPicCap: false,
         }
     }
@@ -1208,7 +1193,6 @@ fn UpdateReorderingParameters(
     else {
         return false;
     };
-    pCtx.bIsBaseline = sps.uiProfileIdc == 66 || sps.uiProfileIdc == 83;
     let st = &mut pCtx.pPictReoderingStatus;
     st.bReorderPictures = crate::decoder::decoder_core::NeedsPictureReordering(&sps);
     st.iDpbSize = crate::decoder::decoder_core::GetDpbSize(&sps);
@@ -1321,7 +1305,6 @@ fn StoreReadyPicture(
         None => slice_header_of(&*pCtx).map_or(0, |sh| sh.iPicOrderCnt),
     };
     pCtx.pPictInfoList[i].iSeqNum = pCtx.pPictReoderingStatus.iOutputSeqNum;
-    pCtx.pPictInfoList[i].uiDecodingTimeStamp = pCtx.uiDecodingTimeStamp;
     pDstInfo.iBufferStatus = 0;
     pCtx.pPictReoderingStatus.iNumOfPicts += 1;
     if i as i32 > pCtx.pPictReoderingStatus.iLargestBufferedPicIndex {
@@ -1483,11 +1466,13 @@ fn EmitBufferedPicture(
     // `Decoder` drained at end-of-stream can recycle its pool slots on subsequent
     // sequences; pictures still in `sRefPic` remain pinned by `bUsedAsRef` until
     // evicted or reset.
+    let mut out_ref = None;
     if let Some(pPicBuff) = pic_pool_ptr(&mut pCtx.pPicBuff) {
         // `slot_at_mut` carries the `>= 0 && < iCapacity` range test, so a failed test
         // is its `None`.
         if let Some(pPic) = pPicBuff.slot_at_mut(iPicBuffIdx) {
-            crate::decoder::decoder_core::stamp_dst_planes(pPic, &sFrameCrop, ppDst, pDstInfo);
+            out_ref =
+                crate::decoder::decoder_core::stamp_dst_planes(pPic, &sFrameCrop, ppDst, pDstInfo);
             pPic.iRefCount -= 1;
             if pPic.iRefCount <= 0 {
                 if let Some(set_unref) = pPic.pSetUnRef {
@@ -1496,6 +1481,7 @@ fn EmitBufferedPicture(
             }
         }
     }
+    pCtx.last_output_pic = out_ref;
     pCtx.pPictReoderingStatus.iNumOfPicts -= 1;
 }
 

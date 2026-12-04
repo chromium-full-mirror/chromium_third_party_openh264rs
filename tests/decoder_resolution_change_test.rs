@@ -32,10 +32,6 @@ const CPP_CODES: &[i32] = &[
 const CPP_BUFS: &[i32] = &[0, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0];
 
 /// SHA-1 over the three planes at the strides `UsrData` reports.
-///
-/// # Safety
-/// `dst` must be the plane pointers `DecodeFrame2` just wrote with
-/// `iBufferStatus == 1`, valid for the dimensions and strides in `info`.
 fn hash_frame(dec: &Decoder, info: &SBufferInfo) -> (i32, i32, String) {
     let sys = info.UsrData.sys();
     let mut hasher = Sha1Hasher::new();

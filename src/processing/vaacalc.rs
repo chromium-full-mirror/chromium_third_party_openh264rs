@@ -49,11 +49,7 @@ use crate::simd::kernels;
 
 /// `EResult` — `codec/processing/interface/IWelsVP.h`.
 pub const RET_SUCCESS: i32 = 0;
-pub const RET_FAILED: i32 = -1;
 pub const RET_INVALIDPARAM: i32 = -2;
-pub const RET_OUTOFMEMORY: i32 = -3;
-pub const RET_NOTSUPPORTED: i32 = -4;
-pub const RET_UNEXPECTED: i32 = -5;
 
 /// `CVAACalculation` — `codec/processing/src/vaacalc/vaacalculation.cpp`. The only
 /// state the class carries across calls is the `SVAACalcParam` its `Set` stores.
@@ -73,6 +69,9 @@ pub struct CVAACalculation {
 ///
 /// Which fields are live is a compile-time decision — see [`accumulate`] — so a kernel
 /// that does not report `sqsum` never emits the multiply. Excluded fields stay zero.
+// Scalar reference backend (used under `--features scalar`, portable targets,
+// SIMD parity tests, and `kernel_bench`).
+#[allow(dead_code)]
 #[derive(Clone, Copy, Default)]
 struct BlockStats {
     /// Sum of absolute differences. Every variant computes this one.
@@ -100,6 +99,7 @@ struct BlockStats {
 /// compile-time-sized array: no bounds check, and the eight iterations vectorise.
 ///
 /// Every accumulator is `i32` and nothing is widened.
+#[allow(dead_code)]
 #[inline(always)]
 fn accumulate<const VAR: bool, const SQDIFF: bool, const BGD: bool, const FROM: usize>(
     s: &mut BlockStats,
@@ -139,6 +139,7 @@ fn accumulate<const VAR: bool, const SQDIFF: bool, const BGD: bool, const FROM: 
 /// accumulate, and every accumulator is an associative, commutative `i32` sum (`mad` is
 /// a max). No sample moves between quadrants and no accumulator mixes with another; the
 /// frame total is summed in quadrant order by [`walk_picture`].
+#[allow(dead_code)]
 #[inline(always)]
 fn half_mb_stats<const VAR: bool, const SQDIFF: bool, const BGD: bool>(
     cur: &[u8],
@@ -176,6 +177,7 @@ fn half_mb_stats<const VAR: bool, const SQDIFF: bool, const BGD: bool>(
 /// after having advanced 16 per macroblock, so a picture whose width is not a multiple
 /// of 16 shifts left by the remainder on every macroblock row rather than landing on
 /// the next row's first sample. [`vaa_span`] derives the read span from this same walk.
+#[allow(dead_code)]
 #[inline(always)]
 fn walk_picture<const VAR: bool, const SQDIFF: bool, const BGD: bool>(
     cur: &[u8],
@@ -259,6 +261,7 @@ pub fn vaa_span(pic_width: i32, pic_height: i32, pic_stride: i32) -> usize {
 /// Writes each macroblock's four 8x8 sums of absolute differences to `sad8x8[mb]` and
 /// returns the frame total. Reads `vaa_span(..)` bytes of each plane and nothing
 /// outside it; `sad8x8` needs one entry per macroblock.
+#[allow(dead_code)]
 pub fn vaa_calc_sad(
     cur: &[u8],
     refp: &[u8],
@@ -278,6 +281,7 @@ pub fn vaa_calc_sad(
 /// current picture's 256 luma samples — the two quantities `AnalyzeGomComplexityViaVar`
 /// derives each GOM's variance from. `sum16x16` and `sqsum16x16` need one entry per
 /// macroblock each.
+#[allow(dead_code)]
 pub fn vaa_calc_sad_var(
     cur: &[u8],
     refp: &[u8],
@@ -299,7 +303,7 @@ pub fn vaa_calc_sad_var(
 ///
 /// [`vaa_calc_sad_var`] plus the per-macroblock sum of squared *differences*, which
 /// `CAdaptiveQuantization` reads as the motion index.
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn vaa_calc_sad_ssd(
     cur: &[u8],
     refp: &[u8],
@@ -324,6 +328,7 @@ pub fn vaa_calc_sad_ssd(
 /// SAD plus, per 8x8 block, the signed sum of differences and the maximum absolute
 /// difference — both read by `CBackgroundDetection`. The maximum accumulates as an
 /// `i32` and stores as a `u8`; it cannot exceed 255, so the narrowing is exact.
+#[allow(dead_code)]
 pub fn vaa_calc_sad_bgd(
     cur: &[u8],
     refp: &[u8],
@@ -348,7 +353,7 @@ pub fn vaa_calc_sad_bgd(
 
 /// C++: `VAACalcSadSsdBgd_c`, `vaacalcfuncs.cpp` — everything the other four
 /// compute, in one pass.
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn vaa_calc_sad_ssd_bgd(
     cur: &[u8],
     refp: &[u8],

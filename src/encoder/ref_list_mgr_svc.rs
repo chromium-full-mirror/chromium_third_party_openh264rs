@@ -42,10 +42,10 @@ use crate::*;
 // ============================================================================
 
 pub const STR_ROOM: i32 = 1;
-// `MAX_SHORT_REF_COUNT`, `MAX_TEMPORAL_LEVEL` and `MAX_GOP_SIZE` are defined once in
+// `MAX_SHORT_REF_COUNT` and `MAX_TEMPORAL_LEVEL` are defined once in
 // `encoder_context.rs` from `wels_const.h`.
 use crate::encoder::encoder_context::ctx_ltr_at;
-pub use crate::encoder::encoder_context::{MAX_GOP_SIZE, MAX_SHORT_REF_COUNT, MAX_TEMPORAL_LEVEL};
+pub use crate::encoder::encoder_context::{MAX_SHORT_REF_COUNT, MAX_TEMPORAL_LEVEL};
 pub const MAX_REF_PIC_COUNT: usize = 16;
 pub const LONG_TERM_REF_NUM: i32 = 2;
 pub const MAX_TEMPORAL_LAYER_NUM: usize = 4;
@@ -64,15 +64,11 @@ pub const LTR_MARKING_FAILED: u32 = 5;
 // Reference picture reception status
 pub const RECIEVE_UNKOWN: u8 = 0;
 pub const RECIEVE_SUCCESS: u8 = 1;
-pub const RECIEVE_FAILED: u8 = 2;
 
 // H.264 MMCO (Memory Management Control Operation) types
-pub const MMCO_END: i32 = 0;
 pub const MMCO_SHORT2UNUSED: i32 = 1;
-pub const MMCO_LONG2UNUSED: i32 = 2;
 pub const MMCO_SHORT2LONG: i32 = 3;
 pub const MMCO_SET_MAX_LONG: i32 = 4;
-pub const MMCO_RESET: i32 = 5;
 pub const MMCO_LONG: i32 = 6;
 
 // ============================================================================
@@ -93,30 +89,17 @@ pub enum COMPARE_FRAME_NUM {
     FRAME_NUM_EQUAL = 0x01,
     FRAME_NUM_BIGGER = 0x02,
     FRAME_NUM_SMALLER = 0x04,
-    FRAME_NUM_OVER_MAX = 0x08,
 }
 pub use COMPARE_FRAME_NUM::*;
 
 pub use crate::encoder::encoder_context::EWelsSliceType;
 pub use crate::encoder::encoder_context::SLTRState;
-pub use crate::encoder::encoder_context::SLogContext;
 pub use crate::encoder::encoder_context::SRefList;
 pub use crate::encoder::encoder_context::sWelsEncCtx;
-pub use crate::encoder::param_svc::SSpatialLayerInternal;
-pub use crate::encoder::param_svc::SWelsSPS;
-pub use crate::encoder::param_svc::SWelsSvcCodingParam;
 pub use crate::encoder::picture::SPicture;
-pub use crate::encoder::picture::SScreenBlockFeatureStorage;
 pub use crate::encoder::svc_encode_slice::SDqLayer;
-pub use crate::encoder::svc_encode_slice::SSlice;
-pub use crate::encoder::svc_encode_slice::SSliceHeader;
-pub use crate::encoder::svc_encode_slice::SSliceHeaderExt;
 use crate::encoder::svc_encode_slice::{ctx_sps_ref, current_layer_ref};
 use crate::encoder::svc_encode_slice::{current_layer_expect, current_layer_expect_mut};
-pub use crate::encoder::wels_func_ptr_def::SWelsFuncPtrList;
-pub use crate::encoder::wels_preprocess::CWelsPreProcess;
-pub use crate::encoder::wels_preprocess::SVAAFrameInfo;
-pub use crate::encoder::wels_preprocess::SVAAFrameInfoExt;
 pub use EWelsSliceType::*;
 
 // ============================================================================

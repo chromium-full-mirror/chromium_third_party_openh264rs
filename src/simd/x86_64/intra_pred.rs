@@ -572,252 +572,239 @@ fn put4<O: PredOut>(out: &mut O, rows: &[u8; 16]) {
     }
 }
 
-simd_entry! {
-    /// Diagonal Down-Left (DDL) 4x4 block, row-major.
-    ///
-    /// C++: `WelsI4x4LumaPredDDL_c` / `WelsDecoderI4x4LumaPredDDL_mmx`.
-    #[target_feature(enable = "sse2")]
-    fn i4x4_ddl<S: RefSamples>(src: &S, _token: Sse2Token) -> [u8; 16] {
-        let top = src.row_n::<8>(-1, 0);
-        let t = |i: usize| top[i] as i32;
-        let ddl0 = ((2 + t(0) + t(2) + (t(1) << 1)) >> 2) as u8;
-        let ddl1 = ((2 + t(1) + t(3) + (t(2) << 1)) >> 2) as u8;
-        let ddl2 = ((2 + t(2) + t(4) + (t(3) << 1)) >> 2) as u8;
-        let ddl3 = ((2 + t(3) + t(5) + (t(4) << 1)) >> 2) as u8;
-        let ddl4 = ((2 + t(4) + t(6) + (t(5) << 1)) >> 2) as u8;
-        let ddl5 = ((2 + t(5) + t(7) + (t(6) << 1)) >> 2) as u8;
-        let ddl6 = ((2 + t(6) + t(7) + (t(7) << 1)) >> 2) as u8;
+/// Diagonal Down-Left (DDL) 4x4 block, row-major.
+///
+/// C++: `WelsI4x4LumaPredDDL_c` / `WelsDecoderI4x4LumaPredDDL_mmx`.
+#[inline]
+fn i4x4_ddl<S: RefSamples>(src: &S) -> [u8; 16] {
+    let top = src.row_n::<8>(-1, 0);
+    let t = |i: usize| top[i] as i32;
+    let ddl0 = ((2 + t(0) + t(2) + (t(1) << 1)) >> 2) as u8;
+    let ddl1 = ((2 + t(1) + t(3) + (t(2) << 1)) >> 2) as u8;
+    let ddl2 = ((2 + t(2) + t(4) + (t(3) << 1)) >> 2) as u8;
+    let ddl3 = ((2 + t(3) + t(5) + (t(4) << 1)) >> 2) as u8;
+    let ddl4 = ((2 + t(4) + t(6) + (t(5) << 1)) >> 2) as u8;
+    let ddl5 = ((2 + t(5) + t(7) + (t(6) << 1)) >> 2) as u8;
+    let ddl6 = ((2 + t(6) + t(7) + (t(7) << 1)) >> 2) as u8;
 
-        let v = _mm_setr_epi8(
-            ddl0 as i8, ddl1 as i8, ddl2 as i8, ddl3 as i8, ddl1 as i8, ddl2 as i8, ddl3 as i8,
-            ddl4 as i8, ddl2 as i8, ddl3 as i8, ddl4 as i8, ddl5 as i8, ddl3 as i8, ddl4 as i8,
-            ddl5 as i8, ddl6 as i8,
-        );
-        to16(v)
-    }
+    [
+        ddl0, ddl1, ddl2, ddl3, ddl1, ddl2, ddl3, ddl4, ddl2, ddl3, ddl4, ddl5, ddl3, ddl4, ddl5,
+        ddl6,
+    ]
+}
 
-    /// Diagonal Down-Right (DDR) 4x4 block, row-major.
-    ///
-    /// C++: `WelsI4x4LumaPredDDR_c` / `WelsDecoderI4x4LumaPredDDR_mmx`.
-    #[target_feature(enable = "sse2")]
-    fn i4x4_ddr<S: RefSamples>(src: &S, _token: Sse2Token) -> [u8; 16] {
-        let lt = src.at(-1, -1) as i32;
-        let l0 = src.at(-1, 0) as i32;
-        let l1 = src.at(-1, 1) as i32;
-        let l2 = src.at(-1, 2) as i32;
-        let l3 = src.at(-1, 3) as i32;
-        let top = src.row_n::<4>(-1, 0);
-        let (t0, t1, t2, t3) = (top[0] as i32, top[1] as i32, top[2] as i32, top[3] as i32);
-        let tl0 = 1 + lt + l0;
-        let lt0 = 1 + lt + t0;
-        let t01 = 1 + t0 + t1;
-        let t12 = 1 + t1 + t2;
-        let t23 = 1 + t2 + t3;
-        let l01 = 1 + l0 + l1;
-        let l12 = 1 + l1 + l2;
-        let l23 = 1 + l2 + l3;
-        let ddr0 = ((tl0 + lt0) >> 2) as u8;
-        let ddr1 = ((lt0 + t01) >> 2) as u8;
-        let ddr2 = ((t01 + t12) >> 2) as u8;
-        let ddr3 = ((t12 + t23) >> 2) as u8;
-        let ddr4 = ((tl0 + l01) >> 2) as u8;
-        let ddr5 = ((l01 + l12) >> 2) as u8;
-        let ddr6 = ((l12 + l23) >> 2) as u8;
+/// Diagonal Down-Right (DDR) 4x4 block, row-major.
+///
+/// C++: `WelsI4x4LumaPredDDR_c` / `WelsDecoderI4x4LumaPredDDR_mmx`.
+#[inline]
+fn i4x4_ddr<S: RefSamples>(src: &S) -> [u8; 16] {
+    let lt = src.at(-1, -1) as i32;
+    let l0 = src.at(-1, 0) as i32;
+    let l1 = src.at(-1, 1) as i32;
+    let l2 = src.at(-1, 2) as i32;
+    let l3 = src.at(-1, 3) as i32;
+    let top = src.row_n::<4>(-1, 0);
+    let (t0, t1, t2, t3) = (top[0] as i32, top[1] as i32, top[2] as i32, top[3] as i32);
+    let tl0 = 1 + lt + l0;
+    let lt0 = 1 + lt + t0;
+    let t01 = 1 + t0 + t1;
+    let t12 = 1 + t1 + t2;
+    let t23 = 1 + t2 + t3;
+    let l01 = 1 + l0 + l1;
+    let l12 = 1 + l1 + l2;
+    let l23 = 1 + l2 + l3;
+    let ddr0 = ((tl0 + lt0) >> 2) as u8;
+    let ddr1 = ((lt0 + t01) >> 2) as u8;
+    let ddr2 = ((t01 + t12) >> 2) as u8;
+    let ddr3 = ((t12 + t23) >> 2) as u8;
+    let ddr4 = ((tl0 + l01) >> 2) as u8;
+    let ddr5 = ((l01 + l12) >> 2) as u8;
+    let ddr6 = ((l12 + l23) >> 2) as u8;
 
-        let v = _mm_setr_epi8(
-            ddr0 as i8, ddr1 as i8, ddr2 as i8, ddr3 as i8, ddr4 as i8, ddr0 as i8, ddr1 as i8,
-            ddr2 as i8, ddr5 as i8, ddr4 as i8, ddr0 as i8, ddr1 as i8, ddr6 as i8, ddr5 as i8,
-            ddr4 as i8, ddr0 as i8,
-        );
-        to16(v)
-    }
+    [
+        ddr0, ddr1, ddr2, ddr3, ddr4, ddr0, ddr1, ddr2, ddr5, ddr4, ddr0, ddr1, ddr6, ddr5, ddr4,
+        ddr0,
+    ]
+}
 
-    /// Vertical Right (VR) 4x4 block, row-major.
-    ///
-    /// C++: `WelsI4x4LumaPredVR_c` / `WelsDecoderI4x4LumaPredVR_mmx`.
-    #[target_feature(enable = "sse2")]
-    fn i4x4_vr<S: RefSamples>(src: &S, _token: Sse2Token) -> [u8; 16] {
-        let lt = src.at(-1, -1) as i32;
-        let l0 = src.at(-1, 0) as i32;
-        let l1 = src.at(-1, 1) as i32;
-        let l2 = src.at(-1, 2) as i32;
-        let top = src.row_n::<4>(-1, 0);
-        let (t0, t1, t2, t3) = (top[0] as i32, top[1] as i32, top[2] as i32, top[3] as i32);
-        let vr0 = ((1 + lt + t0) >> 1) as u8;
-        let vr1 = ((1 + t0 + t1) >> 1) as u8;
-        let vr2 = ((1 + t1 + t2) >> 1) as u8;
-        let vr3 = ((1 + t2 + t3) >> 1) as u8;
-        let vr4 = ((2 + l0 + (lt << 1) + t0) >> 2) as u8;
-        let vr5 = ((2 + lt + (t0 << 1) + t1) >> 2) as u8;
-        let vr6 = ((2 + t0 + (t1 << 1) + t2) >> 2) as u8;
-        let vr7 = ((2 + t1 + (t2 << 1) + t3) >> 2) as u8;
-        let vr8 = ((2 + lt + (l0 << 1) + l1) >> 2) as u8;
-        let vr9 = ((2 + l0 + (l1 << 1) + l2) >> 2) as u8;
+/// Vertical Right (VR) 4x4 block, row-major.
+///
+/// C++: `WelsI4x4LumaPredVR_c` / `WelsDecoderI4x4LumaPredVR_mmx`.
+#[inline]
+fn i4x4_vr<S: RefSamples>(src: &S) -> [u8; 16] {
+    let lt = src.at(-1, -1) as i32;
+    let l0 = src.at(-1, 0) as i32;
+    let l1 = src.at(-1, 1) as i32;
+    let l2 = src.at(-1, 2) as i32;
+    let top = src.row_n::<4>(-1, 0);
+    let (t0, t1, t2, t3) = (top[0] as i32, top[1] as i32, top[2] as i32, top[3] as i32);
+    let vr0 = ((1 + lt + t0) >> 1) as u8;
+    let vr1 = ((1 + t0 + t1) >> 1) as u8;
+    let vr2 = ((1 + t1 + t2) >> 1) as u8;
+    let vr3 = ((1 + t2 + t3) >> 1) as u8;
+    let vr4 = ((2 + l0 + (lt << 1) + t0) >> 2) as u8;
+    let vr5 = ((2 + lt + (t0 << 1) + t1) >> 2) as u8;
+    let vr6 = ((2 + t0 + (t1 << 1) + t2) >> 2) as u8;
+    let vr7 = ((2 + t1 + (t2 << 1) + t3) >> 2) as u8;
+    let vr8 = ((2 + lt + (l0 << 1) + l1) >> 2) as u8;
+    let vr9 = ((2 + l0 + (l1 << 1) + l2) >> 2) as u8;
 
-        let v = _mm_setr_epi8(
-            vr0 as i8, vr1 as i8, vr2 as i8, vr3 as i8, vr4 as i8, vr5 as i8, vr6 as i8, vr7 as i8,
-            vr8 as i8, vr0 as i8, vr1 as i8, vr2 as i8, vr9 as i8, vr4 as i8, vr5 as i8, vr6 as i8,
-        );
-        to16(v)
-    }
+    [
+        vr0, vr1, vr2, vr3, vr4, vr5, vr6, vr7, vr8, vr0, vr1, vr2, vr9, vr4, vr5, vr6,
+    ]
+}
 
-    /// Horizontal Down (HD) 4x4 block, row-major.
-    ///
-    /// C++: `WelsI4x4LumaPredHD_c` / `WelsDecoderI4x4LumaPredHD_mmx`.
-    #[target_feature(enable = "sse2")]
-    fn i4x4_hd<S: RefSamples>(src: &S, _token: Sse2Token) -> [u8; 16] {
-        let lt = src.at(-1, -1) as i32;
-        let l0 = src.at(-1, 0) as i32;
-        let l1 = src.at(-1, 1) as i32;
-        let l2 = src.at(-1, 2) as i32;
-        let l3 = src.at(-1, 3) as i32;
-        let top = src.row_n::<4>(-1, 0);
-        let (t0, t1, t2) = (top[0] as i32, top[1] as i32, top[2] as i32);
-        let hd0 = ((1 + lt + l0) >> 1) as u8;
-        let hd1 = ((2 + lt + (l0 << 1) + l1) >> 2) as u8;
-        let hd2 = ((1 + l0 + l1) >> 1) as u8;
-        let hd3 = ((2 + l0 + (l1 << 1) + l2) >> 2) as u8;
-        let hd4 = ((1 + l1 + l2) >> 1) as u8;
-        let hd5 = ((2 + l1 + (l2 << 1) + l3) >> 2) as u8;
-        let hd6 = ((1 + l2 + l3) >> 1) as u8;
-        let hd7 = ((2 + l0 + (lt << 1) + t0) >> 2) as u8;
-        let hd8 = ((2 + lt + (t0 << 1) + t1) >> 2) as u8;
-        let hd9 = ((2 + t0 + (t1 << 1) + t2) >> 2) as u8;
+/// Horizontal Down (HD) 4x4 block, row-major.
+///
+/// C++: `WelsI4x4LumaPredHD_c` / `WelsDecoderI4x4LumaPredHD_mmx`.
+#[inline]
+fn i4x4_hd<S: RefSamples>(src: &S) -> [u8; 16] {
+    let lt = src.at(-1, -1) as i32;
+    let l0 = src.at(-1, 0) as i32;
+    let l1 = src.at(-1, 1) as i32;
+    let l2 = src.at(-1, 2) as i32;
+    let l3 = src.at(-1, 3) as i32;
+    let top = src.row_n::<4>(-1, 0);
+    let (t0, t1, t2) = (top[0] as i32, top[1] as i32, top[2] as i32);
+    let hd0 = ((1 + lt + l0) >> 1) as u8;
+    let hd1 = ((2 + lt + (l0 << 1) + l1) >> 2) as u8;
+    let hd2 = ((1 + l0 + l1) >> 1) as u8;
+    let hd3 = ((2 + l0 + (l1 << 1) + l2) >> 2) as u8;
+    let hd4 = ((1 + l1 + l2) >> 1) as u8;
+    let hd5 = ((2 + l1 + (l2 << 1) + l3) >> 2) as u8;
+    let hd6 = ((1 + l2 + l3) >> 1) as u8;
+    let hd7 = ((2 + l0 + (lt << 1) + t0) >> 2) as u8;
+    let hd8 = ((2 + lt + (t0 << 1) + t1) >> 2) as u8;
+    let hd9 = ((2 + t0 + (t1 << 1) + t2) >> 2) as u8;
 
-        let v = _mm_setr_epi8(
-            hd0 as i8, hd7 as i8, hd8 as i8, hd9 as i8, hd2 as i8, hd1 as i8, hd0 as i8, hd7 as i8,
-            hd4 as i8, hd3 as i8, hd2 as i8, hd1 as i8, hd6 as i8, hd5 as i8, hd4 as i8, hd3 as i8,
-        );
-        to16(v)
-    }
+    [
+        hd0, hd7, hd8, hd9, hd2, hd1, hd0, hd7, hd4, hd3, hd2, hd1, hd6, hd5, hd4, hd3,
+    ]
+}
 
-    /// Vertical Left (VL) 4x4 block, row-major.
-    ///
-    /// C++: `WelsI4x4LumaPredVL_c` / `WelsDecoderI4x4LumaPredVL_mmx`.
-    #[target_feature(enable = "sse2")]
-    fn i4x4_vl<S: RefSamples>(src: &S, _token: Sse2Token) -> [u8; 16] {
-        let top = src.row_n::<7>(-1, 0);
-        let t = |i: usize| top[i] as i32;
-        let vl0 = ((1 + t(0) + t(1)) >> 1) as u8;
-        let vl1 = ((1 + t(1) + t(2)) >> 1) as u8;
-        let vl2 = ((1 + t(2) + t(3)) >> 1) as u8;
-        let vl3 = ((1 + t(3) + t(4)) >> 1) as u8;
-        let vl4 = ((1 + t(4) + t(5)) >> 1) as u8;
-        let vl5 = ((2 + t(0) + (t(1) << 1) + t(2)) >> 2) as u8;
-        let vl6 = ((2 + t(1) + (t(2) << 1) + t(3)) >> 2) as u8;
-        let vl7 = ((2 + t(2) + (t(3) << 1) + t(4)) >> 2) as u8;
-        let vl8 = ((2 + t(3) + (t(4) << 1) + t(5)) >> 2) as u8;
-        let vl9 = ((2 + t(4) + (t(5) << 1) + t(6)) >> 2) as u8;
+/// Vertical Left (VL) 4x4 block, row-major.
+///
+/// C++: `WelsI4x4LumaPredVL_c` / `WelsDecoderI4x4LumaPredVL_mmx`.
+#[inline]
+fn i4x4_vl<S: RefSamples>(src: &S) -> [u8; 16] {
+    let top = src.row_n::<7>(-1, 0);
+    let t = |i: usize| top[i] as i32;
+    let vl0 = ((1 + t(0) + t(1)) >> 1) as u8;
+    let vl1 = ((1 + t(1) + t(2)) >> 1) as u8;
+    let vl2 = ((1 + t(2) + t(3)) >> 1) as u8;
+    let vl3 = ((1 + t(3) + t(4)) >> 1) as u8;
+    let vl4 = ((1 + t(4) + t(5)) >> 1) as u8;
+    let vl5 = ((2 + t(0) + (t(1) << 1) + t(2)) >> 2) as u8;
+    let vl6 = ((2 + t(1) + (t(2) << 1) + t(3)) >> 2) as u8;
+    let vl7 = ((2 + t(2) + (t(3) << 1) + t(4)) >> 2) as u8;
+    let vl8 = ((2 + t(3) + (t(4) << 1) + t(5)) >> 2) as u8;
+    let vl9 = ((2 + t(4) + (t(5) << 1) + t(6)) >> 2) as u8;
 
-        let v = _mm_setr_epi8(
-            vl0 as i8, vl1 as i8, vl2 as i8, vl3 as i8, vl5 as i8, vl6 as i8, vl7 as i8, vl8 as i8,
-            vl1 as i8, vl2 as i8, vl3 as i8, vl4 as i8, vl6 as i8, vl7 as i8, vl8 as i8, vl9 as i8,
-        );
-        to16(v)
-    }
+    [
+        vl0, vl1, vl2, vl3, vl5, vl6, vl7, vl8, vl1, vl2, vl3, vl4, vl6, vl7, vl8, vl9,
+    ]
+}
 
-    /// Horizontal Up (HU) 4x4 block, row-major.
-    ///
-    /// C++: `WelsI4x4LumaPredHU_c` / `WelsDecoderI4x4LumaPredHU_mmx`.
-    #[target_feature(enable = "sse2")]
-    fn i4x4_hu<S: RefSamples>(src: &S, _token: Sse2Token) -> [u8; 16] {
-        let l0 = src.at(-1, 0) as i32;
-        let l1 = src.at(-1, 1) as i32;
-        let l2 = src.at(-1, 2) as i32;
-        let l3 = src.at(-1, 3) as i32;
-        let l01 = 1 + l0 + l1;
-        let l12 = 1 + l1 + l2;
-        let l23 = 1 + l2 + l3;
-        let hu0 = (l01 >> 1) as u8;
-        let hu1 = ((l01 + l12) >> 2) as u8;
-        let hu2 = (l12 >> 1) as u8;
-        let hu3 = ((l12 + l23) >> 2) as u8;
-        let hu4 = (l23 >> 1) as u8;
-        let hu5 = ((1 + l23 + (l3 << 1)) >> 2) as u8;
+/// Horizontal Up (HU) 4x4 block, row-major.
+///
+/// C++: `WelsI4x4LumaPredHU_c` / `WelsDecoderI4x4LumaPredHU_mmx`.
+#[inline]
+fn i4x4_hu<S: RefSamples>(src: &S) -> [u8; 16] {
+    let l0 = src.at(-1, 0) as i32;
+    let l1 = src.at(-1, 1) as i32;
+    let l2 = src.at(-1, 2) as i32;
+    let l3 = src.at(-1, 3) as i32;
+    let l01 = 1 + l0 + l1;
+    let l12 = 1 + l1 + l2;
+    let l23 = 1 + l2 + l3;
+    let hu0 = (l01 >> 1) as u8;
+    let hu1 = ((l01 + l12) >> 2) as u8;
+    let hu2 = (l12 >> 1) as u8;
+    let hu3 = ((l12 + l23) >> 2) as u8;
+    let hu4 = (l23 >> 1) as u8;
+    let hu5 = ((1 + l23 + (l3 << 1)) >> 2) as u8;
+    let l3 = l3 as u8;
 
-        let v = _mm_setr_epi8(
-            hu0 as i8, hu1 as i8, hu2 as i8, hu3 as i8, hu2 as i8, hu3 as i8, hu4 as i8, hu5 as i8,
-            hu4 as i8, hu5 as i8, l3 as i8, l3 as i8, l3 as i8, l3 as i8, l3 as i8, l3 as i8,
-        );
-        to16(v)
-    }
+    [
+        hu0, hu1, hu2, hu3, hu2, hu3, hu4, hu5, hu4, hu5, l3, l3, l3, l3, l3, l3,
+    ]
 }
 
 /// Diagonal Down-Left (DDL) 4x4 predictor for packed candidate buffer (encoder).
 #[inline]
 pub fn enc_i4x4_luma_pred_ddl(pred: &mut [u8; 16], rec: &PlaneCursor<'_>) {
-    *pred = i4x4_ddl(rec, sse2_token());
+    *pred = i4x4_ddl(rec);
 }
 
 /// Diagonal Down-Left (DDL) 4x4 predictor in place (decoder).
 #[inline]
 pub fn dec_i4x4_luma_pred_ddl(pred: &mut PlaneCursorMut<'_>) {
-    let rows = i4x4_ddl(&*pred, sse2_token());
+    let rows = i4x4_ddl(&*pred);
     put4(pred, &rows)
 }
 
 /// Diagonal Down-Right (DDR) 4x4 predictor for packed candidate buffer (encoder).
 #[inline]
 pub fn enc_i4x4_luma_pred_ddr(pred: &mut [u8; 16], rec: &PlaneCursor<'_>) {
-    *pred = i4x4_ddr(rec, sse2_token());
+    *pred = i4x4_ddr(rec);
 }
 
 /// Diagonal Down-Right (DDR) 4x4 predictor in place (decoder).
 #[inline]
 pub fn dec_i4x4_luma_pred_ddr(pred: &mut PlaneCursorMut<'_>) {
-    let rows = i4x4_ddr(&*pred, sse2_token());
+    let rows = i4x4_ddr(&*pred);
     put4(pred, &rows)
 }
 
 /// Vertical Right (VR) 4x4 predictor for packed candidate buffer (encoder).
 #[inline]
 pub fn enc_i4x4_luma_pred_vr(pred: &mut [u8; 16], rec: &PlaneCursor<'_>) {
-    *pred = i4x4_vr(rec, sse2_token());
+    *pred = i4x4_vr(rec);
 }
 
 /// Vertical Right (VR) 4x4 predictor in place (decoder).
 #[inline]
 pub fn dec_i4x4_luma_pred_vr(pred: &mut PlaneCursorMut<'_>) {
-    let rows = i4x4_vr(&*pred, sse2_token());
+    let rows = i4x4_vr(&*pred);
     put4(pred, &rows)
 }
 
 /// Horizontal Down (HD) 4x4 predictor for packed candidate buffer (encoder).
 #[inline]
 pub fn enc_i4x4_luma_pred_hd(pred: &mut [u8; 16], rec: &PlaneCursor<'_>) {
-    *pred = i4x4_hd(rec, sse2_token());
+    *pred = i4x4_hd(rec);
 }
 
 /// Horizontal Down (HD) 4x4 predictor in place (decoder).
 #[inline]
 pub fn dec_i4x4_luma_pred_hd(pred: &mut PlaneCursorMut<'_>) {
-    let rows = i4x4_hd(&*pred, sse2_token());
+    let rows = i4x4_hd(&*pred);
     put4(pred, &rows)
 }
 
 /// Vertical Left (VL) 4x4 predictor for packed candidate buffer (encoder).
 #[inline]
 pub fn enc_i4x4_luma_pred_vl(pred: &mut [u8; 16], rec: &PlaneCursor<'_>) {
-    *pred = i4x4_vl(rec, sse2_token());
+    *pred = i4x4_vl(rec);
 }
 
 /// Vertical Left (VL) 4x4 predictor in place (decoder).
 #[inline]
 pub fn dec_i4x4_luma_pred_vl(pred: &mut PlaneCursorMut<'_>) {
-    let rows = i4x4_vl(&*pred, sse2_token());
+    let rows = i4x4_vl(&*pred);
     put4(pred, &rows)
 }
 
 /// Horizontal Up (HU) 4x4 predictor for packed candidate buffer (encoder).
 #[inline]
 pub fn enc_i4x4_luma_pred_hu(pred: &mut [u8; 16], rec: &PlaneCursor<'_>) {
-    *pred = i4x4_hu(rec, sse2_token());
+    *pred = i4x4_hu(rec);
 }
 
 /// Horizontal Up (HU) 4x4 predictor in place (decoder).
 #[inline]
 pub fn dec_i4x4_luma_pred_hu(pred: &mut PlaneCursorMut<'_>) {
-    let rows = i4x4_hu(&*pred, sse2_token());
+    let rows = i4x4_hu(&*pred);
     put4(pred, &rows)
 }
 
@@ -845,18 +832,12 @@ fn combined3_sad_narrow(
     crate::encoder::get_intra_predictor::WelsI16x16LumaPredV_c(&mut pred_v, rec);
     crate::encoder::get_intra_predictor::WelsI16x16LumaPredH_c(&mut pred_h, rec);
     crate::encoder::get_intra_predictor::WelsI16x16LumaPredDc_c(&mut pred_dc, rec);
-    let sad_v = crate::common::sad_common::sample_sad::<16, 16, _>(
-        &PlaneCursor::new(&pred_v, 0, 16),
-        enc,
-    );
-    let sad_h = crate::common::sad_common::sample_sad::<16, 16, _>(
-        &PlaneCursor::new(&pred_h, 0, 16),
-        enc,
-    );
-    let sad_dc = crate::common::sad_common::sample_sad::<16, 16, _>(
-        &PlaneCursor::new(&pred_dc, 0, 16),
-        enc,
-    );
+    let sad_v =
+        crate::common::sad_common::sample_sad::<16, 16, _>(&PlaneCursor::new(&pred_v, 0, 16), enc);
+    let sad_h =
+        crate::common::sad_common::sample_sad::<16, 16, _>(&PlaneCursor::new(&pred_h, 0, 16), enc);
+    let sad_dc =
+        crate::common::sad_common::sample_sad::<16, 16, _>(&PlaneCursor::new(&pred_dc, 0, 16), enc);
     let cost_v = sad_v + lambda;
     let cost_h = sad_h + lambda * 3;
     let cost_dc = sad_dc + lambda * 3;
@@ -2557,14 +2538,11 @@ mod tests {
         WelsI4x4LumaPredV_c(&mut pred_v, rec);
 
         let cost_dc =
-            crate::encoder::sample::satd_4x4(&PlaneCursor::new(&pred_dc, 0, 4), enc)
-                + lambda_dc;
+            crate::encoder::sample::satd_4x4(&PlaneCursor::new(&pred_dc, 0, 4), enc) + lambda_dc;
         let cost_h =
-            crate::encoder::sample::satd_4x4(&PlaneCursor::new(&pred_h, 0, 4), enc)
-                + lambda_h;
+            crate::encoder::sample::satd_4x4(&PlaneCursor::new(&pred_h, 0, 4), enc) + lambda_h;
         let cost_v =
-            crate::encoder::sample::satd_4x4(&PlaneCursor::new(&pred_v, 0, 4), enc)
-                + lambda_v;
+            crate::encoder::sample::satd_4x4(&PlaneCursor::new(&pred_v, 0, 4), enc) + lambda_v;
 
         let mut best_mode = 2i8;
         let mut best_cost = cost_dc;
@@ -2596,14 +2574,11 @@ mod tests {
         WelsI16x16LumaPredDc_c(&mut pred_dc, rec);
 
         let cost_v =
-            crate::encoder::sample::satd_16x16(&PlaneCursor::new(&pred_v, 0, 16), enc)
-                + lambda;
+            crate::encoder::sample::satd_16x16(&PlaneCursor::new(&pred_v, 0, 16), enc) + lambda;
         let cost_h =
-            crate::encoder::sample::satd_16x16(&PlaneCursor::new(&pred_h, 0, 16), enc)
-                + lambda * 3;
-        let cost_dc =
-            crate::encoder::sample::satd_16x16(&PlaneCursor::new(&pred_dc, 0, 16), enc)
-                + lambda * 3;
+            crate::encoder::sample::satd_16x16(&PlaneCursor::new(&pred_h, 0, 16), enc) + lambda * 3;
+        let cost_dc = crate::encoder::sample::satd_16x16(&PlaneCursor::new(&pred_dc, 0, 16), enc)
+            + lambda * 3;
 
         let mut best_mode = 0u8;
         let mut best_cost = cost_v;
@@ -3155,9 +3130,10 @@ mod tests {
     #[test]
     fn every_kernel_here_reaches_an_intrinsic() {
         /// The predictors that vectorize nothing, on purpose: a V fill is a row
-        /// broadcast, an H fill a byte splat, a DC fill a mean and a splat — each a
-        /// word-wide rewrite of its scalar twin.
-        const SCALAR_BY_DESIGN: [&str; 14] = [
+        /// broadcast, an H fill a byte splat, a DC fill a mean and a splat, and the six
+        /// 4x4 directional modes compute only 6–10 scalar averages into a 16-byte block
+        /// (matching `aarch64/intra_pred.rs`).
+        const SCALAR_BY_DESIGN: [&str; 26] = [
             "enc_i16x16_luma_pred_v",
             "dec_i16x16_luma_pred_v",
             "enc_i16x16_luma_pred_h",
@@ -3172,6 +3148,18 @@ mod tests {
             "dec_i4x4_luma_pred_v",
             "dec_i4x4_luma_pred_h",
             "dec_i4x4_luma_pred_dc",
+            "enc_i4x4_luma_pred_ddl",
+            "dec_i4x4_luma_pred_ddl",
+            "enc_i4x4_luma_pred_ddr",
+            "dec_i4x4_luma_pred_ddr",
+            "enc_i4x4_luma_pred_vr",
+            "dec_i4x4_luma_pred_vr",
+            "enc_i4x4_luma_pred_hd",
+            "dec_i4x4_luma_pred_hd",
+            "enc_i4x4_luma_pred_vl",
+            "dec_i4x4_luma_pred_vl",
+            "enc_i4x4_luma_pred_hu",
+            "dec_i4x4_luma_pred_hu",
         ];
 
         // The test module's own `fn`s are not `pub`, but cut it off anyway so a helper

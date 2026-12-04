@@ -37,28 +37,13 @@
 
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 
-// Constants and Dimension Definitions
-
-pub const MB_WIDTH_LUMA: usize = 16;
-pub const MB_WIDTH_CHROMA: usize = 8;
-
-// `wels_common_basis.h:123-124`.
-pub const LEFT_MB_POS: i32 = 0x01;
-pub const TOP_MB_POS: i32 = 0x02;
-
 // Macroblock Coding Types matching `wels_common_defs.h`
 pub const MB_TYPE_INTRA4x4: u32 = 0x00000001;
 pub const MB_TYPE_INTRA16x16: u32 = 0x00000002;
 pub const MB_TYPE_INTRA8x8: u32 = 0x00000004;
 pub const MB_TYPE_16x16: u32 = 0x00000008;
-pub const MB_TYPE_16x8: u32 = 0x00000010;
-pub const MB_TYPE_8x16: u32 = 0x00000020;
-pub const MB_TYPE_8x8: u32 = 0x00000040;
-pub const MB_TYPE_8x8_REF0: u32 = 0x00000080;
 pub const MB_TYPE_SKIP: u32 = 0x00000100;
 pub const MB_TYPE_INTRA_PCM: u32 = 0x00000200;
-pub const MB_TYPE_INTRA_BL: u32 = 0x00000400;
-pub const MB_TYPE_DIRECT: u32 = 0x00000800;
 
 pub const MB_TYPE_INTRA: u32 =
     MB_TYPE_INTRA4x4 | MB_TYPE_INTRA16x16 | MB_TYPE_INTRA8x8 | MB_TYPE_INTRA_PCM;
@@ -70,10 +55,7 @@ pub fn IS_INTRA(mb_type: u32) -> bool {
 
 // Core Data Structures & Shared Lookup Tables
 
-pub use crate::common::deblocking_common::{
-    alpha_table, beta_table, g_kiBetaTable, g_kiTc0Table, g_kuiAlphaTable, g_kuiTableBIdx,
-    tc0_table,
-};
+pub use crate::common::deblocking_common::{alpha_table, beta_table, g_kuiTableBIdx, tc0_table};
 use crate::common::deblocking_common::{
     deblock_chroma_eq4, deblock_chroma_lt4, deblock_luma_eq4, deblock_luma_lt4,
 };
@@ -142,54 +124,12 @@ pub struct tagDeblockingFunc {
 
 pub type DeblockingFunc = tagDeblockingFunc;
 
-pub use crate::encoder::encoder_context::{SPicture, SWelsFuncPtrList, sWelsEncCtx};
-pub use crate::encoder::svc_encode_slice::{SDqLayer, SSlice, current_layer_ref};
+pub use crate::encoder::encoder_context::sWelsEncCtx;
+pub use crate::encoder::svc_encode_slice::{SDqLayer, SSlice};
 
 // Math & Bitwise Inline Macros
 
-pub use crate::common::macros::{CLIP3_QP_0_51, WELS_CLIP3, WelsClip1};
-
-#[inline(always)]
-pub fn MB_BS_MV(
-    sCurMv: &[SMVUnitXY; MB_BLOCK4x4_NUM],
-    sNeighMv: &[SMVUnitXY; MB_BLOCK4x4_NUM],
-    uiBIdx: usize,
-    uiBnIdx: usize,
-) -> u8 {
-    let cur = sCurMv[uiBIdx];
-    let neigh = sNeighMv[uiBnIdx];
-    if (cur.iMvX as i32 - neigh.iMvX as i32).abs() >= 4
-        || (cur.iMvY as i32 - neigh.iMvY as i32).abs() >= 4
-    {
-        1
-    } else {
-        0
-    }
-}
-
-#[inline(always)]
-pub fn SMB_EDGE_MV(
-    sMotionVector: &[SMVUnitXY; MB_BLOCK4x4_NUM],
-    uiBIdx: usize,
-    uiBnIdx: usize,
-) -> u8 {
-    let cur = sMotionVector[uiBIdx];
-    let neigh = sMotionVector[uiBnIdx];
-    let dx = (cur.iMvX as i32 - neigh.iMvX as i32).abs();
-    let dy = (cur.iMvY as i32 - neigh.iMvY as i32).abs();
-    if ((dx & !3) | (dy & !3)) != 0 { 1 } else { 0 }
-}
-
-#[inline(always)]
-pub fn BS_EDGE(
-    bsx1: u8,
-    sMotionVector: &[SMVUnitXY; MB_BLOCK4x4_NUM],
-    uiBIdx: usize,
-    uiBnIdx: usize,
-) -> u8 {
-    let mv_diff = SMB_EDGE_MV(sMotionVector, uiBIdx, uiBnIdx);
-    (bsx1 | mv_diff) << (if bsx1 != 0 { 1 } else { 0 })
-}
+pub use crate::common::macros::CLIP3_QP_0_51;
 
 #[inline(always)]
 pub fn GET_ALPHA_BETA_FROM_QP(
@@ -216,112 +156,6 @@ pub fn TC0_TBL_LOOKUP(iTc: &mut [i8; 4], iIdexA: i32, pBS: &[u8], bchroma: i8) {
 }
 
 // Boundary Strength (bS) Calculation Functions
-
-/// Computes internal boundary strength for 16x16 Inter macroblocks.
-#[inline(always)]
-pub fn DeblockingBSInsideMBAvsbase(
-    pNnzTab: &[i8; MB_LUMA_CHROMA_BLOCK4x4_NUM],
-    uiBS: &mut [[[u8; 4]; 4]; 2],
-    iLShiftFactor: i32,
-) {
-    let n0 = pNnzTab[0] as u8;
-    let n1 = pNnzTab[1] as u8;
-    let n2 = pNnzTab[2] as u8;
-    let n3 = pNnzTab[3] as u8;
-
-    let n4 = pNnzTab[4] as u8;
-    let n5 = pNnzTab[5] as u8;
-    let n6 = pNnzTab[6] as u8;
-    let n7 = pNnzTab[7] as u8;
-
-    let n8 = pNnzTab[8] as u8;
-    let n9 = pNnzTab[9] as u8;
-    let n10 = pNnzTab[10] as u8;
-    let n11 = pNnzTab[11] as u8;
-
-    let n12 = pNnzTab[12] as u8;
-    let n13 = pNnzTab[13] as u8;
-    let n14 = pNnzTab[14] as u8;
-    let n15 = pNnzTab[15] as u8;
-
-    // Vertical internal edges (dir = 0)
-    uiBS[0][1][0] = (n0 | n1) << iLShiftFactor;
-    uiBS[0][2][0] = (n1 | n2) << iLShiftFactor;
-    uiBS[0][3][0] = (n2 | n3) << iLShiftFactor;
-
-    uiBS[0][1][1] = (n4 | n5) << iLShiftFactor;
-    uiBS[0][2][1] = (n5 | n6) << iLShiftFactor;
-    uiBS[0][3][1] = (n6 | n7) << iLShiftFactor;
-
-    uiBS[0][1][2] = (n8 | n9) << iLShiftFactor;
-    uiBS[0][2][2] = (n9 | n10) << iLShiftFactor;
-    uiBS[0][3][2] = (n10 | n11) << iLShiftFactor;
-
-    uiBS[0][1][3] = (n12 | n13) << iLShiftFactor;
-    uiBS[0][2][3] = (n13 | n14) << iLShiftFactor;
-    uiBS[0][3][3] = (n14 | n15) << iLShiftFactor;
-
-    // Horizontal internal edges (dir = 1)
-    for k in 0..4 {
-        uiBS[1][1][k] = (pNnzTab[k] as u8 | pNnzTab[4 + k] as u8) << iLShiftFactor;
-        uiBS[1][2][k] = (pNnzTab[4 + k] as u8 | pNnzTab[8 + k] as u8) << iLShiftFactor;
-        uiBS[1][3][k] = (pNnzTab[8 + k] as u8 | pNnzTab[12 + k] as u8) << iLShiftFactor;
-    }
-}
-
-/// Computes internal boundary strength for normal partitioned Inter macroblocks.
-#[inline(always)]
-pub fn DeblockingBSInsideMBNormal(
-    sMv: &[SMVUnitXY; MB_BLOCK4x4_NUM],
-    uiBS: &mut [[[u8; 4]; 4]; 2],
-    pNnzTab: &[i8; MB_LUMA_CHROMA_BLOCK4x4_NUM],
-) {
-    // Vertical internal edges (dir = 0)
-    for j in 0..4 {
-        let base = j * 4;
-        let bs0 = pNnzTab[base] as u8 | pNnzTab[base + 1] as u8;
-        let bs1 = pNnzTab[base + 1] as u8 | pNnzTab[base + 2] as u8;
-        let bs2 = pNnzTab[base + 2] as u8 | pNnzTab[base + 3] as u8;
-
-        uiBS[0][1][j] = BS_EDGE(bs0, sMv, base + 1, base);
-        uiBS[0][2][j] = BS_EDGE(bs1, sMv, base + 2, base + 1);
-        uiBS[0][3][j] = BS_EDGE(bs2, sMv, base + 3, base + 2);
-    }
-
-    // Horizontal internal edges (dir = 1)
-    for k in 0..4 {
-        let bs0 = pNnzTab[k] as u8 | pNnzTab[4 + k] as u8;
-        let bs1 = pNnzTab[4 + k] as u8 | pNnzTab[8 + k] as u8;
-        let bs2 = pNnzTab[8 + k] as u8 | pNnzTab[12 + k] as u8;
-
-        uiBS[1][1][k] = BS_EDGE(bs0, sMv, 4 + k, k);
-        uiBS[1][2][k] = BS_EDGE(bs1, sMv, 8 + k, 4 + k);
-        uiBS[1][3][k] = BS_EDGE(bs2, sMv, 12 + k, 8 + k);
-    }
-}
-
-/// Computes marginal boundary strength vector for macroblock boundary edges (edge 0).
-#[inline(always)]
-pub fn DeblockingBSMarginalMBAvcbase(pCurMb: &SMB, pNeighMb: &SMB, iEdge: usize) -> u32 {
-    let mut uiBSx4: [u8; 4] = [0; 4];
-    let pBIdx = &g_kuiTableBIdx[iEdge][0..4];
-    let pBnIdx = &g_kuiTableBIdx[iEdge][4..8];
-
-    for i in 0..4 {
-        let bIdx = pBIdx[i] as usize;
-        let bnIdx = pBnIdx[i] as usize;
-        let cur_nzc = pCurMb.iNonZeroCount[bIdx];
-        let neigh_nzc = pNeighMb.iNonZeroCount[bnIdx];
-
-        if (cur_nzc | neigh_nzc) != 0 {
-            uiBSx4[i] = 2;
-        } else {
-            uiBSx4[i] = MB_BS_MV(&pCurMb.sMv, &pNeighMb.sMv, bIdx, bnIdx);
-        }
-    }
-
-    u32::from_ne_bytes(uiBSx4)
-}
 
 /// Boundary strength ($bS$) for one macroblock: the kernel, and the one override it
 /// cannot make.
@@ -381,6 +215,8 @@ pub fn DeblockingBSCalc(
 /// shift would not. The `MB_TYPE_16x16` rule (coefficients only) and a skip macroblock's
 /// all-zero interior are `inside_mask` values — `0x02` and `0x00` against the default
 /// `0xFF` — rather than separate bodies.
+// Scalar reference backend for `simd::scalar::deblock::bs_calc` and SIMD parity tests.
+#[allow(dead_code)]
 pub fn bs_calc_scalar(
     cur_nzc: &[i8; MB_LUMA_CHROMA_BLOCK4x4_NUM],
     cur_mv: &[SMVUnitXY; MB_BLOCK4x4_NUM],
@@ -688,12 +524,22 @@ pub fn DeblockingInterMb(
 
     let bs01_u32 = u32::from_ne_bytes(uiBS[0][1]);
     if bs01_u32 != 0 {
-        FilteringEdgeLumaV(&*pFilter, &mut pDestY.reborrow(4, 0), iLineSize, &uiBS[0][1]);
+        FilteringEdgeLumaV(
+            &*pFilter,
+            &mut pDestY.reborrow(4, 0),
+            iLineSize,
+            &uiBS[0][1],
+        );
     }
 
     let bs02_u32 = u32::from_ne_bytes(uiBS[0][2]);
     if bs02_u32 != 0 {
-        FilteringEdgeLumaV(&*pFilter, &mut pDestY.reborrow(8, 0), iLineSize, &uiBS[0][2]);
+        FilteringEdgeLumaV(
+            &*pFilter,
+            &mut pDestY.reborrow(8, 0),
+            iLineSize,
+            &uiBS[0][2],
+        );
         FilteringEdgeChromaV(
             &*pFilter,
             &mut pDestCb.reborrow(4, 0),
@@ -741,12 +587,22 @@ pub fn DeblockingInterMb(
 
     let bs11_u32 = u32::from_ne_bytes(uiBS[1][1]);
     if bs11_u32 != 0 {
-        FilteringEdgeLumaH(&*pFilter, &mut pDestY.reborrow(0, 4), iLineSize, &uiBS[1][1]);
+        FilteringEdgeLumaH(
+            &*pFilter,
+            &mut pDestY.reborrow(0, 4),
+            iLineSize,
+            &uiBS[1][1],
+        );
     }
 
     let bs12_u32 = u32::from_ne_bytes(uiBS[1][2]);
     if bs12_u32 != 0 {
-        FilteringEdgeLumaH(&*pFilter, &mut pDestY.reborrow(0, 8), iLineSize, &uiBS[1][2]);
+        FilteringEdgeLumaH(
+            &*pFilter,
+            &mut pDestY.reborrow(0, 8),
+            iLineSize,
+            &uiBS[1][2],
+        );
         FilteringEdgeChromaH(
             &*pFilter,
             &mut pDestCb.reborrow(0, 4),
@@ -1158,13 +1014,7 @@ pub fn PerformDeblockingFilter(pEnc: &mut sWelsEncCtx) {
             else {
                 continue;
             };
-            DeblockingFilterSliceAvcbase(
-                &mut rec,
-                sSliceEncCtx,
-                iCsStride,
-                pSlice,
-                &mut sMbWindow,
-            );
+            DeblockingFilterSliceAvcbase(&mut rec, sSliceEncCtx, iCsStride, pSlice, &mut sMbWindow);
         }
     }
 }
@@ -1175,10 +1025,6 @@ pub fn DeblockingInit(pFunc: &mut DeblockingFunc, _iCpu: i32) {
     pFunc.pfDeblockingFilterSlice = Some(DeblockingFilterSliceAvcbase);
 }
 
-// WELS_CPU_* flags: one definition, in `common/cpu_core.rs`.
-pub use crate::common::cpu_core::{
-    WELS_CPU_LSX, WELS_CPU_MMI, WELS_CPU_MSA, WELS_CPU_NEON, WELS_CPU_SSE2, WELS_CPU_SSSE3,
-};
 use crate::common::deblocking_common::nonzero_count;
 use crate::encoder::slice_multi_threading::SSliceCtx;
 use crate::encoder::svc_encode_slice::slice_in_layer_mut;
@@ -1217,10 +1063,118 @@ mod tests {
         assert_eq!(iTc[3], -1);
     }
 
-    // Boundary strength
+    // Boundary strength oracle (moved from production scope; used to verify `DeblockingBSCalc`)
+
+    const MB_TYPE_16x8: u32 = 0x00000010;
+    const MB_TYPE_8x16: u32 = 0x00000020;
+    const MB_TYPE_8x8: u32 = 0x00000040;
+
+    fn mb_bs_mv(
+        sCurMv: &[SMVUnitXY; MB_BLOCK4x4_NUM],
+        sNeighMv: &[SMVUnitXY; MB_BLOCK4x4_NUM],
+        uiBIdx: usize,
+        uiBnIdx: usize,
+    ) -> u8 {
+        let cur = sCurMv[uiBIdx];
+        let neigh = sNeighMv[uiBnIdx];
+        if (cur.iMvX as i32 - neigh.iMvX as i32).abs() >= 4
+            || (cur.iMvY as i32 - neigh.iMvY as i32).abs() >= 4
+        {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn smb_edge_mv(
+        sMotionVector: &[SMVUnitXY; MB_BLOCK4x4_NUM],
+        uiBIdx: usize,
+        uiBnIdx: usize,
+    ) -> u8 {
+        let cur = sMotionVector[uiBIdx];
+        let neigh = sMotionVector[uiBnIdx];
+        let dx = (cur.iMvX as i32 - neigh.iMvX as i32).abs();
+        let dy = (cur.iMvY as i32 - neigh.iMvY as i32).abs();
+        if ((dx & !3) | (dy & !3)) != 0 { 1 } else { 0 }
+    }
+
+    fn bs_edge(
+        bsx1: u8,
+        sMotionVector: &[SMVUnitXY; MB_BLOCK4x4_NUM],
+        uiBIdx: usize,
+        uiBnIdx: usize,
+    ) -> u8 {
+        let mv_diff = smb_edge_mv(sMotionVector, uiBIdx, uiBnIdx);
+        (bsx1 | mv_diff) << (if bsx1 != 0 { 1 } else { 0 })
+    }
+
+    fn deblocking_bs_inside_mb_avsbase(
+        pNnzTab: &[i8; MB_LUMA_CHROMA_BLOCK4x4_NUM],
+        uiBS: &mut [[[u8; 4]; 4]; 2],
+        iLShiftFactor: i32,
+    ) {
+        for j in 0..4 {
+            let base = j * 4;
+            uiBS[0][1][j] = (pNnzTab[base] as u8 | pNnzTab[base + 1] as u8) << iLShiftFactor;
+            uiBS[0][2][j] = (pNnzTab[base + 1] as u8 | pNnzTab[base + 2] as u8) << iLShiftFactor;
+            uiBS[0][3][j] = (pNnzTab[base + 2] as u8 | pNnzTab[base + 3] as u8) << iLShiftFactor;
+        }
+        for k in 0..4 {
+            uiBS[1][1][k] = (pNnzTab[k] as u8 | pNnzTab[4 + k] as u8) << iLShiftFactor;
+            uiBS[1][2][k] = (pNnzTab[4 + k] as u8 | pNnzTab[8 + k] as u8) << iLShiftFactor;
+            uiBS[1][3][k] = (pNnzTab[8 + k] as u8 | pNnzTab[12 + k] as u8) << iLShiftFactor;
+        }
+    }
+
+    fn deblocking_bs_inside_mb_normal(
+        sMv: &[SMVUnitXY; MB_BLOCK4x4_NUM],
+        uiBS: &mut [[[u8; 4]; 4]; 2],
+        pNnzTab: &[i8; MB_LUMA_CHROMA_BLOCK4x4_NUM],
+    ) {
+        for j in 0..4 {
+            let base = j * 4;
+            let bs0 = pNnzTab[base] as u8 | pNnzTab[base + 1] as u8;
+            let bs1 = pNnzTab[base + 1] as u8 | pNnzTab[base + 2] as u8;
+            let bs2 = pNnzTab[base + 2] as u8 | pNnzTab[base + 3] as u8;
+
+            uiBS[0][1][j] = bs_edge(bs0, sMv, base + 1, base);
+            uiBS[0][2][j] = bs_edge(bs1, sMv, base + 2, base + 1);
+            uiBS[0][3][j] = bs_edge(bs2, sMv, base + 3, base + 2);
+        }
+        for k in 0..4 {
+            let bs0 = pNnzTab[k] as u8 | pNnzTab[4 + k] as u8;
+            let bs1 = pNnzTab[4 + k] as u8 | pNnzTab[8 + k] as u8;
+            let bs2 = pNnzTab[8 + k] as u8 | pNnzTab[12 + k] as u8;
+
+            uiBS[1][1][k] = bs_edge(bs0, sMv, 4 + k, k);
+            uiBS[1][2][k] = bs_edge(bs1, sMv, 8 + k, 4 + k);
+            uiBS[1][3][k] = bs_edge(bs2, sMv, 12 + k, 8 + k);
+        }
+    }
+
+    fn deblocking_bs_marginal_mb_avcbase(pCurMb: &SMB, pNeighMb: &SMB, iEdge: usize) -> u32 {
+        let mut uiBSx4: [u8; 4] = [0; 4];
+        let pBIdx = &g_kuiTableBIdx[iEdge][0..4];
+        let pBnIdx = &g_kuiTableBIdx[iEdge][4..8];
+
+        for i in 0..4 {
+            let bIdx = pBIdx[i] as usize;
+            let bnIdx = pBnIdx[i] as usize;
+            let cur_nzc = pCurMb.iNonZeroCount[bIdx];
+            let neigh_nzc = pNeighMb.iNonZeroCount[bnIdx];
+
+            if (cur_nzc | neigh_nzc) != 0 {
+                uiBSx4[i] = 2;
+            } else {
+                uiBSx4[i] = mb_bs_mv(&pCurMb.sMv, &pNeighMb.sMv, bIdx, bnIdx);
+            }
+        }
+
+        u32::from_ne_bytes(uiBSx4)
+    }
 
     /// The three-way scalar the tests below use as their oracle: the marginal edges
-    /// through `DeblockingBSMarginalMBAvcbase`, then one of three interior bodies chosen
+    /// through `deblocking_bs_marginal_mb_avcbase`, then one of three interior bodies chosen
     /// by the macroblock kind, with `WelsNonZeroCount_c` run over the current
     /// macroblock's counts in between.
     fn bs_calc_three_way(
@@ -1234,7 +1188,7 @@ mod tests {
                 let v = if IS_INTRA(m.uiMbType) {
                     0x04040404u32
                 } else {
-                    DeblockingBSMarginalMBAvcbase(cur, m, 0)
+                    deblocking_bs_marginal_mb_avcbase(cur, m, 0)
                 };
                 v.to_ne_bytes()
             }
@@ -1245,7 +1199,7 @@ mod tests {
                 let v = if IS_INTRA(m.uiMbType) {
                     0x04040404u32
                 } else {
-                    DeblockingBSMarginalMBAvcbase(cur, m, 1)
+                    deblocking_bs_marginal_mb_avcbase(cur, m, 1)
                 };
                 v.to_ne_bytes()
             }
@@ -1254,10 +1208,10 @@ mod tests {
         if cur.uiMbType != MB_TYPE_SKIP {
             WelsNonZeroCount_c(&mut cur.iNonZeroCount);
             if cur.uiMbType == MB_TYPE_16x16 {
-                DeblockingBSInsideMBAvsbase(&cur.iNonZeroCount, uiBS, 1);
+                deblocking_bs_inside_mb_avsbase(&cur.iNonZeroCount, uiBS, 1);
             } else {
                 let mv = cur.sMv;
-                DeblockingBSInsideMBNormal(&mv, uiBS, &cur.iNonZeroCount);
+                deblocking_bs_inside_mb_normal(&mv, uiBS, &cur.iNonZeroCount);
             }
         } else {
             for dir in 0..2 {
@@ -1359,9 +1313,7 @@ mod tests {
             MB_TYPE_8x16,
             MB_TYPE_8x8,
         ];
-        // A tenth of the rounds under Miri, which is orders of magnitude slower; the
-        // coverage rests on the combinations below rather than the round count.
-        for round in 0..if cfg!(miri) { 40 } else { 400 } {
+        for round in 0..400 {
             for &kind in &kinds {
                 // A 16x16 or skip macroblock carries one vector in all sixteen
                 // blocks; every other kind may differ block to block.
@@ -1404,7 +1356,7 @@ mod tests {
     #[test]
     fn the_kind_masks_are_no_ops_on_the_data_the_encoder_produces() {
         let mut r = Lcg(0x5EED_1234_ABCD_0002);
-        for _ in 0..if cfg!(miri) { 20 } else { 200 } {
+        for _ in 0..200 {
             for &kind in &[MB_TYPE_16x16, MB_TYPE_SKIP] {
                 let cur = r.mb(kind, false, true);
                 let cur = if kind == MB_TYPE_SKIP {

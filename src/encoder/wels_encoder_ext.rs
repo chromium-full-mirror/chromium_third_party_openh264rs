@@ -146,14 +146,10 @@ pub const ENC_RETURN_CORRECTED: i32 = 0x08;
 pub const ENC_RETURN_INVALIDINPUT: i32 = 0x10;
 pub const ENC_RETURN_MEMOVERFLOWFOUND: i32 = 0x20;
 pub const ENC_RETURN_VLCOVERFLOWFOUND: i32 = 0x40;
-pub const ENC_RETURN_KNOWN_ISSUE: i32 = 0x80;
 
 // Log levels matching WELS_LOG_LEVEL
 // The six levels are `codec_app_def.h:323`'s.
-pub use crate::common::wels_trace::{
-    WELS_LOG_DEBUG, WELS_LOG_DEFAULT, WELS_LOG_DETAIL, WELS_LOG_ERROR, WELS_LOG_INFO,
-    WELS_LOG_QUIET, WELS_LOG_WARNING,
-};
+pub use crate::common::wels_trace::{WELS_LOG_ERROR, WELS_LOG_INFO, WELS_LOG_WARNING};
 
 #[inline(always)]
 pub fn WELS_LOG2(mut v: u32) -> i32 {
@@ -198,7 +194,7 @@ pub fn WelsTime() -> i64 {
     epoch.elapsed().as_micros().min(i64::MAX as u128) as i64
 }
 
-pub use crate::common::wels_trace::{WelsLog, WelsTraceCallback, welsCodecTrace};
+pub use crate::common::wels_trace::{WelsLog, welsCodecTrace};
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default)]
@@ -243,16 +239,11 @@ pub struct SDeliveryStatus {
 // codec/encoder/core/inc/param_svc.h).
 pub use crate::encoder::param_svc::SWelsSvcCodingParam;
 
-pub use crate::encoder::encoder_context::SLTRState;
-
 pub use crate::SEncoderStatistics as TagVideoEncoderStatistics;
 
 pub use crate::encoder::encoder_context::SLogContext;
 pub use crate::encoder::encoder_context::sWelsEncCtx;
 pub use crate::encoder::param_svc::SSpatialLayerInternal;
-pub use crate::encoder::rc::SWelsSvcRc;
-pub use crate::encoder::ref_list_mgr_svc::SLTRMarkingFeedback;
-pub use crate::encoder::ref_list_mgr_svc::SLTRRecoverRequest;
 
 // Core encoder functions implementations
 //
@@ -1520,8 +1511,6 @@ pub struct CWelsH264SVCEncoder {
     pub m_pEncContext: Option<Box<sWelsEncCtx>>,
     /// The trace object, owned outright.
     pub(crate) m_pWelsTrace: Box<welsCodecTrace>,
-    pub m_iMaxPicWidth: i32,
-    pub m_iMaxPicHeight: i32,
     pub m_iCspInternal: i32,
     pub m_bInitialFlag: bool,
     /// Active `(pNalLengthInByte, iNalCount, pBsBuf)` layer spans from the most
@@ -1570,8 +1559,6 @@ impl CWelsH264SVCEncoder {
         Self {
             m_pEncContext: None,
             m_pWelsTrace: Box::new(welsCodecTrace::new()),
-            m_iMaxPicWidth: 0,
-            m_iMaxPicHeight: 0,
             m_iCspInternal: 0,
             m_bInitialFlag: false,
             m_lastBsLayers: [(0, 0, 0); MAX_LAYER_NUM_OF_FRAME],
@@ -1746,9 +1733,6 @@ impl CWelsH264SVCEncoder {
         pCfg.iTemporalLayerNum = 1 + kiDecStages;
         pCfg.iLoopFilterAlphaC0Offset = WELS_CLIP3(pCfg.iLoopFilterAlphaC0Offset, -6, 6);
         pCfg.iLoopFilterBetaOffset = WELS_CLIP3(pCfg.iLoopFilterBetaOffset, -6, 6);
-
-        self.m_iMaxPicWidth = pCfg.iPicWidth;
-        self.m_iMaxPicHeight = pCfg.iPicHeight;
 
         self.TraceParamInfo(&pCfg.to_param_ext());
         let log_ctx = self.m_pWelsTrace.m_sLogCtx;

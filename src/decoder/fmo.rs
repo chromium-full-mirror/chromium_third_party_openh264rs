@@ -53,10 +53,7 @@ pub const MAX_SLICEGROUP_IDS: u32 = 8;
 /// Maximum number of Picture Parameter Sets supported in the decoder context.
 pub const MAX_PPS_COUNT: i32 = 256;
 
-pub const ERR_NONE: i32 = 0;
-pub const ERR_INFO_OUT_OF_MEMORY: i32 = 1;
-pub const ERR_INFO_INVALID_PARAM: i32 = 4;
-pub const ERR_INFO_UNSUPPORTED_FMOTYPE: i32 = 1063;
+use crate::decoder::error_code::{ERR_INFO_INVALID_PARAM, ERR_INFO_UNSUPPORTED_FMOTYPE, ERR_NONE};
 
 /// Flexible Macroblock Ordering (FMO) context structure.
 #[repr(C)]
@@ -66,6 +63,8 @@ pub struct TagFmo {
     pub pMbAllocMap: Vec<u8>,
     /// Total number of macroblocks in the active picture (iMbWidth * iMbHeight).
     pub iCountMbNum: i32,
+    /// Frame width in macroblocks for the current allocation map (Type 1 depends on width).
+    pub iMbWidth: i32,
     /// Number of slice groups configured for this FMO context (1..8).
     pub iSliceGroupCount: i32,
     /// H.264 slice group map type (0 = Interleaved, 1 = Dispersed, etc.).
@@ -83,6 +82,7 @@ impl Default for TagFmo {
         Self {
             pMbAllocMap: Vec::new(),
             iCountMbNum: 0,
+            iMbWidth: 0,
             iSliceGroupCount: 0,
             iSliceGroupType: -1,
             bActiveFlag: false,
@@ -179,18 +179,22 @@ pub fn FmoGenerateSliceGroup(
         return ERR_INFO_INVALID_PARAM;
     }
 
-    pFmo.pMbAllocMap = vec![0u8; iNumMb as usize];
+    let bResolutionChanged = iNumMb != pFmo.iCountMbNum || kiMbWidth != pFmo.iMbWidth;
+
+    if bResolutionChanged || pFmo.pMbAllocMap.len() != iNumMb as usize {
+        pFmo.pMbAllocMap = vec![0u8; iNumMb as usize];
+    }
 
     pFmo.iCountMbNum = iNumMb;
 
     if kpPps.uiNumSliceGroups < 2 && iNumMb > 0 {
         pFmo.pMbAllocMap.fill(0);
+        pFmo.iMbWidth = kiMbWidth;
         pFmo.iSliceGroupCount = 1;
         return ERR_NONE;
     }
 
     let mut iErr: i32 = 0;
-    let bResolutionChanged = false;
 
     if bResolutionChanged
         || (kpPps.uiSliceGroupMapType as i32 != pFmo.iSliceGroupType)
@@ -205,20 +209,22 @@ pub fn FmoGenerateSliceGroup(
             }
             2..=6 => {
                 // Reserved for other slice group types
-                iErr = 1;
+                iErr = ERR_INFO_UNSUPPORTED_FMOTYPE;
             }
             _ => {
-                return ERR_INFO_UNSUPPORTED_FMOTYPE;
+                iErr = ERR_INFO_UNSUPPORTED_FMOTYPE;
             }
         }
     }
 
     if 0 == iErr {
+        pFmo.iMbWidth = kiMbWidth;
         pFmo.iSliceGroupCount = kpPps.uiNumSliceGroups as i32;
         pFmo.iSliceGroupType = kpPps.uiSliceGroupMapType as i32;
     } else {
         pFmo.pMbAllocMap = Vec::new();
         pFmo.iCountMbNum = 0;
+        pFmo.iMbWidth = 0;
     }
 
     iErr
@@ -255,6 +261,7 @@ pub fn UninitFmoList(pFmo: &mut [TagFmo], kiAvail: i32) {
             pIter.iSliceGroupCount = 0;
             pIter.iSliceGroupType = -1;
             pIter.iCountMbNum = 0;
+            pIter.iMbWidth = 0;
             pIter.bActiveFlag = false;
             iFreeNodes += 1;
             if iFreeNodes >= kiAvail {
@@ -300,7 +307,8 @@ pub fn FmoParamUpdate(
         (kuiMbWidth * kuiMbHeight) as i32,
         pPps.uiSliceGroupMapType as i32,
         pPps.uiNumSliceGroups as i32,
-    ) {
+    ) || kuiMbWidth as i32 != pFmo.iMbWidth
+    {
         iRet = InitFmo(
             Some(pFmo),
             Some(pPps),
@@ -545,5 +553,31 @@ mod tests {
         assert_eq!(ret, ERR_INFO_INVALID_PARAM);
         assert!(fmo.pMbAllocMap.is_empty());
         assert_eq!(fmo.iCountMbNum, 0);
+    }
+
+    #[test]
+    fn test_fmo_type1_regenerates_on_same_mb_count_aspect_swap_and_clears_on_invalid_type() {
+        let mut fmo = TagFmo::default();
+        let mut pps = SPps::default();
+        pps.uiNumSliceGroups = 3;
+        pps.uiSliceGroupMapType = 1;
+
+        assert_eq!(InitFmo(Some(&mut fmo), Some(&pps), 4, 2), ERR_NONE);
+        let map_4x2 = fmo.pMbAllocMap.clone();
+
+        // Same MB count (8), different width (4x2 -> 2x4): Type 1 dispersed map must regenerate.
+        assert_eq!(InitFmo(Some(&mut fmo), Some(&pps), 2, 4), ERR_NONE);
+        assert_ne!(fmo.pMbAllocMap, map_4x2);
+        assert_eq!(fmo.iMbWidth, 2);
+
+        // Out-of-range slice group map type (>= 7) must clear the map just like 2..=6.
+        pps.uiSliceGroupMapType = 7;
+        assert_eq!(
+            InitFmo(Some(&mut fmo), Some(&pps), 2, 4),
+            ERR_INFO_UNSUPPORTED_FMOTYPE
+        );
+        assert!(fmo.pMbAllocMap.is_empty());
+        assert_eq!(fmo.iCountMbNum, 0);
+        assert_eq!(fmo.iMbWidth, 0);
     }
 }

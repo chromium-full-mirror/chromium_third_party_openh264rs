@@ -39,10 +39,6 @@
 
 use crate::encoder::wels_func_ptr_def::SWelsFuncPtrList;
 
-pub use crate::encoder::svc_encode_mb::{
-    WelsDequantIHadamard2x2Dc, WelsDequantLumaDc4x4, WelsIHadamard4x4Dc,
-};
-
 use crate::common::macros::WelsClip1;
 
 use crate::encoder::svc_encode_mb::g_kuiDequantCoeff;
@@ -122,6 +118,7 @@ pub fn idct_rec_i16x16_dc(rec: &mut PlaneCursorMut<'_>, pred: &PlaneCursor<'_>, 
 }
 
 /// Scalar reference body of [`idct_rec_i16x16_dc`]; never dispatched.
+#[allow(dead_code)] // Scalar reference backend for `simd::scalar` and SIMD parity tests.
 pub fn idct_rec_i16x16_dc_c(rec: &mut PlaneCursorMut<'_>, pred: &PlaneCursor<'_>, dc: &[i16; 16]) {
     for i in 0..16usize {
         let Some(r) = rec.row_mut(i as isize, 0, 16).first_chunk_mut::<16>() else {
@@ -150,6 +147,7 @@ pub fn idct_t4_rec(rec: &mut PlaneCursorMut<'_>, pred: &PlaneCursor<'_>, dct: &[
 }
 
 /// Scalar reference body of [`idct_t4_rec`]; never dispatched.
+#[allow(dead_code)] // Scalar reference backend for `simd::scalar` and SIMD parity tests.
 pub fn idct_t4_rec_c(rec: &mut PlaneCursorMut<'_>, pred: &PlaneCursor<'_>, dct: &[i16; 16]) {
     let res = idct_t4_residual(dct);
     for (dy, r) in res.iter().enumerate() {
@@ -165,13 +163,8 @@ pub fn idct_t4_rec_c(rec: &mut PlaneCursorMut<'_>, pred: &PlaneCursor<'_>, dct: 
     }
 }
 
-/// [`idct_t4_rec`] with the prediction already *in* `rec` — the inter-macroblock
-/// reconstruction: each residual is added to the sample it then overwrites.
-pub fn idct_t4_rec_in_place(rec: &mut PlaneCursorMut<'_>, dct: &[i16; 16]) {
-    kernels::dct::idct_t4_rec_in_place(rec, dct)
-}
-
-/// Scalar reference body of [`idct_t4_rec_in_place`]; never dispatched.
+/// Scalar reference body for in-place 4x4 IDCT; used by [`idct_four_t4_rec_in_place_c`].
+#[allow(dead_code)] // Scalar reference backend for `simd::scalar` and SIMD parity tests.
 pub fn idct_t4_rec_in_place_c(rec: &mut PlaneCursorMut<'_>, dct: &[i16; 16]) {
     let res = idct_t4_residual(dct);
     for (dy, r) in res.iter().enumerate() {
@@ -186,6 +179,7 @@ pub fn idct_t4_rec_in_place_c(rec: &mut PlaneCursorMut<'_>, dct: &[i16; 16]) {
 
 /// The transform half of [`idct_t4_rec`]: the 4x4 residual before the
 /// `+32 >> 6` rounding and the add to the prediction.
+#[allow(dead_code)] // Scalar reference helper for `idct_t4_rec*_c`.
 #[inline]
 fn idct_t4_residual(dct: &[i16; 16]) -> [[i32; 4]; 4] {
     let mut tmp = [0i16; 16];
@@ -229,6 +223,7 @@ pub fn idct_four_t4_rec(rec: &mut PlaneCursorMut<'_>, pred: &PlaneCursor<'_>, dc
 
 /// Scalar reference body of [`idct_four_t4_rec`]; never dispatched, and its inner
 /// calls name the `_c` bodies.
+#[allow(dead_code)] // Scalar reference backend for `simd::scalar` and SIMD parity tests.
 pub fn idct_four_t4_rec_c(rec: &mut PlaneCursorMut<'_>, pred: &PlaneCursor<'_>, dct: &[i16; 64]) {
     const SUBS: [(isize, isize); 4] = [(0, 0), (4, 0), (0, 4), (4, 4)];
     for (k, &(dx, dy)) in SUBS.iter().enumerate() {
@@ -239,13 +234,14 @@ pub fn idct_four_t4_rec_c(rec: &mut PlaneCursorMut<'_>, pred: &PlaneCursor<'_>, 
     }
 }
 
-/// [`idct_t4_rec_in_place`] over the four 4x4 blocks of one 8x8 quadrant.
+/// 4x4 inverse integer DCT added in place over the four 4x4 blocks of one 8x8 quadrant.
 pub fn idct_four_t4_rec_in_place(rec: &mut PlaneCursorMut<'_>, dct: &[i16; 64]) {
     kernels::dct::idct_four_t4_rec_in_place(rec, dct)
 }
 
 /// Scalar reference body of [`idct_four_t4_rec_in_place`]; never dispatched, and its
 /// inner calls name the `_c` bodies.
+#[allow(dead_code)] // Scalar reference backend for `simd::scalar` and SIMD parity tests.
 pub fn idct_four_t4_rec_in_place_c(rec: &mut PlaneCursorMut<'_>, dct: &[i16; 64]) {
     const SUBS: [(isize, isize); 4] = [(0, 0), (4, 0), (0, 4), (4, 4)];
     for (k, &(dx, dy)) in SUBS.iter().enumerate() {
@@ -264,6 +260,7 @@ pub fn idct_t4_rec_on_mb_in_place(rec: &mut PlaneCursorMut<'_>, dct: &[i16; 256]
 
 /// Scalar reference body of [`idct_t4_rec_on_mb_in_place`]; never dispatched, and
 /// its inner calls name the `_c` bodies.
+#[allow(dead_code)] // Scalar reference backend for `simd::scalar` and SIMD parity tests.
 pub fn idct_t4_rec_on_mb_in_place_c(rec: &mut PlaneCursorMut<'_>, dct: &[i16; 256]) {
     const QUADS: [(isize, isize); 4] = [(0, 0), (8, 0), (0, 8), (8, 8)];
     for (k, &(dx, dy)) in QUADS.iter().enumerate() {

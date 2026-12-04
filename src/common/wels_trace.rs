@@ -61,9 +61,6 @@ pub const WELS_LOG_ERROR: i32 = 1 << 0;
 pub const WELS_LOG_WARNING: i32 = 1 << 1;
 pub const WELS_LOG_INFO: i32 = 1 << 2;
 pub const WELS_LOG_DEBUG: i32 = 1 << 3;
-pub const WELS_LOG_DETAIL: i32 = 1 << 4;
-pub const WELS_LOG_RESV: i32 = 1 << 5;
-pub const WELS_LOG_LEVEL_COUNT: i32 = 6;
 pub const WELS_LOG_DEFAULT: i32 = WELS_LOG_WARNING;
 
 /// `utils.h:45`. Both the tag and the formatted message are truncated at this width.
@@ -172,10 +169,8 @@ pub struct welsCodecTrace {
 
 /// `welsStderrTrace` — `welsCodecTrace.cpp:49`, one `fprintf`.
 ///
-/// The default sink, installed by the constructor below. An `extern "C" fn` because it
-/// occupies the same slot a caller's own callback does: `SetTraceCallback` replaces it
-/// (trace callback is write-only via `SetOption`). Defined in the C-ABI
-/// island — [`crate::api::codec_api::welsStderrTrace`] — and re-exported here.
+/// The default trace sink installed by the constructor below (re-exported from
+/// [`crate::api::codec_api::welsStderrTrace`]). Replaced via `SetTraceCallback`.
 pub use crate::api::codec_api::welsStderrTrace;
 
 impl Default for welsCodecTrace {
@@ -209,10 +204,6 @@ impl welsCodecTrace {
         if level >= 0 {
             self.m_sLogCtx.iTraceLevel = level;
         }
-    }
-
-    pub fn GetTraceLevel(&self) -> i32 {
-        self.m_sLogCtx.iTraceLevel
     }
 
     pub(crate) fn SetTraceCallback(&mut self, func: WelsTraceCallback) {

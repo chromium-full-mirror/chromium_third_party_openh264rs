@@ -53,9 +53,8 @@ use crate::decoder::error_concealment::*;
 use crate::decoder::parameter_sets::*;
 
 // Explicit imports to resolve glob ambiguities
-use crate::decoder::bit_stream::{
-    BsReader, ERR_INFO_OUT_OF_MEMORY, ERR_INVALID_PARAMETERS, ERR_NONE,
-};
+use crate::decoder::bit_stream::BsReader;
+use crate::decoder::error_code::*;
 use crate::safe::bits::{BsCursor, BsWriter};
 
 use crate::decoder::dec_golomb::{BsGetBits, BsGetOneBit, BsGetSe, BsGetUe};
@@ -103,30 +102,6 @@ pub const NUM_REF_IDX_L1_DEFAULT_ACTIVE_OFFSET: u32 = 1;
 pub const PIC_INIT_QP_OFFSET: i32 = 26;
 pub const PIC_INIT_QS_OFFSET: i32 = 26;
 
-// Error Code Bitflags & Offsets
-pub const ERR_LEVEL_PARAM_SETS: i32 = 1;
-pub const ERR_INFO_INVALID_ESS: i32 = 2;
-pub const ERR_INFO_UNSUPPORTED_NON_BASELINE: i32 = 3;
-pub const ERR_INFO_SPS_ID_OVERFLOW: i32 = 4;
-pub const ERR_INFO_INVALID_LOG2_MAX_FRAME_NUM_MINUS4: i32 = 5;
-pub const ERR_INFO_INVALID_LOG2_MAX_PIC_ORDER_CNT_LSB_MINUS4: i32 = 6;
-pub const ERR_INFO_INVALID_NUM_REF_FRAME_IN_PIC_ORDER_CNT_CYCLE: i32 = 7;
-pub const ERR_INFO_INVALID_POC_TYPE: i32 = 8;
-pub const ERR_INFO_INVALID_MAX_MB_SIZE: i32 = 9;
-pub const ERR_INFO_INVALID_MAX_NUM_REF_FRAMES: i32 = 10;
-pub const ERR_INFO_UNSUPPORTED_MBAFF: i32 = 11;
-pub const ERR_INFO_INVALID_CROPPING_DATA: i32 = 12;
-pub const ERR_INFO_UNSUPPORTED_VUI_HRD: i32 = 13;
-pub const ERR_INFO_PPS_ID_OVERFLOW: i32 = 14;
-pub const ERR_INFO_INVALID_SLICEGROUP: i32 = 15;
-pub const ERR_INFO_UNSUPPORTED_FMOTYPE: i32 = 16;
-pub const ERR_INFO_REF_COUNT_OVERFLOW: i32 = 17;
-pub const ERR_INFO_INVALID_PIC_INIT_QP: i32 = 18;
-pub const ERR_INFO_INVALID_PIC_INIT_QS: i32 = 19;
-pub const ERR_INFO_INVALID_CHROMA_QP_INDEX_OFFSET: i32 = 20;
-pub const ERR_INFO_INVALID_SPS_ID: i32 = 21;
-pub const ERR_SCALING_LIST_DELTA_SCALE: i32 = 22;
-
 pub const dsBitstreamError: i32 = 0x04;
 pub const dsNoParamSets: i32 = 0x10;
 pub const dsOutOfMemory: i32 = 0x4000;
@@ -139,11 +114,6 @@ use crate::decoder::decoder_core::{WELS_LOG_ERROR, WELS_LOG_WARNING, WelsLog};
 
 pub const EXTENDED_SAR: u8 = 255;
 pub const NRI_PRI_LOWEST: u8 = 0;
-
-#[inline(always)]
-pub fn GENERATE_ERROR_NO(level: i32, info: i32) -> i32 {
-    (level << 16) | info
-}
 
 // ============================================================================
 // NAL Unit Enumerations & Structures
@@ -390,7 +360,7 @@ impl TagAccessUnits {
         &mut self.nal_units[i]
     }
 
-    /// [`nal`](Self::nal)'s shared form, or `None` past the end of the list.
+    /// Shared form of [`node_mut`](Self::node_mut), or `None` past the end of the list.
     #[inline]
     pub fn node(&self, i: usize) -> Option<&SNalUnit> {
         self.nal_units.get(i).map(|n| &**n)
@@ -750,11 +720,9 @@ fn parse_only_write_subset_sps(pSpsBs: &mut SSpsBsInfo, pSps: &SSps) -> bool {
     let buf = &mut rbsp[..];
 
     BsWriteBits(buf, &mut bs, 8, 77); // profile_idc, forced to Main
-    BsWriteOneBit(buf, &mut bs, u32::from(pSps.bConstraintSet0Flag));
-    BsWriteOneBit(buf, &mut bs, u32::from(pSps.bConstraintSet1Flag));
-    BsWriteOneBit(buf, &mut bs, u32::from(pSps.bConstraintSet2Flag));
-    BsWriteOneBit(buf, &mut bs, u32::from(pSps.bConstraintSet3Flag));
-    BsWriteBits(buf, &mut bs, 4, 0); // constraint_set4/5, reserved_zero_2bits
+    // Upstream `au_parser.cpp:1211-1215` leaves `bConstraintSet0..3Flag` zeroed
+    // and writes `0000` for constraint_set4/5 + reserved_zero_2bits.
+    BsWriteBits(buf, &mut bs, 8, 0);
     BsWriteBits(buf, &mut bs, 8, pSps.uiLevelIdc as u32);
     BsWriteUE(buf, &mut bs, pSps.iSpsId as u32);
     BsWriteUE(buf, &mut bs, pSps.uiLog2MaxFrameNum.wrapping_sub(4));
@@ -1535,7 +1503,6 @@ pub fn ParseNonVclNal(
                 }
                 return iErr;
             }
-            pCtx.bHasNewSps = true;
         }
 
         EWelsNalUnitType::NAL_UNIT_PPS => {
@@ -1545,7 +1512,6 @@ pub fn ParseNonVclNal(
                 } else {
                     pCtx.iErrorCode |= dsBitstreamError;
                 }
-                pCtx.bHasNewSps = false;
                 return ERR_INVALID_PARAMETERS;
             }
             iErr = DecInitBits(pBs, &pCtx.sRawData, kiRbspStart, iBitSize);
@@ -1555,7 +1521,6 @@ pub fn ParseNonVclNal(
                 } else {
                     pCtx.iErrorCode |= dsBitstreamError;
                 }
-                pCtx.bHasNewSps = false;
                 return iErr;
             }
             let (start, mut cursor) = (pBs.start, pBs.cursor);
@@ -1569,11 +1534,9 @@ pub fn ParseNonVclNal(
                 } else {
                     pCtx.iErrorCode |= dsBitstreamError;
                 }
-                pCtx.bHasNewSps = false;
                 return iErr;
             }
             pCtx.sSpsPpsCtx.bPpsExistAheadFlag = true;
-            pCtx.sSpsPpsCtx.iSeqId += 1;
         }
 
         EWelsNalUnitType::NAL_UNIT_SEI => {
@@ -1879,9 +1842,8 @@ pub fn ParseSps(
         && uiProfileIdc != PRO_HIGH
     {
         // **`ERR_NONE` on purpose** (`au_parser.cpp:947` returns `false` here, which is
-        // 0): an unsupported `profile_idc` raises no
-        // `dsNoParamSets`/`dsBitstreamError`, and `bHasNewSps` is set for an SPS that
-        // was never stored.
+        // 0): an unsupported `profile_idc` raises no `dsNoParamSets`/`dsBitstreamError`
+        // and leaves the SPS unstored.
         return ERR_NONE;
     }
 
@@ -1917,6 +1879,7 @@ pub fn ParseSps(
     pSubsetSps.sSps.uiChromaFormatIdc = 1;
     pSubsetSps.sSps.uiChromaArrayType = 1;
     pSubsetSps.sSps.uiProfileIdc = uiProfileIdc;
+    pSubsetSps.sSps.bLevel1b = uiLevelIdc == 11 && bConstraintSetFlags[3];
     pSubsetSps.sSps.uiLevelIdc = uiLevelIdc;
     pSubsetSps.sSps.iSpsId = iSpsId;
 
@@ -2203,6 +2166,10 @@ pub fn ParseSps(
             return ERR_INVALID_PARAMETERS;
         }
         pSubsetSps.bSvcVuiParamPresentFlag = uiCode != 0;
+    }
+
+    if uiProfileIdc == PRO_SCALABLE_BASELINE || uiProfileIdc == PRO_SCALABLE_HIGH {
+        pCtx.sSpsPpsCtx.bAvcBasedFlag = false;
     }
 
     *pPicWidth = (pSubsetSps.sSps.iMbWidth << 4) as i32;
@@ -3376,13 +3343,10 @@ mod au_list_tests {
         ctx.sCurNalHead.eNalUnitType = EWelsNalUnitType::NAL_UNIT_SPS;
         let err = ParseNonVclNal(&mut ctx, rbsp_start, 1, &[0, 0, 1, 0x67, 0x80]);
         assert_ne!(err, ERR_NONE);
-        assert!(!ctx.bHasNewSps);
 
-        ctx.bHasNewSps = true;
         ctx.sCurNalHead.eNalUnitType = EWelsNalUnitType::NAL_UNIT_PPS;
         let err = ParseNonVclNal(&mut ctx, rbsp_start, 1, &[0, 0, 1, 0x68, 0x80]);
         assert_ne!(err, ERR_NONE);
-        assert!(!ctx.bHasNewSps);
     }
 
     #[test]

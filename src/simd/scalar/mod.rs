@@ -6,9 +6,8 @@
 //! forwarding to the scalar body the codec would otherwise have called directly.
 //!
 //! Compiled only under `--features scalar` or on a target with no vector kernels (off
-//! x86_64 and aarch64, or under Miri on aarch64), where it is what [`super::kernels`]
-//! names, so it can never shadow a real kernel. One `#[inline(always)]` forward each:
-//! same name, same signature.
+//! x86_64 and aarch64), where it is what [`super::kernels`] names, so it can never shadow
+//! a real kernel. One `#[inline(always)]` forward each: same name, same signature.
 
 #![forbid(unsafe_code)]
 #![allow(non_snake_case)]
