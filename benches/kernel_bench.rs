@@ -1028,55 +1028,6 @@ fn quant_rows(rows: &mut Vec<Row>) {
     );
 }
 
-fn copy_rows(rows: &mut Vec<Row>) {
-    let src = noise(STRIDE * ROWS, 21);
-    let mut d0 = vec![0u8; STRIDE * ROWS];
-    let s0 = src.clone();
-    let mut d1 = vec![0u8; STRIDE * ROWS];
-    let s1 = src.clone();
-    let sum = |d: &[u8], c: bool| if c { fnv(d) } else { d[ANCHOR] as u64 };
-    row!(
-        *rows,
-        "copy 16x16",
-        |c| {
-            let (mut d, s) = (
-                PlaneCursorMut::new(&mut d0, ANCHOR, STRIDE),
-                PlaneCursor::new(black_box(&s0), ANCHOR, STRIDE),
-            );
-            enc_aux::WelsCopy16x16_c(&mut d, &s);
-            sum(&d0, c)
-        },
-        |c| {
-            let (mut d, s) = (
-                PlaneCursorMut::new(&mut d1, ANCHOR, STRIDE),
-                PlaneCursor::new(black_box(&s1), ANCHOR, STRIDE),
-            );
-            isa::copy::copy_16x16(&mut d, &s);
-            sum(&d1, c)
-        }
-    );
-    row!(
-        *rows,
-        "copy 8x8",
-        |c| {
-            let (mut d, s) = (
-                PlaneCursorMut::new(&mut d0, ANCHOR, STRIDE),
-                PlaneCursor::new(black_box(&s0), ANCHOR, STRIDE),
-            );
-            enc_aux::WelsCopy8x8_c(&mut d, &s);
-            sum(&d0, c)
-        },
-        |c| {
-            let (mut d, s) = (
-                PlaneCursorMut::new(&mut d1, ANCHOR, STRIDE),
-                PlaneCursor::new(black_box(&s1), ANCHOR, STRIDE),
-            );
-            isa::copy::copy_8x8(&mut d, &s);
-            sum(&d1, c)
-        }
-    );
-}
-
 fn intra_rows(rows: &mut Vec<Row>) {
     let plane = noise(STRIDE * ROWS, 31);
     let plane_enc = noise(STRIDE * ROWS, 42);
@@ -1832,7 +1783,6 @@ fn main() {
     mc_rows(&mut rows);
     dct_rows(&mut rows);
     quant_rows(&mut rows);
-    copy_rows(&mut rows);
     intra_rows(&mut rows);
     decoder_intra_rows(&mut rows);
     deblock_rows(&mut rows);

@@ -55,12 +55,7 @@ use crate::safe::plane::PlaneCursor;
 // Constants, Tables, and Bitmasks
 // ============================================================================
 
-pub const MB_TYPE_INTRA4x4: u32 = 0x00000001;
-pub const MB_TYPE_INTRA16x16: u32 = 0x00000002;
-pub const MB_TYPE_INTRA8x8: u32 = 0x00000004;
-pub const MB_TYPE_INTRA_PCM: u32 = 0x00000200;
-pub const MB_TYPE_INTRA: u32 =
-    MB_TYPE_INTRA4x4 | MB_TYPE_INTRA16x16 | MB_TYPE_INTRA8x8 | MB_TYPE_INTRA_PCM;
+use crate::common::wels_common_defs::MB_TYPE_INTRA;
 
 #[inline(always)]
 pub fn IS_INTRA(mb_type: u32) -> bool {

@@ -211,6 +211,20 @@ pub struct SPicture {
     /// [`WelsRecordRefPicturesSlice`](crate::decoder::deblocking::WelsRecordRefPicturesSlice).
     pub pRefPicture: [MbArray<[Option<PicId>; 4]>; LIST_A],
 
+    /// Set when a failing slice already flushed a mid-slice reconstruction batch
+    /// into this picture's sample planes under `ERROR_CON_DISABLE`, so subsequent
+    /// incremental (`bInstantDecFlag`) slices cannot promote it to complete.
+    pub bSliceReconDamaged: bool,
+
+    /// Tracks whether `pRefPicture[l]` may hold stale handles from an earlier
+    /// pooled-picture use that have not yet been cleared or fully overwritten
+    /// for the current picture.
+    pub ref_pic_dirty: [bool; LIST_A],
+
+    /// Tracks whether at least one slice of the current picture wrote into
+    /// `pRefPicture[l]`.
+    pub ref_pic_written: [bool; LIST_A],
+
     /// This picture's own reference lists, as **slot handles** — snapshotted when the
     /// picture is marked as a reference, and read back by `MapColToList0` when a
     /// later B slice uses temporal direct mode.
@@ -259,6 +273,9 @@ impl Default for SPicture {
             pMv: [MbArray::empty(), MbArray::empty()],
             pRefIndex: [MbArray::empty(), MbArray::empty()],
             pRefPicture: [MbArray::empty(), MbArray::empty()],
+            bSliceReconDamaged: false,
+            ref_pic_dirty: [false; LIST_A],
+            ref_pic_written: [false; LIST_A],
             pRefPic: [[None; 17]; LIST_A],
         }
     }

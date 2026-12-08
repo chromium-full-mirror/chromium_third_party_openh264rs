@@ -9,10 +9,10 @@
 //!
 //! A kernel here is named for the operation, not for an instruction set — the same
 //! name its twin has in `simd::aarch64`, since the module path says which implementation
-//! is in use. Fourteen of these predictors are not vectorized: the pure V, H, DC and
-//! DC-NA fills are word-wide rewrites of their scalar twins, which the init tables
-//! install deliberately. `every_kernel_here_reaches_an_intrinsic` lists those fourteen
-//! and requires intrinsics in every other public kernel.
+//! is in use. Twenty-six of these predictors are scalar by design (pure V, H, DC/DC-NA
+//! fills and the six 4x4 directional modes) and delegate to `common::intra_pred_common`.
+//! `every_kernel_here_reaches_an_intrinsic` lists those twenty-six and requires
+//! intrinsics in every other public kernel.
 
 #![deny(unsafe_code)]
 
@@ -20,6 +20,12 @@ use core::arch::x86_64::*;
 
 use super::lanes::{ld8, ld16, st16, st32, to8, to16};
 use super::{sse2_token, ssse3_token};
+use crate::common::intra_pred_common::{
+    Packed, PredOut, chroma_dc_quads_from_sums, chroma_dc_rows, chroma_plane_coeffs,
+    fill_chroma_dc_rows, fill_rows, hdm4_u8x4_scaled4, i4x4_dc_mean, i4x4_ddl_from_top, i4x4_ddr,
+    i4x4_hd, i4x4_hu, i4x4_vl_from_top, i4x4_vr, i16x16_plane_coeffs, pred_h, pred_h_in_place,
+    pred_v, pred_v_in_place, put4, read_col1,
+};
 use crate::safe::plane::{BlockRows, PlaneCursor, PlaneCursorMut, RefSamples};
 use crate::simd::{
     simd_entry,
@@ -29,109 +35,6 @@ use crate::simd::{
 // ============================================================================
 // 16x16 Luma Intra Prediction (SSE2)
 // ============================================================================
-
-// ============================================================================
-// Shared enc/dec bodies
-// ============================================================================
-
-/// Where a predictor's rows go. The `enc_`/`dec_` pairs share their neighbour reads
-/// (`RefSamples::at` and `row_n`, which `PlaneCursor` and `PlaneCursorMut` both
-/// implement) and every line of arithmetic; they differ only at the store — the
-/// encoder fills a packed candidate buffer at a fixed pitch, the decoder writes back
-/// through the same cursor it read from.
-///
-/// The decoder reads neighbours and writes rows through one cursor, so a body cannot
-/// hold `&S` and `&mut O` to it at once: every body reads and computes from `&S`
-/// first, then writes.
-trait PredOut {
-    /// Writes `row` as row `dy` of the destination.
-    fn put<const N: usize>(&mut self, dy: usize, row: &[u8; N]);
-}
-
-/// The encoder's packed candidate buffer — `W` bytes per row, `W * W` long, the
-/// `sMemPredMb` arena shape.
-struct Packed<'a, const W: usize>(&'a mut [u8]);
-
-impl<const W: usize> PredOut for Packed<'_, W> {
-    #[inline(always)]
-    fn put<const N: usize>(&mut self, dy: usize, row: &[u8; N]) {
-        self.0[dy * W..][..N].copy_from_slice(row);
-    }
-}
-
-impl PredOut for PlaneCursorMut<'_> {
-    #[inline(always)]
-    fn put<const N: usize>(&mut self, dy: usize, row: &[u8; N]) {
-        self.row_mut(dy as isize, 0, N).copy_from_slice(row);
-    }
-}
-
-/// Fills `rows` rows of `N` bytes with one value — V, H, DC and the DC variants all
-/// reduce to this once their mean or their source row is known.
-#[inline(always)]
-fn fill_rows<const N: usize, O: PredOut>(out: &mut O, rows: usize, row: &[u8; N]) {
-    for dy in 0..rows {
-        out.put(dy, row);
-    }
-}
-
-/// Reads `H` single-sample rows at `(dx0, dy0)` without per-row bounds checks or stack spills.
-#[inline(always)]
-fn read_col1<const H: usize, S: RefSamples>(src: &S, dy0: isize, dx0: isize) -> [u8; H] {
-    let span = src.span::<1, H>(dy0, dx0);
-    let mut out = [0u8; H];
-    if H == 16 {
-        let (qs, st) = span.all_4_quads::<1>();
-        for (i, q) in qs.into_iter().enumerate() {
-            let (a0, a1, a2, a3) = S::Span::read_quad::<1>(q, st);
-            out[i * 4] = a0[0];
-            out[i * 4 + 1] = a1[0];
-            out[i * 4 + 2] = a2[0];
-            out[i * 4 + 3] = a3[0];
-        }
-    } else if H == 8 {
-        let (qs, st) = span.all_2_quads::<1>();
-        for (i, q) in qs.into_iter().enumerate() {
-            let (a0, a1, a2, a3) = S::Span::read_quad::<1>(q, st);
-            out[i * 4] = a0[0];
-            out[i * 4 + 1] = a1[0];
-            out[i * 4 + 2] = a2[0];
-            out[i * 4 + 3] = a3[0];
-        }
-    } else if H == 4 {
-        let (q, st) = span.all_1_quad::<1>();
-        let (a0, a1, a2, a3) = S::Span::read_quad::<1>(q, st);
-        out[0] = a0[0];
-        out[1] = a1[0];
-        out[2] = a2[0];
-        out[3] = a3[0];
-    } else {
-        for (y, dst) in out.iter_mut().enumerate() {
-            *dst = span.row::<1>(y, 0)[0];
-        }
-    }
-    out
-}
-
-/// `(lt_shift, top_shift, left_shift)` for the 16x16 plane predictor.
-///
-/// C++: `WelsI16x16LumaPredPlane_c`, `codec/common/src/intra_pred_common.cpp`.
-#[inline(always)]
-fn i16x16_plane_coeffs<S: RefSamples>(src: &S) -> (i32, i32, i32) {
-    let top = src.row_n::<17>(-1, -1);
-    let col = read_col1::<16, _>(src, 0, -1);
-    let mut left = [0u8; 17];
-    left[0] = top[0];
-    left[1..].copy_from_slice(&col);
-    let mut top_sum: i32 = 0;
-    let mut left_sum: i32 = 0;
-    for i in 0..8usize {
-        top_sum += (i as i32 + 1) * (top[9 + i] as i32 - top[7 - i] as i32);
-        left_sum += (i as i32 + 1) * (left[9 + i] as i32 - left[7 - i] as i32);
-    }
-    let lt_shift = (left[16] as i32 + top[16] as i32) << 4;
-    ((5 * top_sum + 32) >> 6, (5 * left_sum + 32) >> 6, lt_shift)
-}
 
 simd_entry! {
     /// The 16x16 plane fill, from the three coefficients.
@@ -191,54 +94,6 @@ simd_entry! {
     }
 }
 
-/// The four 4x4-quadrant means of the 8x8 chroma DC predictor, as the two row values
-/// the top and bottom halves are filled with.
-///
-/// C++: `WelsIChromaPredDc_c`.
-#[inline(always)]
-fn chroma_dc_rows<S: RefSamples>(src: &S) -> ([u8; 8], [u8; 8]) {
-    let top = src.row_n::<8>(-1, 0);
-    let left = read_col1::<8, _>(src, 0, -1);
-    let sum_top0: i32 = (0..4).map(|i| top[i] as i32).sum();
-    let sum_top1: i32 = (0..4).map(|i| top[i + 4] as i32).sum();
-    let sum_left0: i32 = (0..4).map(|y| left[y] as i32).sum();
-    let sum_left1: i32 = (0..4).map(|y| left[y + 4] as i32).sum();
-
-    let mean1 = ((sum_top0 + sum_left0 + 4) >> 3) as u8;
-    let mean2 = ((sum_top1 + 2) >> 2) as u8;
-    let mean3 = ((sum_left1 + 2) >> 2) as u8;
-    let mean4 = ((sum_top1 + sum_left1 + 4) >> 3) as u8;
-
-    (
-        [mean1, mean1, mean1, mean1, mean2, mean2, mean2, mean2],
-        [mean3, mean3, mean3, mean3, mean4, mean4, mean4, mean4],
-    )
-}
-
-/// `(top_shift, left_shift, lt_shift)` for the 8x8 chroma plane predictor.
-///
-/// C++: `WelsIChromaPredPlane_c`.
-#[inline(always)]
-fn chroma_plane_coeffs<S: RefSamples>(src: &S) -> (i32, i32, i32) {
-    let top = src.row_n::<9>(-1, -1);
-    let col = read_col1::<8, _>(src, 0, -1);
-    let mut left = [0u8; 9];
-    left[0] = top[0];
-    left[1..].copy_from_slice(&col);
-    let mut top_sum: i32 = 0;
-    let mut left_sum: i32 = 0;
-    for i in 0..4usize {
-        top_sum += (i as i32 + 1) * (top[5 + i] as i32 - top[3 - i] as i32);
-        left_sum += (i as i32 + 1) * (left[5 + i] as i32 - left[3 - i] as i32);
-    }
-    let lt_shift = (left[8] as i32 + top[8] as i32) << 4;
-    (
-        (17 * top_sum + 16) >> 5,
-        (17 * left_sum + 16) >> 5,
-        lt_shift,
-    )
-}
-
 simd_entry! {
     /// The 8x8 chroma plane fill, from the three coefficients.
     #[target_feature(enable = "sse2")]
@@ -264,21 +119,6 @@ simd_entry! {
     }
 }
 
-/// Fills every row with the neighbour row above — the V predictors, at either width.
-#[inline(always)]
-fn pred_v<const N: usize, S: RefSamples, O: PredOut>(src: &S, out: &mut O, rows: usize) {
-    let top = src.row_n::<N>(-1, 0);
-    fill_rows(out, rows, &top);
-}
-
-/// Fills each row with its own left neighbour — the H predictors, at either width.
-#[inline(always)]
-fn pred_h<const N: usize, S: RefSamples, O: PredOut>(src: &S, out: &mut O, rows: usize) {
-    for dy in 0..rows {
-        out.put(dy, &[src.at(-1, dy as isize); N]);
-    }
-}
-
 /// Vertical 16x16 predictor for packed candidate buffer (encoder).
 #[inline]
 pub fn enc_i16x16_luma_pred_v(pred: &mut [u8; 256], rec: &PlaneCursor<'_>) {
@@ -288,8 +128,7 @@ pub fn enc_i16x16_luma_pred_v(pred: &mut [u8; 256], rec: &PlaneCursor<'_>) {
 /// Vertical 16x16 predictor in place (decoder).
 #[inline]
 pub fn dec_i16x16_luma_pred_v(pred: &mut PlaneCursorMut<'_>) {
-    let top = pred.row_n::<16>(-1, 0);
-    fill_rows(pred, 16, &top)
+    pred_v_in_place::<16>(pred)
 }
 
 /// Horizontal 16x16 predictor for packed candidate buffer (encoder).
@@ -301,10 +140,7 @@ pub fn enc_i16x16_luma_pred_h(pred: &mut [u8; 256], rec: &PlaneCursor<'_>) {
 /// Horizontal 16x16 predictor in place (decoder).
 #[inline]
 pub fn dec_i16x16_luma_pred_h(pred: &mut PlaneCursorMut<'_>) {
-    for dy in 0..16 {
-        let v = pred.at(-1, dy as isize);
-        pred.put(dy, &[v; 16]);
-    }
+    pred_h_in_place::<16>(pred)
 }
 
 /// DC 16x16 predictor for packed candidate buffer (encoder).
@@ -374,8 +210,7 @@ pub fn enc_chroma_pred_v(pred: &mut [u8; 64], rec: &PlaneCursor<'_>) {
 /// Vertical Chroma 8x8 predictor in place (decoder).
 #[inline]
 pub fn dec_chroma_pred_v(pred: &mut PlaneCursorMut<'_>) {
-    let top = pred.row_n::<8>(-1, 0);
-    fill_rows(pred, 8, &top)
+    pred_v_in_place::<8>(pred)
 }
 
 /// Horizontal Chroma 8x8 predictor for packed candidate buffer (encoder).
@@ -387,35 +222,21 @@ pub fn enc_chroma_pred_h(pred: &mut [u8; 64], rec: &PlaneCursor<'_>) {
 /// Horizontal Chroma 8x8 predictor in place (decoder).
 #[inline]
 pub fn dec_chroma_pred_h(pred: &mut PlaneCursorMut<'_>) {
-    for dy in 0..8 {
-        let v = pred.at(-1, dy as isize);
-        pred.put(dy, &[v; 8]);
-    }
+    pred_h_in_place::<8>(pred)
 }
 
 /// DC Chroma 8x8 predictor for packed candidate buffer (encoder).
 #[inline]
 pub fn enc_chroma_pred_dc(pred: &mut [u8; 64], rec: &PlaneCursor<'_>) {
     let (top, bot) = chroma_dc_rows(rec);
-    let out = &mut Packed::<8>(pred);
-    for dy in 0..4 {
-        out.put(dy, &top);
-    }
-    for dy in 4..8 {
-        out.put(dy, &bot);
-    }
+    fill_chroma_dc_rows(&mut Packed::<8>(pred), &top, &bot);
 }
 
 /// DC Chroma 8x8 predictor in place (decoder).
 #[inline]
 pub fn dec_chroma_pred_dc(pred: &mut PlaneCursorMut<'_>) {
     let (top, bot) = chroma_dc_rows(pred);
-    for dy in 0..4 {
-        pred.put(dy, &top);
-    }
-    for dy in 4..8 {
-        pred.put(dy, &bot);
-    }
+    fill_chroma_dc_rows(pred, &top, &bot);
 }
 
 simd_entry! {
@@ -504,12 +325,7 @@ pub fn enc_i4x4_luma_pred_v(pred: &mut [u8; 16], rec: &PlaneCursor<'_>) {
 /// Vertical 4x4 predictor in place (decoder).
 #[inline]
 pub fn dec_i4x4_luma_pred_v(pred: &mut PlaneCursorMut<'_>) {
-    let top: [u8; 4] = pred.row(-1, 0, 4).try_into().unwrap();
-    let t_u32 = u32::from_ne_bytes(top);
-    for dy in 0..4 {
-        let row: &mut [u8; 4] = pred.row_mut(dy, 0, 4).try_into().unwrap();
-        *row = t_u32.to_ne_bytes();
-    }
+    pred_v_in_place::<4>(pred)
 }
 
 /// Horizontal 4x4 predictor for packed candidate buffer (encoder).
@@ -525,221 +341,33 @@ pub fn enc_i4x4_luma_pred_h(pred: &mut [u8; 16], rec: &PlaneCursor<'_>) {
 /// Horizontal 4x4 predictor in place (decoder).
 #[inline]
 pub fn dec_i4x4_luma_pred_h(pred: &mut PlaneCursorMut<'_>) {
-    for dy in 0..4 {
-        let val = pred.at(-1, dy);
-        let row: &mut [u8; 4] = pred.row_mut(dy, 0, 4).try_into().unwrap();
-        *row = [val; 4];
-    }
+    pred_h_in_place::<4>(pred)
 }
 
 /// DC 4x4 predictor for packed candidate buffer (encoder).
 #[inline]
 pub fn enc_i4x4_luma_pred_dc(pred: &mut [u8; 16], rec: &PlaneCursor<'_>) {
-    let top = rec.row_n::<4>(-1, 0);
-    let mut sum = 4i32;
-    for y in 0..4 {
-        sum += rec.at(-1, y as isize) as i32;
-        sum += top[y] as i32;
-    }
-    let mean = (sum >> 3) as u8;
+    let mean = i4x4_dc_mean(rec);
     i4x4_dc(pred, mean, sse2_token());
 }
 
 /// DC 4x4 predictor in place (decoder).
 #[inline]
 pub fn dec_i4x4_luma_pred_dc(pred: &mut PlaneCursorMut<'_>) {
-    let top: [u8; 4] = pred.row(-1, 0, 4).try_into().unwrap();
-    let mut sum = 4i32;
-    for y in 0..4 {
-        sum += pred.at(-1, y as isize) as i32;
-        sum += top[y] as i32;
-    }
-    let mean = (sum >> 3) as u8;
-    for dy in 0..4 {
-        let row: &mut [u8; 4] = pred.row_mut(dy, 0, 4).try_into().unwrap();
-        *row = [mean; 4];
-    }
-}
-
-/// Four packed rows of four samples into a destination — the 4x4 predictors compute
-/// their whole block as one 16-byte vector, which the encoder stores in one go and the
-/// decoder writes back a row at a time.
-#[inline(always)]
-fn put4<O: PredOut>(out: &mut O, rows: &[u8; 16]) {
-    for dy in 0..4 {
-        let row: &[u8; 4] = rows[dy * 4..][..4].try_into().expect("row");
-        out.put(dy, row);
-    }
-}
-
-/// Diagonal Down-Left (DDL) 4x4 block, row-major.
-///
-/// C++: `WelsI4x4LumaPredDDL_c` / `WelsDecoderI4x4LumaPredDDL_mmx`.
-#[inline]
-fn i4x4_ddl<S: RefSamples>(src: &S) -> [u8; 16] {
-    let top = src.row_n::<8>(-1, 0);
-    let t = |i: usize| top[i] as i32;
-    let ddl0 = ((2 + t(0) + t(2) + (t(1) << 1)) >> 2) as u8;
-    let ddl1 = ((2 + t(1) + t(3) + (t(2) << 1)) >> 2) as u8;
-    let ddl2 = ((2 + t(2) + t(4) + (t(3) << 1)) >> 2) as u8;
-    let ddl3 = ((2 + t(3) + t(5) + (t(4) << 1)) >> 2) as u8;
-    let ddl4 = ((2 + t(4) + t(6) + (t(5) << 1)) >> 2) as u8;
-    let ddl5 = ((2 + t(5) + t(7) + (t(6) << 1)) >> 2) as u8;
-    let ddl6 = ((2 + t(6) + t(7) + (t(7) << 1)) >> 2) as u8;
-
-    [
-        ddl0, ddl1, ddl2, ddl3, ddl1, ddl2, ddl3, ddl4, ddl2, ddl3, ddl4, ddl5, ddl3, ddl4, ddl5,
-        ddl6,
-    ]
-}
-
-/// Diagonal Down-Right (DDR) 4x4 block, row-major.
-///
-/// C++: `WelsI4x4LumaPredDDR_c` / `WelsDecoderI4x4LumaPredDDR_mmx`.
-#[inline]
-fn i4x4_ddr<S: RefSamples>(src: &S) -> [u8; 16] {
-    let lt = src.at(-1, -1) as i32;
-    let l0 = src.at(-1, 0) as i32;
-    let l1 = src.at(-1, 1) as i32;
-    let l2 = src.at(-1, 2) as i32;
-    let l3 = src.at(-1, 3) as i32;
-    let top = src.row_n::<4>(-1, 0);
-    let (t0, t1, t2, t3) = (top[0] as i32, top[1] as i32, top[2] as i32, top[3] as i32);
-    let tl0 = 1 + lt + l0;
-    let lt0 = 1 + lt + t0;
-    let t01 = 1 + t0 + t1;
-    let t12 = 1 + t1 + t2;
-    let t23 = 1 + t2 + t3;
-    let l01 = 1 + l0 + l1;
-    let l12 = 1 + l1 + l2;
-    let l23 = 1 + l2 + l3;
-    let ddr0 = ((tl0 + lt0) >> 2) as u8;
-    let ddr1 = ((lt0 + t01) >> 2) as u8;
-    let ddr2 = ((t01 + t12) >> 2) as u8;
-    let ddr3 = ((t12 + t23) >> 2) as u8;
-    let ddr4 = ((tl0 + l01) >> 2) as u8;
-    let ddr5 = ((l01 + l12) >> 2) as u8;
-    let ddr6 = ((l12 + l23) >> 2) as u8;
-
-    [
-        ddr0, ddr1, ddr2, ddr3, ddr4, ddr0, ddr1, ddr2, ddr5, ddr4, ddr0, ddr1, ddr6, ddr5, ddr4,
-        ddr0,
-    ]
-}
-
-/// Vertical Right (VR) 4x4 block, row-major.
-///
-/// C++: `WelsI4x4LumaPredVR_c` / `WelsDecoderI4x4LumaPredVR_mmx`.
-#[inline]
-fn i4x4_vr<S: RefSamples>(src: &S) -> [u8; 16] {
-    let lt = src.at(-1, -1) as i32;
-    let l0 = src.at(-1, 0) as i32;
-    let l1 = src.at(-1, 1) as i32;
-    let l2 = src.at(-1, 2) as i32;
-    let top = src.row_n::<4>(-1, 0);
-    let (t0, t1, t2, t3) = (top[0] as i32, top[1] as i32, top[2] as i32, top[3] as i32);
-    let vr0 = ((1 + lt + t0) >> 1) as u8;
-    let vr1 = ((1 + t0 + t1) >> 1) as u8;
-    let vr2 = ((1 + t1 + t2) >> 1) as u8;
-    let vr3 = ((1 + t2 + t3) >> 1) as u8;
-    let vr4 = ((2 + l0 + (lt << 1) + t0) >> 2) as u8;
-    let vr5 = ((2 + lt + (t0 << 1) + t1) >> 2) as u8;
-    let vr6 = ((2 + t0 + (t1 << 1) + t2) >> 2) as u8;
-    let vr7 = ((2 + t1 + (t2 << 1) + t3) >> 2) as u8;
-    let vr8 = ((2 + lt + (l0 << 1) + l1) >> 2) as u8;
-    let vr9 = ((2 + l0 + (l1 << 1) + l2) >> 2) as u8;
-
-    [
-        vr0, vr1, vr2, vr3, vr4, vr5, vr6, vr7, vr8, vr0, vr1, vr2, vr9, vr4, vr5, vr6,
-    ]
-}
-
-/// Horizontal Down (HD) 4x4 block, row-major.
-///
-/// C++: `WelsI4x4LumaPredHD_c` / `WelsDecoderI4x4LumaPredHD_mmx`.
-#[inline]
-fn i4x4_hd<S: RefSamples>(src: &S) -> [u8; 16] {
-    let lt = src.at(-1, -1) as i32;
-    let l0 = src.at(-1, 0) as i32;
-    let l1 = src.at(-1, 1) as i32;
-    let l2 = src.at(-1, 2) as i32;
-    let l3 = src.at(-1, 3) as i32;
-    let top = src.row_n::<4>(-1, 0);
-    let (t0, t1, t2) = (top[0] as i32, top[1] as i32, top[2] as i32);
-    let hd0 = ((1 + lt + l0) >> 1) as u8;
-    let hd1 = ((2 + lt + (l0 << 1) + l1) >> 2) as u8;
-    let hd2 = ((1 + l0 + l1) >> 1) as u8;
-    let hd3 = ((2 + l0 + (l1 << 1) + l2) >> 2) as u8;
-    let hd4 = ((1 + l1 + l2) >> 1) as u8;
-    let hd5 = ((2 + l1 + (l2 << 1) + l3) >> 2) as u8;
-    let hd6 = ((1 + l2 + l3) >> 1) as u8;
-    let hd7 = ((2 + l0 + (lt << 1) + t0) >> 2) as u8;
-    let hd8 = ((2 + lt + (t0 << 1) + t1) >> 2) as u8;
-    let hd9 = ((2 + t0 + (t1 << 1) + t2) >> 2) as u8;
-
-    [
-        hd0, hd7, hd8, hd9, hd2, hd1, hd0, hd7, hd4, hd3, hd2, hd1, hd6, hd5, hd4, hd3,
-    ]
-}
-
-/// Vertical Left (VL) 4x4 block, row-major.
-///
-/// C++: `WelsI4x4LumaPredVL_c` / `WelsDecoderI4x4LumaPredVL_mmx`.
-#[inline]
-fn i4x4_vl<S: RefSamples>(src: &S) -> [u8; 16] {
-    let top = src.row_n::<7>(-1, 0);
-    let t = |i: usize| top[i] as i32;
-    let vl0 = ((1 + t(0) + t(1)) >> 1) as u8;
-    let vl1 = ((1 + t(1) + t(2)) >> 1) as u8;
-    let vl2 = ((1 + t(2) + t(3)) >> 1) as u8;
-    let vl3 = ((1 + t(3) + t(4)) >> 1) as u8;
-    let vl4 = ((1 + t(4) + t(5)) >> 1) as u8;
-    let vl5 = ((2 + t(0) + (t(1) << 1) + t(2)) >> 2) as u8;
-    let vl6 = ((2 + t(1) + (t(2) << 1) + t(3)) >> 2) as u8;
-    let vl7 = ((2 + t(2) + (t(3) << 1) + t(4)) >> 2) as u8;
-    let vl8 = ((2 + t(3) + (t(4) << 1) + t(5)) >> 2) as u8;
-    let vl9 = ((2 + t(4) + (t(5) << 1) + t(6)) >> 2) as u8;
-
-    [
-        vl0, vl1, vl2, vl3, vl5, vl6, vl7, vl8, vl1, vl2, vl3, vl4, vl6, vl7, vl8, vl9,
-    ]
-}
-
-/// Horizontal Up (HU) 4x4 block, row-major.
-///
-/// C++: `WelsI4x4LumaPredHU_c` / `WelsDecoderI4x4LumaPredHU_mmx`.
-#[inline]
-fn i4x4_hu<S: RefSamples>(src: &S) -> [u8; 16] {
-    let l0 = src.at(-1, 0) as i32;
-    let l1 = src.at(-1, 1) as i32;
-    let l2 = src.at(-1, 2) as i32;
-    let l3 = src.at(-1, 3) as i32;
-    let l01 = 1 + l0 + l1;
-    let l12 = 1 + l1 + l2;
-    let l23 = 1 + l2 + l3;
-    let hu0 = (l01 >> 1) as u8;
-    let hu1 = ((l01 + l12) >> 2) as u8;
-    let hu2 = (l12 >> 1) as u8;
-    let hu3 = ((l12 + l23) >> 2) as u8;
-    let hu4 = (l23 >> 1) as u8;
-    let hu5 = ((1 + l23 + (l3 << 1)) >> 2) as u8;
-    let l3 = l3 as u8;
-
-    [
-        hu0, hu1, hu2, hu3, hu2, hu3, hu4, hu5, hu4, hu5, l3, l3, l3, l3, l3, l3,
-    ]
+    let mean = i4x4_dc_mean(pred);
+    fill_rows(pred, 4, &[mean; 4])
 }
 
 /// Diagonal Down-Left (DDL) 4x4 predictor for packed candidate buffer (encoder).
 #[inline]
 pub fn enc_i4x4_luma_pred_ddl(pred: &mut [u8; 16], rec: &PlaneCursor<'_>) {
-    *pred = i4x4_ddl(rec);
+    *pred = i4x4_ddl_from_top(&rec.row_n(-1, 0));
 }
 
 /// Diagonal Down-Left (DDL) 4x4 predictor in place (decoder).
 #[inline]
 pub fn dec_i4x4_luma_pred_ddl(pred: &mut PlaneCursorMut<'_>) {
-    let rows = i4x4_ddl(&*pred);
+    let rows = i4x4_ddl_from_top(&pred.row_n(-1, 0));
     put4(pred, &rows)
 }
 
@@ -785,13 +413,13 @@ pub fn dec_i4x4_luma_pred_hd(pred: &mut PlaneCursorMut<'_>) {
 /// Vertical Left (VL) 4x4 predictor for packed candidate buffer (encoder).
 #[inline]
 pub fn enc_i4x4_luma_pred_vl(pred: &mut [u8; 16], rec: &PlaneCursor<'_>) {
-    *pred = i4x4_vl(rec);
+    *pred = i4x4_vl_from_top(&rec.row_n(-1, 0));
 }
 
 /// Vertical Left (VL) 4x4 predictor in place (decoder).
 #[inline]
 pub fn dec_i4x4_luma_pred_vl(pred: &mut PlaneCursorMut<'_>) {
-    let rows = i4x4_vl(&*pred);
+    let rows = i4x4_vl_from_top(&pred.row_n(-1, 0));
     put4(pred, &rows)
 }
 
@@ -1089,26 +717,6 @@ pub fn intra_16x16_combined3_sad(
 
 type EncSpan<'a> = <PlaneCursor<'a> as RefSamples>::Span<'a>;
 
-/// 1D 4-point Hadamard transform scaled by 4 (`<< 2`), returning `(sum, [4*g0, 4*g1, 4*g2, 4*g3])`.
-#[inline(always)]
-fn hdm4_u8x4_scaled4(x: [u8; 4]) -> (i32, [i16; 4]) {
-    let (x0, x1, x2, x3) = (x[0] as i32, x[1] as i32, x[2] as i32, x[3] as i32);
-    let p0 = x0 + x1;
-    let p1 = x2 + x3;
-    let m0 = x0 - x1;
-    let m1 = x2 - x3;
-    let sum = p0 + p1;
-    (
-        sum,
-        [
-            (sum << 2) as i16,
-            ((p0 - p1) << 2) as i16,
-            ((m0 + m1) << 2) as i16,
-            ((m0 - m1) << 2) as i16,
-        ],
-    )
-}
-
 #[inline(always)]
 fn pack_i16x4(w: [i16; 4]) -> i64 {
     let bytes: [[u8; 2]; 4] = w.map(i16::to_ne_bytes);
@@ -1118,19 +726,6 @@ fn pack_i16x4(w: [i16; 4]) -> i64 {
 #[inline(always)]
 fn splat8_i64(v: u8) -> i64 {
     i64::from_ne_bytes([v; 8])
-}
-
-#[inline(always)]
-fn chroma_dc_quads_from_sums(t0: i32, t1: i32, l0: i32, l1: i32) -> ([u8; 4], [u8; 8], [u8; 8]) {
-    let m0 = ((t0 + l0 + 4) >> 3) as u8;
-    let m1 = ((t1 + 2) >> 2) as u8;
-    let m2 = ((l1 + 2) >> 2) as u8;
-    let m3 = ((t1 + l1 + 4) >> 3) as u8;
-    (
-        [m0, m1, m2, m3],
-        [m0, m0, m0, m0, m1, m1, m1, m1],
-        [m2, m2, m2, m2, m3, m3, m3, m3],
-    )
 }
 
 #[target_feature(enable = "sse2")]
@@ -3125,14 +2720,13 @@ mod tests {
 
     /// Every public kernel must reach at least one `_mm_*` intrinsic — in its own body,
     /// or in a function it calls (one hop, which is how the wrappers here delegate to
-    /// the shared fills) — unless it is one of the fourteen listed below as scalar by
+    /// the shared fills) — unless it is one of the twenty-six listed below as scalar by
     /// design. Decided by reading this file's own source.
     #[test]
     fn every_kernel_here_reaches_an_intrinsic() {
         /// The predictors that vectorize nothing, on purpose: a V fill is a row
         /// broadcast, an H fill a byte splat, a DC fill a mean and a splat, and the six
-        /// 4x4 directional modes compute only 6–10 scalar averages into a 16-byte block
-        /// (matching `aarch64/intra_pred.rs`).
+        /// 4x4 directional modes compute only 6–10 scalar averages into a 16-byte block.
         const SCALAR_BY_DESIGN: [&str; 26] = [
             "enc_i16x16_luma_pred_v",
             "dec_i16x16_luma_pred_v",

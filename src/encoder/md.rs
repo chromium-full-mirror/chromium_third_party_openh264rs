@@ -94,20 +94,13 @@ pub const MB_LUMA_CHROMA_BLOCK4x4_NUM: usize = 24;
 pub const INTRA_4x4_MODE_NUM: usize = 8;
 pub const MB_WIDTH_LUMA: i32 = 16;
 
-// `wels_common_defs.h:275-283`.
-pub const MB_TYPE_INTRA4x4: u32 = 0x00000001;
-pub const MB_TYPE_INTRA16x16: u32 = 0x00000002;
-pub const MB_TYPE_16x16: u32 = 0x00000008;
-pub const MB_TYPE_16x8: u32 = 0x00000010;
-pub const MB_TYPE_8x16: u32 = 0x00000020;
-pub const MB_TYPE_8x8: u32 = 0x00000040;
-pub const MB_TYPE_8x8_REF0: u32 = 0x00000080;
-pub const MB_TYPE_SKIP: u32 = 0x00000100;
+pub use crate::common::wels_common_defs::{
+    MB_TYPE_8x8, MB_TYPE_8x8_REF0, MB_TYPE_8x16, MB_TYPE_16x8, MB_TYPE_16x16, MB_TYPE_INTRA4x4,
+    MB_TYPE_INTRA16x16, MB_TYPE_SKIP,
+};
 
 // Global Lookup Tables
 pub use crate::common::common_tables::{g_kiMapModeIntraChroma, g_kiQpCostTable};
-
-pub use crate::common::wels_common_defs::g_kuiGolombUELength as G_KUI_GOLOMB_UE_LENGTH;
 
 // Data Structures
 
@@ -810,35 +803,15 @@ impl SSampleDealingFunc {
 
 // Mathematical Helper Functions & Macros
 #[inline(always)]
-pub fn BsSizeUE(kiValue: u32) -> u32 {
-    if kiValue < 256 {
-        G_KUI_GOLOMB_UE_LENGTH[kiValue as usize]
-    } else {
-        let mut n = 0u32;
-        let mut iTmpValue = kiValue + 1;
-        if (iTmpValue & 0xffff0000) != 0 {
-            iTmpValue >>= 16;
-            n += 16;
-        }
-        if (iTmpValue & 0xff00) != 0 {
-            iTmpValue >>= 8;
-            n += 8;
-        }
-        n += G_KUI_GOLOMB_UE_LENGTH[(iTmpValue - 1) as usize] >> 1;
-        (n << 1) + 1
-    }
-}
-
-#[inline(always)]
 pub fn BsSizeSE(kiValue: i32) -> u32 {
     if kiValue == 0 {
         1
     } else if kiValue > 0 {
         let iTmpValue = ((kiValue as u32) << 1) - 1;
-        BsSizeUE(iTmpValue)
+        crate::safe::bits::size_ue(iTmpValue)
     } else {
         let iTmpValue = (-kiValue as u32) << 1;
-        BsSizeUE(iTmpValue)
+        crate::safe::bits::size_ue(iTmpValue)
     }
 }
 

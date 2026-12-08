@@ -33,9 +33,9 @@
 
 use core::arch::aarch64::*;
 
-use super::lanes::{ld8, ld8_i16, ld16, st4_i16, st8, st16, to8};
+use super::lanes::{ld8, ld8_i16, ld16, pair4_arr, st4_i16, st8, st16, to8};
 use super::neon_token;
-use crate::safe::plane::{PlaneCursor, PlaneCursorMut, SampleCursor};
+use crate::safe::plane::{BlockRows, PlaneCursor, PlaneCursorMut, SampleCursor};
 use crate::simd::{simd_entry, tokens::NeonToken};
 
 // ============================================================================
@@ -144,15 +144,14 @@ simd_entry! {
         pix2: &B,
         _token: NeonToken,
     ) {
-        let mut a = [0u8; 16];
-        let mut b = [0u8; 16];
-        for y in 0..4 {
-            a[y * 4..][..4].copy_from_slice(&pix1.row_n::<4>(y as isize, 0));
-            b[y * 4..][..4].copy_from_slice(&pix2.row_n::<4>(y as isize, 0));
-        }
-        let (va, vb) = (ld16(&a), ld16(&b));
-        let d01 = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(va), vget_low_u8(vb)));
-        let d23 = vreinterpretq_s16_u16(vsubl_high_u8(va, vb));
+        let s1 = pix1.span::<4, 4>(0, 0);
+        let s2 = pix2.span::<4, 4>(0, 0);
+        let a01 = pair4_arr(s1.row::<4>(0, 0), s1.row::<4>(1, 0));
+        let a23 = pair4_arr(s1.row::<4>(2, 0), s1.row::<4>(3, 0));
+        let b01 = pair4_arr(s2.row::<4>(0, 0), s2.row::<4>(1, 0));
+        let b23 = pair4_arr(s2.row::<4>(2, 0), s2.row::<4>(3, 0));
+        let d01 = vreinterpretq_s16_u16(vsubl_u8(a01, b01));
+        let d23 = vreinterpretq_s16_u16(vsubl_u8(a23, b23));
 
         let even = vuzp1q_s16(d01, d23);
         let odd = vuzp2q_s16(d01, d23);
@@ -375,10 +374,10 @@ fn add_clip8(pred: uint8x8_t, res: int16x8_t) -> uint8x8_t {
 #[inline]
 #[target_feature(enable = "neon")]
 fn pair4(a: &[u8], b: &[u8]) -> uint8x8_t {
-    let mut t = [0u8; 8];
-    t[..4].copy_from_slice(&a[..4]);
-    t[4..].copy_from_slice(&b[..4]);
-    ld8(&t)
+    pair4_arr(
+        *a.first_chunk::<4>().expect("4 bytes"),
+        *b.first_chunk::<4>().expect("4 bytes"),
+    )
 }
 
 simd_entry! {
@@ -433,24 +432,6 @@ simd_entry! {
             }
         }
     }
-
-    /// The in-place form of [`idct_four_t4_rec_neon`].
-    #[target_feature(enable = "neon")]
-    fn idct_four_t4_rec_in_place_neon(
-        rec: &mut PlaneCursorMut<'_>,
-        dct: &[i16; 64],
-        _token: NeonToken,
-    ) {
-        for k in 0..2usize {
-            let sub: &[i16; 32] = (&dct[k * 32..][..32]).try_into().expect("two blocks");
-            let rows = residual8(sub);
-            for (j, res) in rows.into_iter().enumerate() {
-                let y = (4 * k + j) as isize;
-                let out = add_clip8(ld8(rec.row(y, 0, 8)), res);
-                st8(rec.row_mut(y, 0, 8), out);
-            }
-        }
-    }
 }
 
 /// `WelsIDctRecI16x16Dc_AArch64_neon`'s per-row body: `uxtl`/`uxtl2` the prediction,
@@ -463,15 +444,34 @@ fn dc_row(pred: uint8x16_t, lo: int16x8_t, hi: int16x8_t) -> uint8x16_t {
     vcombine_u8(vqmovun_s16(a), vqmovun_s16(b))
 }
 
-/// The sixteen `(dc + 32) >> 6` values — `srshr #6` — as an array, so each group of
-/// four rows can `dup` its four.
+/// The sixteen `(dc + 32) >> 6` values — `srshr #6` — kept in two NEON registers
+/// so each 4-row band can broadcast directly with `vdup_laneq_s16`.
 #[inline]
 #[target_feature(enable = "neon")]
-fn rounded_dc(dc: &[i16; 16]) -> [i16; 16] {
-    let mut out = [0i16; 16];
-    super::lanes::st8_i16(&mut out[..8], vrshrq_n_s16::<6>(ld8_i16(&dc[..8])));
-    super::lanes::st8_i16(&mut out[8..], vrshrq_n_s16::<6>(ld8_i16(&dc[8..])));
-    out
+fn rounded_dc(dc: &[i16; 16]) -> (int16x8_t, int16x8_t) {
+    (
+        vrshrq_n_s16::<6>(ld8_i16(&dc[..8])),
+        vrshrq_n_s16::<6>(ld8_i16(&dc[8..])),
+    )
+}
+
+/// One 4-row band of `WelsIDctRecI16x16Dc_AArch64_neon`, broadcasting lanes
+/// `L0..=L3` directly from register `d`.
+#[inline]
+#[target_feature(enable = "neon")]
+fn dc_band<const L0: i32, const L1: i32, const L2: i32, const L3: i32>(
+    rec: &mut PlaneCursorMut<'_>,
+    pred: &PlaneCursor<'_>,
+    d: int16x8_t,
+    y0: isize,
+) {
+    let lo = vcombine_s16(vdup_laneq_s16::<L0>(d), vdup_laneq_s16::<L1>(d));
+    let hi = vcombine_s16(vdup_laneq_s16::<L2>(d), vdup_laneq_s16::<L3>(d));
+    for j in 0..4 {
+        let y = y0 + j;
+        let out = dc_row(ld16(pred.row(y, 0, 16)), lo, hi);
+        st16(rec.row_mut(y, 0, 16), out);
+    }
 }
 
 simd_entry! {
@@ -483,16 +483,11 @@ simd_entry! {
         dc: &[i16; 16],
         _token: NeonToken,
     ) {
-        let d = rounded_dc(dc);
-        for g in 0..4usize {
-            let lo = vcombine_s16(vdup_n_s16(d[4 * g]), vdup_n_s16(d[4 * g + 1]));
-            let hi = vcombine_s16(vdup_n_s16(d[4 * g + 2]), vdup_n_s16(d[4 * g + 3]));
-            for j in 0..4 {
-                let y = (4 * g + j) as isize;
-                let out = dc_row(ld16(pred.row(y, 0, 16)), lo, hi);
-                st16(rec.row_mut(y, 0, 16), out);
-            }
-        }
+        let (d0, d1) = rounded_dc(dc);
+        dc_band::<0, 1, 2, 3>(rec, pred, d0, 0);
+        dc_band::<4, 5, 6, 7>(rec, pred, d0, 4);
+        dc_band::<0, 1, 2, 3>(rec, pred, d1, 8);
+        dc_band::<4, 5, 6, 7>(rec, pred, d1, 12);
     }
 }
 
@@ -518,22 +513,6 @@ pub fn idct_four_t4_rec(rec: &mut PlaneCursorMut<'_>, pred: &PlaneCursor<'_>, dc
     idct_four_t4_rec_neon(rec, pred, dct, neon_token())
 }
 
-/// 4x4 inverse integer DCT added in place over four 4x4 blocks forming an 8x8 quadrant.
-#[inline]
-pub fn idct_four_t4_rec_in_place(rec: &mut PlaneCursorMut<'_>, dct: &[i16; 64]) {
-    idct_four_t4_rec_in_place_neon(rec, dct, neon_token())
-}
-
-/// The 16x16 luma inter reconstruction: four quadrants of [`idct_four_t4_rec_in_place`].
-#[inline]
-pub fn idct_t4_rec_on_mb_in_place(rec: &mut PlaneCursorMut<'_>, dct: &[i16; 256]) {
-    const QUADS: [(isize, isize); 4] = [(0, 0), (8, 0), (0, 8), (8, 8)];
-    for (k, &(dx, dy)) in QUADS.iter().enumerate() {
-        let sub: &[i16; 64] = (&dct[k << 6..][..64]).try_into().expect("quadrant");
-        idct_four_t4_rec_in_place_neon(&mut rec.reborrow(dx, dy), sub, neon_token());
-    }
-}
-
 /// `WelsIDctRecI16x16Dc_AArch64_neon`.
 #[inline]
 pub fn idct_rec_i16x16_dc(rec: &mut PlaneCursorMut<'_>, pred: &PlaneCursor<'_>, dc: &[i16; 16]) {
@@ -550,9 +529,7 @@ mod tests {
     // These MUST be the `_c` scalar kernels, not the same-named dispatchers: the
     // dispatchers route to the very kernels under test.
     use crate::decoder::decode_mb_aux::idct_res_add_pred_c;
-    use crate::encoder::decode_mb_aux::{
-        idct_rec_i16x16_dc_c, idct_t4_rec_c, idct_t4_rec_in_place_c,
-    };
+    use crate::encoder::decode_mb_aux::{idct_rec_i16x16_dc_c, idct_t4_rec_c};
     use crate::encoder::encode_mb_aux as enc;
     use crate::safe::plane::PaddedPlane;
 
@@ -793,7 +770,6 @@ mod tests {
     }
 
     const SUBS: [(isize, isize); 4] = [(0, 0), (4, 0), (0, 4), (4, 4)];
-    const QUADS: [(isize, isize); 4] = [(0, 0), (8, 0), (0, 8), (8, 8)];
 
     #[test]
     fn idct_four_t4_rec_matches_four_scalar_blocks() {
@@ -808,39 +784,6 @@ mod tests {
                 idct_t4_rec_c(&mut pa.cursor_mut(6 + dx, 9 + dy), &pp.cursor(dx, dy), sub);
             }
             idct_four_t4_rec(&mut pb.cursor_mut(6, 9), &pp.cursor(0, 0), &dct);
-            assert_eq!(pa.as_slice(), pb.as_slice());
-        }
-    }
-
-    #[test]
-    fn idct_four_t4_rec_in_place_matches_four_scalar_blocks() {
-        let mut seed = 0x8A5C_D789_635D_2DFFu64;
-        for _ in 0..20 {
-            let (mut pa, mut pb) = twin_planes(&mut seed);
-            let dct: [i16; 64] = coeffs(&mut seed);
-            for (k, &(dx, dy)) in SUBS.iter().enumerate() {
-                let sub: &[i16; 16] = (&dct[k << 4..][..16]).try_into().unwrap();
-                idct_t4_rec_in_place_c(&mut pa.cursor_mut(6 + dx, 9 + dy), sub);
-            }
-            idct_four_t4_rec_in_place(&mut pb.cursor_mut(6, 9), &dct);
-            assert_eq!(pa.as_slice(), pb.as_slice());
-        }
-    }
-
-    #[test]
-    fn idct_t4_rec_on_mb_in_place_matches_sixteen_scalar_blocks() {
-        let mut seed = 0x9E37_79B9_0000_0001u64;
-        for _ in 0..10 {
-            let (mut pa, mut pb) = twin_planes(&mut seed);
-            let dct: [i16; 256] = coeffs(&mut seed);
-            for (q, &(qx, qy)) in QUADS.iter().enumerate() {
-                for (k, &(dx, dy)) in SUBS.iter().enumerate() {
-                    let off = (q << 6) + (k << 4);
-                    let sub: &[i16; 16] = (&dct[off..][..16]).try_into().unwrap();
-                    idct_t4_rec_in_place_c(&mut pa.cursor_mut(4 + qx + dx, 6 + qy + dy), sub);
-                }
-            }
-            idct_t4_rec_on_mb_in_place(&mut pb.cursor_mut(4, 6), &dct);
             assert_eq!(pa.as_slice(), pb.as_slice());
         }
     }

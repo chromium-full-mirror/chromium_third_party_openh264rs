@@ -56,11 +56,11 @@
 
 use core::arch::aarch64::*;
 
-use super::lanes::{ld4, ld8, ld8_i16, ld16, st4, st8, st8_i16, st16};
+use super::lanes::{ld4, ld8, ld16, st4, st8, st16};
 use super::neon_token;
 use crate::common::mc::{
     McLeaves, WelsClip1, avg_shaped, cen_shaped, chroma_shaped, filter_input_8bit, g_kuiABCD,
-    hor_filter_input_16bit, hor_shaped, mc_copy, ver_shaped,
+    hor_shaped, mc_copy, ver_shaped,
 };
 use crate::safe::plane::{BlockRows, PlaneCursorMut, RefSamples, RowSampleView};
 use crate::simd::{simd_entry, tokens::NeonToken};
@@ -294,26 +294,6 @@ fn hor_block<
 }
 }
 
-/// The run-time-shape twin — cold, and scalar; see [`McLeaves`].
-fn hor_any<S: RefSamples + Copy, const AVG: usize>(
-    src: &S,
-    dst: &mut PlaneCursorMut<'_>,
-    width: usize,
-    height: usize,
-) {
-    for dy in 0..height as isize {
-        let out = dst.row_mut(dy, 0, width);
-        for (x, o) in out.iter_mut().enumerate() {
-            let w: [u8; 6] = std::array::from_fn(|k| src.at(x as isize + k as isize - 2, dy));
-            let mut v = WelsClip1((filter_input_8bit(&w) + 16) >> 5);
-            if AVG != 0 {
-                v = ((v as u32 + w[AVG] as u32 + 1) >> 1) as u8;
-            }
-            *o = v;
-        }
-    }
-}
-
 // ============================================================================
 // Vertical: McHorVer02, McHorVer01, McHorVer03
 // ============================================================================
@@ -526,41 +506,21 @@ fn ver_block<
 }
 }
 
-/// The run-time-shape twin — cold; see [`McLeaves`].
-fn ver_any<S: RefSamples + Copy, const AVG: usize>(
-    src: &S,
-    dst: &mut PlaneCursorMut<'_>,
-    width: usize,
-    height: usize,
-) {
-    for dy in 0..height as isize {
-        let out = dst.row_mut(dy, 0, width);
-        for (x, o) in out.iter_mut().enumerate() {
-            let w: [u8; 6] = std::array::from_fn(|k| src.at(x as isize, dy + k as isize - 2));
-            let mut v = WelsClip1((filter_input_8bit(&w) + 16) >> 5);
-            if AVG != 0 {
-                v = ((v as u32 + w[AVG] as u32 + 1) >> 1) as u8;
-            }
-            *o = v;
-        }
-    }
-}
-
 // ============================================================================
 // Centre: McHorVer22
 // ============================================================================
 
-/// The horizontal 6-tap over eight 16-bit intermediates, in `.4s` — see the header.
-/// `t` starts at the column two before the first output.
+/// The horizontal 6-tap over eight 16-bit intermediates kept in registers `[a | b]`,
+/// in `.4s` — see the header. Produces 8 output pixels from lanes `0..13`.
 #[inline]
 #[target_feature(enable = "neon")]
-fn hor6_16bit(t: &[i16]) -> uint8x8_t {
-    let t0 = ld8_i16(&t[0..]);
-    let t1 = ld8_i16(&t[1..]);
-    let t2 = ld8_i16(&t[2..]);
-    let t3 = ld8_i16(&t[3..]);
-    let t4 = ld8_i16(&t[4..]);
-    let t5 = ld8_i16(&t[5..]);
+fn hor6_16bit_regs(a: int16x8_t, b: int16x8_t) -> uint8x8_t {
+    let t0 = a;
+    let t1 = vextq_s16::<1>(a, b);
+    let t2 = vextq_s16::<2>(a, b);
+    let t3 = vextq_s16::<3>(a, b);
+    let t4 = vextq_s16::<4>(a, b);
+    let t5 = vextq_s16::<5>(a, b);
     let a_lo = vaddl_s16(vget_low_s16(t0), vget_low_s16(t5));
     let a_hi = vaddl_high_s16(t0, t5);
     let b_lo = vaddl_s16(vget_low_s16(t1), vget_low_s16(t4));
@@ -573,6 +533,27 @@ fn hor6_16bit(t: &[i16]) -> uint8x8_t {
         vqrshrun_n_s32::<10>(x_lo),
         vqrshrun_n_s32::<10>(x_hi),
     ))
+}
+
+/// The horizontal 6-tap over four 16-bit outputs from `[a | b]` (lanes `0..9`),
+/// returning the four clipped bytes in the low half of a `uint8x8_t`.
+#[inline]
+#[target_feature(enable = "neon")]
+fn hor6_16bit_regs4(a: int16x8_t, b: int16x8_t) -> uint8x8_t {
+    let lo = vget_low_s16(a);
+    let hi = vget_high_s16(a);
+    let t0 = lo;
+    let t1 = vext_s16::<1>(lo, hi);
+    let t2 = vext_s16::<2>(lo, hi);
+    let t3 = vext_s16::<3>(lo, hi);
+    let t4 = hi;
+    let t5 = vext_s16::<1>(hi, vget_low_s16(b));
+    let a_lo = vaddl_s16(t0, t5);
+    let b_lo = vaddl_s16(t1, t4);
+    let c_lo = vaddl_s16(t2, t3);
+    let x_lo = vmlsq_n_s32(vmlaq_n_s32(a_lo, c_lo, 20), b_lo, 5);
+    let u16_lo = vqrshrun_n_s32::<10>(x_lo);
+    vqmovn_u16(vcombine_u16(u16_lo, u16_lo))
 }
 
 /// One row of the centre kernel's six-row window, as up to three eight-column
@@ -607,58 +588,57 @@ fn cen_row<R: BlockRows, const SW: usize>(r: &R, y: usize) -> [uint8x8_t; 3] {
     v
 }
 
-/// One output row of the centre kernel: the vertical 6-tap into `tmp`, the window
-/// slide, then the horizontal 6-tap over `tmp` into `out`.
+/// One output row of the centre kernel: vertical 6-tap into register-resident 16-bit
+/// intermediates, window slide, then pure-register horizontal 6-tap via `vextq_s16`.
 ///
 /// A macro for the reason [`hor_row`] is one: the row index has to stay a constant at
 /// the point the bounds checks are decided. `W` and `SW` come from the block kernel's
 /// own const parameters.
 macro_rules! cen_out_row {
-    ($out:expr, $new:expr, $tmp:expr, $w0:ident, $w1:ident, $w2:ident, $w3:ident, $w4:ident) => {{
+    ($out:expr, $new:expr, $w0:ident, $w1:ident, $w2:ident, $w3:ident, $w4:ident) => {{
         let w5 = $new;
         let out: &mut [u8; W] = $out;
+        let zero = vdupq_n_s16(0);
 
-        // The vertical pass, into 16-bit intermediates: eight columns per chunk,
-        // and a last chunk ending at column `SW` for the columns the others leave.
-        let (mut j, mut c) = (0usize, 0usize);
-        while j + 8 <= SW {
-            st8_i16(
-                &mut $tmp[j..],
-                tap6_8([$w0[c], $w1[c], $w2[c], $w3[c], $w4[c], w5[c]]),
-            );
-            c += 1;
-            j += 8;
-        }
-        if j < SW {
-            st8_i16(
-                &mut $tmp[SW - 8..],
-                tap6_8([$w0[c], $w1[c], $w2[c], $w3[c], $w4[c], w5[c]]),
-            );
-        }
-        ($w0, $w1, $w2, $w3, $w4) = ($w1, $w2, $w3, $w4, w5);
-
-        // The horizontal pass over them, the same way.
-        let mut x = 0;
-        while x + 8 <= W {
-            st8(&mut out[x..], hor6_16bit(&$tmp[x..]));
-            x += 8;
-        }
-        if x + 4 <= W {
-            st4(&mut out[x..], hor6_16bit(&$tmp[x..]));
-            x += 4;
-        }
-        if x < W {
-            if W >= 8 {
-                st8(&mut out[W - 8..], hor6_16bit(&$tmp[W - 8..]));
-            } else if W >= 4 {
-                st4(&mut out[W - 4..], hor6_16bit(&$tmp[W - 4..]));
+        let t0 = tap6_8([$w0[0], $w1[0], $w2[0], $w3[0], $w4[0], w5[0]]);
+        let t1_raw = tap6_8([$w0[1], $w1[1], $w2[1], $w3[1], $w4[1], w5[1]]);
+        if W >= 16 {
+            let t2_raw = tap6_8([$w0[2], $w1[2], $w2[2], $w3[2], $w4[2], w5[2]]);
+            ($w0, $w1, $w2, $w3, $w4) = ($w1, $w2, $w3, $w4, w5);
+            // `cen_row` loaded chunk 2 at `SW - 8`: `13..21` (overlap 3) for `W = 16`,
+            // `14..22` (overlap 2) for `W = 17`. Shift past the overlap so `t2` starts at col 16.
+            let t2 = if SW == 22 {
+                vextq_s16::<2>(t2_raw, zero)
             } else {
-                while x < W {
-                    let w: [i16; 6] = $tmp[x..x + 6].try_into().expect("six taps");
-                    out[x] = WelsClip1((hor_filter_input_16bit(&w) + 512) >> 10);
-                    x += 1;
-                }
+                vextq_s16::<3>(t2_raw, zero)
+            };
+            let o0 = hor6_16bit_regs(t0, t1_raw);
+            let o1 = hor6_16bit_regs(t1_raw, t2);
+            st16(out, vcombine_u8(o0, o1));
+            if W == 17 {
+                let a = vextq_s16::<5>(t1_raw, t2);
+                let b = vextq_s16::<5>(t2, zero);
+                st4(&mut out[13..], hor6_16bit_regs4(a, b));
             }
+        } else if W >= 8 {
+            ($w0, $w1, $w2, $w3, $w4) = ($w1, $w2, $w3, $w4, w5);
+            // `SW = 13` (overlap 3) for `W = 8`; `SW = 14` (overlap 2) for `W = 9`.
+            let t1 = if SW == 14 {
+                vextq_s16::<2>(t1_raw, zero)
+            } else {
+                vextq_s16::<3>(t1_raw, zero)
+            };
+            st8(out, hor6_16bit_regs(t0, t1));
+            if W == 9 {
+                let a = vextq_s16::<5>(t0, t1);
+                let b = vextq_s16::<5>(t1, zero);
+                st4(&mut out[5..], hor6_16bit_regs4(a, b));
+            }
+        } else {
+            ($w0, $w1, $w2, $w3, $w4) = ($w1, $w2, $w3, $w4, w5);
+            // `W = 4`, `SW = 9`: chunk 1 is `1..9`, so col 8 sits in lane 7 of `t1_raw`.
+            let t1 = vextq_s16::<7>(t1_raw, zero);
+            st4(out, hor6_16bit_regs4(t0, t1));
         }
     }};
 }
@@ -680,12 +660,14 @@ fn cen_block<
     dst: &mut PlaneCursorMut<'_>,
     _token: NeonToken,
 ) {
-    // The widest caller is `md.rs`'s `kiW + 1` with `kiW = 16`. The scratch is wider
-    // than `iTmp`'s `17 + 5` so the eight-lane loads of the horizontal pass may run
-    // past the last valid column.
+    const {
+        assert!(
+            SW == W + 5 && SH >= H + 5 && matches!(W, 4 | 8 | 9 | 16 | 17),
+            "cen_block supports only cen_shaped widths 4, 8, 9, 16, 17 with SH >= H + 5"
+        );
+    }
     let s = src.span::<SW, SH>(-2, -2);
     let mut d = dst.span_mut::<W, H>(0, 0);
-    let mut tmp = [0i16; 32];
     // Five separate row values rather than one array the window slides through: each is
     // three vectors, so the slide below is register renaming, not a `copy_within`.
     let (mut w0, mut w1, mut w2, mut w3, mut w4) = (
@@ -703,7 +685,6 @@ fn cen_block<
             cen_out_row!(
                 gd.row_mut::<W>(k, 0),
                 cen_row::<_, SW>(&g, k),
-                tmp,
                 w0,
                 w1,
                 w2,
@@ -717,7 +698,6 @@ fn cen_block<
         cen_out_row!(
             d.row_mut::<W>(y, 0),
             cen_row::<_, SW>(&s.window::<SW>(y + 5, 1), 0),
-            tmp,
             w0,
             w1,
             w2,
@@ -727,33 +707,6 @@ fn cen_block<
         y += 1;
     }
 }
-}
-
-/// The run-time-shape twin — cold; see [`McLeaves`]. The `width <= 17` contract is what
-/// sizes `iTmp`.
-fn cen_any<S: RefSamples + Copy>(
-    src: &S,
-    dst: &mut PlaneCursorMut<'_>,
-    width: usize,
-    height: usize,
-) {
-    assert!(
-        width <= 17,
-        "mc_hor_ver22 width {width} exceeds the 17 iTmp is sized for"
-    );
-    let n = width + 5;
-    let mut tmp = [0i16; 32];
-    for dy in 0..height as isize {
-        for (j, t) in tmp[..n].iter_mut().enumerate() {
-            let x = j as isize - 2;
-            let w: [u8; 6] = std::array::from_fn(|k| src.at(x, dy + k as isize - 2));
-            *t = filter_input_8bit(&w) as i16;
-        }
-        let out = dst.row_mut(dy, 0, width);
-        for (o, w) in out.iter_mut().zip(tmp[..n].windows(6)) {
-            *o = WelsClip1((hor_filter_input_16bit(w.try_into().expect("six taps")) + 512) >> 10);
-        }
-    }
 }
 
 // ============================================================================
@@ -815,22 +768,6 @@ fn avg_block<A: RefSamples, B: RefSamples, const W: usize, const H: usize>(
         y += 1;
     }
 }
-}
-
-/// The run-time-shape twin — cold; see [`McLeaves`].
-fn avg_any<A: RefSamples, B: RefSamples>(
-    dst: &mut PlaneCursorMut<'_>,
-    a: &A,
-    b: &B,
-    width: usize,
-    height: usize,
-) {
-    for dy in 0..height as isize {
-        let out = dst.row_mut(dy, 0, width);
-        for (j, o) in out.iter_mut().enumerate() {
-            *o = ((a.at(j as isize, dy) as u32 + b.at(j as isize, dy) as u32 + 1) >> 1) as u8;
-        }
-    }
 }
 
 /// `McChromaWidthEq8_AArch64_neon`: `umull`/`umlal` by the four byte weights, the
@@ -985,29 +922,6 @@ fn chroma_block<
 }
 }
 
-/// The run-time-shape twin — cold; see [`McLeaves`].
-fn chroma_any<S: RefSamples + Copy>(
-    src: &S,
-    dst: &mut PlaneCursorMut<'_>,
-    w: &[u8; 4],
-    width: usize,
-    height: usize,
-) {
-    let (a, b, c, e) = (w[0] as i32, w[1] as i32, w[2] as i32, w[3] as i32);
-    for dy in 0..height as isize {
-        let out = dst.row_mut(dy, 0, width);
-        for (j, o) in out.iter_mut().enumerate() {
-            let x = j as isize;
-            *o = ((a * src.at(x, dy) as i32
-                + b * src.at(x + 1, dy) as i32
-                + c * src.at(x, dy + 1) as i32
-                + e * src.at(x + 1, dy + 1) as i32
-                + 32)
-                >> 6) as u8;
-        }
-    }
-}
-
 // ============================================================================
 // The entry points, named as the slots they fill
 // ============================================================================
@@ -1035,15 +949,6 @@ impl McLeaves for NeonLeaves {
         hor_block::<S, W, SW, H, AVG>(src, dst, neon_token())
     }
     #[inline(always)]
-    fn hor_any<S: RefSamples + Copy, const AVG: usize>(
-        src: &S,
-        dst: &mut PlaneCursorMut<'_>,
-        width: usize,
-        height: usize,
-    ) {
-        hor_any::<S, AVG>(src, dst, width, height)
-    }
-    #[inline(always)]
     fn ver<
         S: RefSamples + Copy,
         const W: usize,
@@ -1055,15 +960,6 @@ impl McLeaves for NeonLeaves {
         dst: &mut PlaneCursorMut<'_>,
     ) {
         ver_block::<S, W, H, SH, AVG>(src, dst, neon_token())
-    }
-    #[inline(always)]
-    fn ver_any<S: RefSamples + Copy, const AVG: usize>(
-        src: &S,
-        dst: &mut PlaneCursorMut<'_>,
-        width: usize,
-        height: usize,
-    ) {
-        ver_any::<S, AVG>(src, dst, width, height)
     }
     #[inline(always)]
     fn cen<
@@ -1079,31 +975,12 @@ impl McLeaves for NeonLeaves {
         cen_block::<S, W, SW, H, SH>(src, dst, neon_token())
     }
     #[inline(always)]
-    fn cen_any<S: RefSamples + Copy>(
-        src: &S,
-        dst: &mut PlaneCursorMut<'_>,
-        width: usize,
-        height: usize,
-    ) {
-        cen_any::<S>(src, dst, width, height)
-    }
-    #[inline(always)]
     fn avg<A: RefSamples, B: RefSamples, const W: usize, const H: usize>(
         dst: &mut PlaneCursorMut<'_>,
         a: &A,
         b: &B,
     ) {
         avg_block::<A, B, W, H>(dst, a, b, neon_token())
-    }
-    #[inline(always)]
-    fn avg_any<A: RefSamples, B: RefSamples>(
-        dst: &mut PlaneCursorMut<'_>,
-        a: &A,
-        b: &B,
-        width: usize,
-        height: usize,
-    ) {
-        avg_any::<A, B>(dst, a, b, width, height)
     }
     #[inline(always)]
     fn chroma<
@@ -1119,16 +996,6 @@ impl McLeaves for NeonLeaves {
     ) {
         chroma_block::<S, W, SW, H, SH>(src, dst, w, neon_token())
     }
-    #[inline(always)]
-    fn chroma_any<S: RefSamples + Copy>(
-        src: &S,
-        dst: &mut PlaneCursorMut<'_>,
-        w: &[u8; 4],
-        width: usize,
-        height: usize,
-    ) {
-        chroma_any::<S>(src, dst, w, width, height)
-    }
 }
 
 /// `PixelAvg_AArch64_neon`.
@@ -1143,33 +1010,6 @@ pub fn pixel_avg<A: RefSamples, B: RefSamples>(
     avg_shaped::<NeonLeaves, A, B>(dst, a, b, width, height)
 }
 
-#[inline(always)]
-fn neon_copy_block<const W: usize, const H: usize, S: RefSamples + Copy>(
-    src: &S,
-    dst: &mut PlaneCursorMut<'_>,
-) {
-    let s = src.span::<W, H>(0, 0);
-    let mut d = dst.span_mut::<W, H>(0, 0);
-    for y in 0..H {
-        *d.row_mut::<W>(y, 0) = s.row::<W>(y, 0);
-    }
-}
-
-#[inline(always)]
-fn neon_copy_rows<const W: usize, S: RefSamples + Copy>(
-    src: &S,
-    dst: &mut PlaneCursorMut<'_>,
-    height: usize,
-) {
-    match height {
-        16 => neon_copy_block::<W, 16, _>(src, dst),
-        8 => neon_copy_block::<W, 8, _>(src, dst),
-        4 => neon_copy_block::<W, 4, _>(src, dst),
-        2 => neon_copy_block::<W, 2, _>(src, dst),
-        _ => mc_copy(src, dst, W, height),
-    }
-}
-
 /// `McChroma_AArch64_neon`: the copy path on a whole-sample vector, else the
 /// bilinear kernels.
 #[inline(always)]
@@ -1182,12 +1022,7 @@ pub fn mc_chroma<S: RefSamples + Copy>(
     height: usize,
 ) {
     if ((mv_x | mv_y) & 0x07) == 0 {
-        match width {
-            16 => neon_copy_rows::<16, _>(src, dst, height),
-            8 => neon_copy_rows::<8, _>(src, dst, height),
-            4 => neon_copy_rows::<4, _>(src, dst, height),
-            _ => neon_copy_rows::<2, _>(src, dst, height),
-        }
+        mc_copy(src, dst, width, height);
         return;
     }
     mc_chroma_frac(src, dst, mv_x, mv_y, width, height)
@@ -1269,7 +1104,7 @@ mod tests {
     // These MUST be the `_c` scalar kernels, not the same-named dispatchers: the
     // dispatchers route to the very kernels under test.
     use crate::common::mc::{
-        mc_chroma_with_frag_mv, mc_hor_ver02_c as scalar_hor_ver02,
+        mc_chroma_with_frag_mv, mc_copy, mc_hor_ver02_c as scalar_hor_ver02,
         mc_hor_ver20_c as scalar_hor_ver20, mc_hor_ver22_c as scalar_hor_ver22,
         mc_luma_c as scalar_luma, pixel_avg_c as scalar_pixel_avg,
     };

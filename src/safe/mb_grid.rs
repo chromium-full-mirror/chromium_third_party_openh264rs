@@ -484,8 +484,6 @@ pub struct MbGrid {
     pub cbf_dc: MbArray<u16>,
     /// `pNzc` — 16 luma 4x4 blocks then 8 chroma.
     pub nzc: MbArray<[i8; 24]>,
-    /// `pScaledTCoeff` — `MB_COEFF_LIST_SIZE` = 384 = 256 luma + 2 x 64 chroma.
-    pub scaled_tcoeff: MbArray<[i16; 384]>,
     /// `pIntraPredMode`. `dec_frame.h:85`: `0~3 top4x4; 4~6 left 4x4; 7 intra16x16`.
     pub intra_pred_mode: MbArray<[i8; 8]>,
     /// `pIntra4x4FinalMode`, indexed in scan order.
@@ -523,7 +521,6 @@ impl MbGrid {
             ],
             cbf_dc: MbArray::new(dims, 0),
             nzc: MbArray::new(dims, [0; 24]),
-            scaled_tcoeff: MbArray::new(dims, [0; 384]),
             intra_pred_mode: MbArray::new(dims, [0; 8]),
             intra4x4_final_mode: MbArray::new(dims, [0; 16]),
             intra_nxn_avail_flag: MbArray::new(dims, 0),
@@ -722,7 +719,6 @@ mod tests {
         assert_eq!(g.chroma_qp.as_slice().len(), n);
         assert_eq!(g.cbf_dc.as_slice().len(), n);
         assert_eq!(g.nzc.as_slice().len(), n);
-        assert_eq!(g.scaled_tcoeff.as_slice().len(), n);
         assert_eq!(g.intra_pred_mode.as_slice().len(), n);
         assert_eq!(g.intra4x4_final_mode.as_slice().len(), n);
         assert_eq!(g.intra_nxn_avail_flag.as_slice().len(), n);
@@ -742,12 +738,7 @@ mod tests {
     #[test]
     fn a_fresh_grid_is_zero_everywhere() {
         let g = MbGrid::new(MbDims::new(3, 2));
-        assert!(
-            g.scaled_tcoeff
-                .as_slice()
-                .iter()
-                .all(|mb| mb.iter().all(|&c| c == 0))
-        );
+        assert!(g.nzc.as_slice().iter().all(|mb| mb.iter().all(|&c| c == 0)));
         assert!(
             g.mvd[0]
                 .as_slice()

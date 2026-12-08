@@ -163,20 +163,6 @@ pub fn idct_t4_rec_c(rec: &mut PlaneCursorMut<'_>, pred: &PlaneCursor<'_>, dct: 
     }
 }
 
-/// Scalar reference body for in-place 4x4 IDCT; used by [`idct_four_t4_rec_in_place_c`].
-#[allow(dead_code)] // Scalar reference backend for `simd::scalar` and SIMD parity tests.
-pub fn idct_t4_rec_in_place_c(rec: &mut PlaneCursorMut<'_>, dct: &[i16; 16]) {
-    let res = idct_t4_residual(dct);
-    for (dy, r) in res.iter().enumerate() {
-        let Some(out) = rec.row_mut(dy as isize, 0, 4).first_chunk_mut::<4>() else {
-            return;
-        };
-        for (o, &v) in out.iter_mut().zip(r.iter()) {
-            *o = WelsClip1(*o as i32 + ((v + 32) >> 6));
-        }
-    }
-}
-
 /// The transform half of [`idct_t4_rec`]: the 4x4 residual before the
 /// `+32 >> 6` rounding and the add to the prediction.
 #[allow(dead_code)] // Scalar reference helper for `idct_t4_rec*_c`.
@@ -231,43 +217,6 @@ pub fn idct_four_t4_rec_c(rec: &mut PlaneCursorMut<'_>, pred: &PlaneCursor<'_>, 
             return;
         };
         idct_t4_rec_c(&mut rec.reborrow(dx, dy), &pred.advance(dx, dy), sub);
-    }
-}
-
-/// 4x4 inverse integer DCT added in place over the four 4x4 blocks of one 8x8 quadrant.
-pub fn idct_four_t4_rec_in_place(rec: &mut PlaneCursorMut<'_>, dct: &[i16; 64]) {
-    kernels::dct::idct_four_t4_rec_in_place(rec, dct)
-}
-
-/// Scalar reference body of [`idct_four_t4_rec_in_place`]; never dispatched, and its
-/// inner calls name the `_c` bodies.
-#[allow(dead_code)] // Scalar reference backend for `simd::scalar` and SIMD parity tests.
-pub fn idct_four_t4_rec_in_place_c(rec: &mut PlaneCursorMut<'_>, dct: &[i16; 64]) {
-    const SUBS: [(isize, isize); 4] = [(0, 0), (4, 0), (0, 4), (4, 4)];
-    for (k, &(dx, dy)) in SUBS.iter().enumerate() {
-        let Some(sub) = dct[k << 4..].first_chunk::<16>() else {
-            return;
-        };
-        idct_t4_rec_in_place_c(&mut rec.reborrow(dx, dy), sub);
-    }
-}
-
-/// `WelsIDctT4RecOnMb`: the 16x16 luma inter reconstruction, four 8x8 quadrants of
-/// [`idct_four_t4_rec_in_place`]. In-place only — one cursor, one stride.
-pub fn idct_t4_rec_on_mb_in_place(rec: &mut PlaneCursorMut<'_>, dct: &[i16; 256]) {
-    kernels::dct::idct_t4_rec_on_mb_in_place(rec, dct)
-}
-
-/// Scalar reference body of [`idct_t4_rec_on_mb_in_place`]; never dispatched, and
-/// its inner calls name the `_c` bodies.
-#[allow(dead_code)] // Scalar reference backend for `simd::scalar` and SIMD parity tests.
-pub fn idct_t4_rec_on_mb_in_place_c(rec: &mut PlaneCursorMut<'_>, dct: &[i16; 256]) {
-    const QUADS: [(isize, isize); 4] = [(0, 0), (8, 0), (0, 8), (8, 8)];
-    for (k, &(dx, dy)) in QUADS.iter().enumerate() {
-        let Some(sub) = dct[k << 6..].first_chunk::<64>() else {
-            return;
-        };
-        idct_four_t4_rec_in_place_c(&mut rec.reborrow(dx, dy), sub);
     }
 }
 
@@ -365,59 +314,6 @@ pub fn WelsInitReconstructionFuncs(pFuncList: &mut SWelsFuncPtrList, uiCpuFlag: 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    use crate::safe::plane::PaddedPlane;
-
-    /// 64-bit LCG, seeded per test. The tests compare whole allocations, so a
-    /// constant pattern would not distinguish a transposed write from a correct one.
-    fn lcg(seed: &mut u64) -> u32 {
-        *seed = seed
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        (*seed >> 33) as u32
-    }
-
-    /// Two planes of identical geometry, both filled with the same noise.
-    fn twin_planes(seed: &mut u64) -> (PaddedPlane, PaddedPlane) {
-        let (w, h, pad, stride) = (32usize, 32usize, 16usize, 64usize);
-        let mut a = PaddedPlane::new(w, h, pad, stride);
-        let mut b = PaddedPlane::new(w, h, pad, stride);
-        for y in -(pad as isize)..(h + pad) as isize {
-            for x in -(pad as isize)..(w + pad) as isize {
-                let v = (lcg(seed) & 0xFF) as u8;
-                a.set(x, y, v);
-                b.set(x, y, v);
-            }
-        }
-        (a, b)
-    }
-
-    fn noisy_coeffs<const N: usize>(seed: &mut u64) -> [i16; N] {
-        // Full `i16` range, so the `as i16` narrowing in the horizontal pass is
-        // exercised (see `idct_t4_residual`).
-        core::array::from_fn(|_| (lcg(seed) as u16) as i16)
-    }
-
-    /// The 16x16 composite, against the four `PlaneCursorMut` quadrant calls —
-    /// same quadrant order, same coefficient offsets.
-    #[test]
-    fn idct_t4_rec_on_mb_in_place_matches_four_plane_cursor_quadrants() {
-        let mut seed = 0xBF58476D1CE4E5B9;
-        let (mut pa, mut pb) = twin_planes(&mut seed);
-        let dct: [i16; 256] = noisy_coeffs(&mut seed);
-
-        for (k, &(dx, dy)) in [(0isize, 0isize), (8, 0), (0, 8), (8, 8)]
-            .iter()
-            .enumerate()
-        {
-            let sub: &[i16; 64] = (&dct[k << 6..][..64]).try_into().unwrap();
-            idct_four_t4_rec_in_place(&mut pa.cursor_mut(4 + dx, 4 + dy), sub);
-        }
-
-        idct_t4_rec_on_mb_in_place(&mut pb.cursor_mut(4, 4), &dct);
-
-        assert_eq!(pa.as_slice(), pb.as_slice());
-    }
 
     /// Dequantisation is an elementwise multiply by the eight-entry MF row, applied to
     /// both halves of the 4x4 block.

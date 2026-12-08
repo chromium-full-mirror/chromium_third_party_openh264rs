@@ -45,7 +45,7 @@ use crate::common::mc::{mc_chroma, mc_luma};
 use crate::encoder::encode_mb_aux::copy_block_to_cursor;
 use crate::encoder::encoder_context::{SMVUnitXY, sWelsEncCtx};
 use crate::encoder::md::{
-    BsSizeUE, FillNeighborCacheIntra, InitMeRefinePointer, MB_TYPE_8x8, MB_TYPE_8x16, MB_TYPE_16x8,
+    FillNeighborCacheIntra, InitMeRefinePointer, MB_TYPE_8x8, MB_TYPE_8x16, MB_TYPE_16x8,
     MB_TYPE_16x16, MB_TYPE_INTRA4x4, MB_TYPE_INTRA16x16, MB_TYPE_SKIP, ME_REFINE_BUF_STRIDE_BLK8,
     ME_REFINE_BUF_WIDTH_BLK8, MdIntraAnalysisVaaInfo, MeRefineFracPixel, PredictSad, SMB, SMbCache,
     SMeRefinePointer, SWelsMD,
@@ -71,6 +71,7 @@ use crate::encoder::svc_mode_decision::{WelsInterMbEncode, WelsMdI16x16FromBands
 use crate::encoder::svc_motion_estimate::SetMvWithinIntegerMvRange;
 use crate::encoder::svc_set_mb_syn_cavlc::{IS_INTRA16x16, g_kuiCache48CountScan4Idx};
 use crate::encoder::wels_func_ptr_def::SWelsFuncPtrList;
+use crate::safe::bits::size_ue;
 use crate::safe::mb_grid::MbSplit;
 use crate::safe::plane::{PlaneCursor, PlaneCursorMut};
 use crate::simd::kernels;
@@ -968,7 +969,7 @@ pub fn WelsMdIntraChroma(
                 &PlaneCursor::new(&pMbCache.sMemPredMb[kiDstOff + 64..][..64], 0, 8),
                 &cEncCr,
             ) + iLambda
-                * BsSizeUE(g_kiMapModeIntraChroma[iCurMode as usize] as u32) as i32;
+                * size_ue(g_kiMapModeIntraChroma[iCurMode as usize] as u32) as i32;
             if iCurCost < iBestCost {
                 iBestMode = iCurMode as u8;
                 iBestCost = iCurCost;
@@ -1013,7 +1014,7 @@ pub fn WelsMdIntraChroma(
         iCurCost += pfMdCost8x8(
             &PlaneCursor::new(&pMbCache.sMemPredMb[kiDstOff + 64..][..64], 0, 8),
             &cEncCr,
-        ) + iLambda * BsSizeUE(g_kiMapModeIntraChroma[iCurMode as usize] as u32) as i32;
+        ) + iLambda * size_ue(g_kiMapModeIntraChroma[iCurMode as usize] as u32) as i32;
         if iCurCost < iBestCost {
             iBestMode = iCurMode;
             iBestCost = iCurCost;
@@ -2037,9 +2038,15 @@ pub fn WelsMdInterMb<'a>(
     WelsMdInterSecondaryModesEnc(pEncCtx, pWelsMd, pSlice, mbs.cur_mut(), bands, bSkip);
 }
 
-/// Re-classifies a zero-CBP 16x16 as P_SKIP when its MV equals the skip predictor.
+/// Re-classifies a zero-CBP 16x16 as P_SKIP when its MV equals the skip predictor,
+/// copying the staged prediction into `rec` since `OutputPMbWithoutConstructCsRsNoCopy`
+/// skips `MB_TYPE_SKIP` macroblocks.
 #[inline]
-pub fn WelsMdInterDoubleCheckPskip(pCurMb: &mut SMB, pMbCache: &mut SMbCache) {
+pub fn WelsMdInterDoubleCheckPskip(
+    pCurMb: &mut SMB,
+    pMbCache: &mut SMbCache,
+    rec: &mut RecPicBand<'_>,
+) {
     if MB_TYPE_16x16 == pCurMb.uiMbType && 0 == pCurMb.uiCbp {
         if 0 == pCurMb.iRefIndex[0] {
             let mut sMvp = SMVUnitXY { iMvX: 0, iMvY: 0 };
@@ -2047,6 +2054,17 @@ pub fn WelsMdInterDoubleCheckPskip(pCurMb: &mut SMB, pMbCache: &mut SMbCache) {
             PredSkipMv(&pMbCache.sMvComponents, &mut sMvp);
             if LD32_MV_PUB(&sMvp) == LD32_MV_PUB(&pCurMb.sMv[0]) {
                 pCurMb.uiMbType = MB_TYPE_SKIP;
+                let (mut cRecY, mut cRecCb, mut cRecCr) =
+                    rec.mb_cursors_mut(pMbCache.SPicData.iMbX, pMbCache.SPicData.iMbY);
+                let kiLumaOff = mem_pred_luma_off(pMbCache.uiMemPredLumaHalf);
+                let kiChromaOff = mem_pred_chroma_off(pMbCache.uiMemPredLumaHalf);
+                let src = &pMbCache.sMemPredMb;
+                copy_block_to_cursor::<16, 16>(&src[kiLumaOff..kiLumaOff + 256], &mut cRecY);
+                copy_block_to_cursor::<8, 8>(&src[kiChromaOff..kiChromaOff + 64], &mut cRecCb);
+                copy_block_to_cursor::<8, 8>(
+                    &src[kiChromaOff + 64..kiChromaOff + 128],
+                    &mut cRecCr,
+                );
             }
         }
         pMbCache.bCollocatedPredFlag = LD32_MV_PUB(&pCurMb.sMv[0]) == 0;
@@ -2061,29 +2079,20 @@ fn LD32_MV_PUB(pMv: &SMVUnitXY) -> u32 {
     u32::from_ne_bytes([x[0], x[1], y[0], y[1]])
 }
 
-/// Transforms, quantises and reconstructs the chosen inter macroblock, then copies the
-/// prediction into the CS planes.
+/// Transforms and quantises the chosen inter macroblock into `sCoeffLevel`.
+/// Reconstruction into `bands.rec` happens in one pass in
+/// `OutputPMbWithoutConstructCsRsNoCopy` (or `WelsMdInterDoubleCheckPskip` if promoted
+/// to `MB_TYPE_SKIP`).
 #[inline]
 pub fn WelsMdInterEncode(
     pEncCtx: &sWelsEncCtx,
     pSlice: &mut SSlice,
     pCurMb: &mut SMB,
     enc_mbc: &EncMbCursors<'_>,
-    rec: &mut RecPicBand<'_>,
 ) {
     pCurMb.uiCbp = 0;
     WelsInterMbEncode(pEncCtx, pSlice, pCurMb, &enc_mbc.y);
     WelsPMbChromaEncode(pEncCtx, pSlice, pCurMb, &enc_mbc.cb, &enc_mbc.cr);
-
-    let pMbCache = &pSlice.sMbCacheInfo;
-    let (mut cRecY, mut cRecCb, mut cRecCr) =
-        rec.mb_cursors_mut(pMbCache.SPicData.iMbX, pMbCache.SPicData.iMbY);
-    let kiLumaOff = mem_pred_luma_off(pMbCache.uiMemPredLumaHalf);
-    let kiChromaOff = mem_pred_chroma_off(pMbCache.uiMemPredLumaHalf);
-    let src = &pMbCache.sMemPredMb;
-    copy_block_to_cursor::<16, 16>(&src[kiLumaOff..kiLumaOff + 256], &mut cRecY);
-    copy_block_to_cursor::<8, 8>(&src[kiChromaOff..kiChromaOff + 64], &mut cRecCb);
-    copy_block_to_cursor::<8, 8>(&src[kiChromaOff + 64..kiChromaOff + 128], &mut cRecCr);
 }
 
 /// Records the skip SAD and the coded macroblock type for the next frame's predictors.

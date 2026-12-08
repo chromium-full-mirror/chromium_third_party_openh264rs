@@ -47,8 +47,7 @@ pub const MAX_THREADS_NUM: usize = 4;
 pub const BASE_DEPENDENCY_ID: i32 = 0;
 pub const VGOP_SIZE: i32 = 8;
 
-pub const ENC_RETURN_SUCCESS: i32 = 0;
-pub const ENC_RETURN_MEMALLOCERR: i32 = 1;
+pub use crate::encoder::error_code::{ENC_RETURN_MEMALLOCERR, ENC_RETURN_SUCCESS};
 
 // Complexity modes come from api::codec_api::ECOMPLEXITY_MODE.
 
@@ -1093,7 +1092,6 @@ pub struct sWelsEncCtx {
     pub iEncoderError: i32,
     pub bDeliveryFlag: bool,
     pub uiLastTimestamp: i64,
-    pub pDynamicBsBuffer: [Vec<u8>; MAX_THREADS_NUM],
     /// One reusable single-buffer SEA scratchpad per worker slot, taken out by the
     /// slice-coding guards and swapped into the active `SSlice` for each slice encode.
     pub sSeaScratch: [crate::encoder::svc_motion_estimate::SeaScratch; MAX_THREADS_NUM],
@@ -1222,9 +1220,6 @@ impl sWelsEncCtx {
 
             uiLastTimestamp: 0,
 
-            // One dynamic bitstream buffer per thread, allocated on the first slice
-            // that needs one.
-            pDynamicBsBuffer: std::array::from_fn(|_| Vec::new()),
             // One reusable SEA scratchpad per worker slot, grown lazily on screen-content
             // line searches and freed when the encoder drops.
             sSeaScratch: std::array::from_fn(|_| {
@@ -1650,7 +1645,6 @@ mod tests {
             iEncoderError,
             bDeliveryFlag,
             uiLastTimestamp,
-            pDynamicBsBuffer,
             sSeaScratch,
         } = &*built;
 
@@ -1725,7 +1719,6 @@ mod tests {
         assert_eq!(*iEncoderError, 0);
         assert!(!*bDeliveryFlag);
         assert_eq!(*uiLastTimestamp, 0);
-        assert!(pDynamicBsBuffer.iter().all(Vec::is_empty));
         assert!(sSeaScratch.iter().all(|s| s.is_empty()));
 
         let stats_are_zero = |s: &crate::encoder::wels_encoder_ext::TagVideoEncoderStatistics| {

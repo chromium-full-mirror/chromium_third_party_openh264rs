@@ -755,15 +755,6 @@ pub fn RequestMemorySvc(
     ctx.iFrameBsSize = iTotalLength;
     ctx.iPosBsBuffer = 0;
 
-    // for dynamic slice mode && CABAC, allocate slice buffers to restore slice data.
-    // These are `sDss.pRestoreBuffer` in the two dynamic MB loops: CABAC
-    // renormalisation can rewrite bytes already emitted, so stepping back over a
-    // slice boundary has to restore the bytes as well as the coder state.
-    if bDynamicSlice && ctx.param().iEntropyCodingModeFlag != 0 {
-        for iIdx in 0..MAX_THREADS_NUM {
-            ctx.pDynamicBsBuffer[iIdx] = vec![0u8; iMaxSliceBufferSize.max(0) as usize];
-        }
-    }
     // for pSlice bs buffers
     if ctx.param().iMultipleThreadIdc > 1
         && RequestMtResource(ctx, iCountBsLen, iMaxSliceBufferSize, bDynamicSlice) != 0
@@ -2305,8 +2296,7 @@ enum SliceCodeMode {
 /// Panics if the frame's current DQ layer has not been stamped, or if the output
 /// block has not been built.
 /// RAII guard restoring the slice bank, output bitstream buffer/writer, MB array,
-/// CABAC restore buffer, and taken picture planes back into `sWelsEncCtx` on normal
-/// return or panic unwind.
+/// and taken picture planes back into `sWelsEncCtx` on normal return or panic unwind.
 struct SingleSliceGuard<'ctx> {
     pCtx: &'ctx mut sWelsEncCtx,
     uSlcBuffIdx: usize,
@@ -2314,7 +2304,6 @@ struct SingleSliceGuard<'ctx> {
     out_bs_buf: Vec<u8>,
     out_bs_write: BsWriter,
     mb_data: MbArray<SMB>,
-    restore_buf: Vec<u8>,
     sea_scratch: SeaScratch,
     pics: TakenFramePics,
 }
@@ -2330,10 +2319,6 @@ impl<'ctx> SingleSliceGuard<'ctx> {
             &mut current_layer_expect_mut(pCtx).sMbDataP,
             MbArray::empty(),
         );
-        // The CABAC restore scratch — partition 0 is the only one a
-        // single-threaded encode names (`kiSliceIdx % iActiveThreadsNum` with one
-        // thread). Empty means never allocated for this configuration.
-        let restore_buf = std::mem::take(&mut pCtx.pDynamicBsBuffer[0]);
         let sea_scratch = std::mem::take(&mut pCtx.sSeaScratch[0]);
         let pics = TakenFramePics::take(pCtx);
         Self {
@@ -2343,7 +2328,6 @@ impl<'ctx> SingleSliceGuard<'ctx> {
             out_bs_buf,
             out_bs_write,
             mb_data,
-            restore_buf,
             sea_scratch,
             pics,
         }
@@ -2354,7 +2338,6 @@ impl Drop for SingleSliceGuard<'_> {
     fn drop(&mut self) {
         self.pics.restore_mut(self.pCtx);
         self.pCtx.sSeaScratch[0] = std::mem::take(&mut self.sea_scratch);
-        self.pCtx.pDynamicBsBuffer[0] = std::mem::take(&mut self.restore_buf);
         let pCurLayer = current_layer_expect_mut(self.pCtx);
         pCurLayer.sMbDataP = std::mem::replace(&mut self.mb_data, MbArray::empty());
         pCurLayer.sSliceBufferInfo[self.uSlcBuffIdx] = std::mem::take(&mut self.bank);
@@ -2395,7 +2378,6 @@ fn code_and_encapsulate_slice(
             out_bs_buf,
             out_bs_write,
             mb_data,
-            restore_buf,
             sea_scratch,
             pics,
             ..
@@ -2430,11 +2412,6 @@ fn code_and_encapsulate_slice(
 
         let mut pCtxOutBs: Option<&mut BsWriter> = Some(out_bs_write);
         let mut sMbWindow = MbWindow::whole(mb_data, 0);
-        let pRestoreBuf = if restore_buf.is_empty() {
-            None
-        } else {
-            Some(restore_buf.as_mut_slice())
-        };
         let mut sBands = pics.whole_bands();
         with_sea_scratch(sea_scratch, pCurSlice, |pCurSlice| {
             WelsCodeOneSlice(
@@ -2445,7 +2422,6 @@ fn code_and_encapsulate_slice(
                 &mut pCtxOutBs,
                 &mut sMbWindow,
                 &mut sBands,
-                pRestoreBuf,
                 pNextSlice,
             )
         })
@@ -3376,7 +3352,7 @@ mod tests {
         // Drive the same path the public API does: build an SEncParamExt and let
         // ParamTranscode fill sDependencyLayers, which ParamValidationExt then checks.
         // Setting SWelsSvcCodingParam's fields directly leaves the internal
-        // dependency-layer frame rates at their FillDefault values and is rejected.
+        // dependency-layer frame rates at their default values and is rejected.
         let mut ext = crate::api::codec_api::SEncParamExt::default();
         ext.iUsageType = CAMERA_VIDEO_REAL_TIME;
         ext.iPicWidth = 160;
@@ -3402,7 +3378,6 @@ mod tests {
         ext.sSpatialLayers[0].sSliceArgument.uiSliceNum = 1;
 
         let mut param = SWelsSvcCodingParam::default();
-        param.FillDefault();
         assert_eq!(param.ParamTranscode(&ext), ENC_RETURN_SUCCESS);
 
         let mut iSliceNum: i16 = 1;

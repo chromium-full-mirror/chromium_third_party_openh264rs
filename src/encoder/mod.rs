@@ -9,6 +9,7 @@ pub mod decode_mb_aux;
 pub mod encode_mb_aux;
 pub mod encoder_context;
 pub mod encoder_ext;
+pub mod error_code;
 pub mod get_intra_predictor;
 pub mod md;
 pub mod nal_encap;

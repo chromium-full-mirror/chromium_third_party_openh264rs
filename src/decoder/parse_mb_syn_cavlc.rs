@@ -68,34 +68,17 @@ pub const REF_NOT_IN_LIST: i8 = -1;
 
 use crate::decoder::error_code::*;
 
-pub const dsBitstreamError: i32 = 0x04;
-
 // AVC Macroblock Types
-pub const MB_TYPE_INTRA4x4: u32 = 0x00000001;
-pub const MB_TYPE_INTRA16x16: u32 = 0x00000002;
-pub const MB_TYPE_INTRA8x8: u32 = 0x00000004;
-pub const MB_TYPE_16x16: u32 = 0x00000008;
-pub const MB_TYPE_16x8: u32 = 0x00000010;
-pub const MB_TYPE_8x16: u32 = 0x00000020;
-pub const MB_TYPE_8x8: u32 = 0x00000040;
-pub const MB_TYPE_8x8_REF0: u32 = 0x00000080;
-pub const MB_TYPE_SKIP: u32 = 0x00000100;
-pub const MB_TYPE_INTRA_PCM: u32 = 0x00000200;
-pub const MB_TYPE_DIRECT: u32 = 0x00000800;
-pub const MB_TYPE_P0L0: u32 = 0x00001000;
+use crate::common::wels_common_defs::{
+    MB_TYPE_8x8, MB_TYPE_8x8_REF0, MB_TYPE_8x16, MB_TYPE_16x8, MB_TYPE_16x16, MB_TYPE_DIRECT,
+    MB_TYPE_INTER, MB_TYPE_INTRA_PCM, MB_TYPE_INTRA4x4, MB_TYPE_INTRA8x8, MB_TYPE_INTRA16x16,
+    MB_TYPE_P0L0,
+};
 
 pub const SUB_MB_TYPE_8x8: u32 = 0x00000001;
 pub const SUB_MB_TYPE_8x4: u32 = 0x00000002;
 pub const SUB_MB_TYPE_4x8: u32 = 0x00000004;
 pub const SUB_MB_TYPE_4x4: u32 = 0x00000008;
-
-pub const MB_TYPE_INTER: u32 = MB_TYPE_16x16
-    | MB_TYPE_16x8
-    | MB_TYPE_8x16
-    | MB_TYPE_8x8
-    | MB_TYPE_8x8_REF0
-    | MB_TYPE_SKIP
-    | MB_TYPE_DIRECT;
 
 #[inline(always)]
 pub const fn IS_INTRANxN(t: u32) -> bool {
@@ -1616,39 +1599,11 @@ pub fn ParseInterBInfo(
     }
 
     let mbType = *pDec.pMbType.get(iMbXy);
-    if IS_DIRECT(mbType) {
-        let mut pMvDirect = [[0i16; 2]; LIST_A];
-        let mut subMbType: SubMbType = 0;
-        if iDirectSpatialMvPredFlag != 0 {
-            // predict direct spatial mv
-            let ret = PredMvBDirectSpatial(
-                pCtx,
-                &mut *pCurDqLayer,
-                pDec,
-                pRefs,
-                &mut pMvDirect,
-                &mut iRef,
-                &mut subMbType,
-            );
-            if ret != ERR_NONE {
-                return ret;
-            }
-        } else {
-            // temporal direct 16x16 mode
-            let ret = PredBDirectTemporal(
-                pCtx,
-                &mut *pCurDqLayer,
-                pDec,
-                pRefs,
-                &mut pMvDirect,
-                &mut iRef,
-                &mut subMbType,
-            );
-            if ret != ERR_NONE {
-                return ret;
-            }
-        }
-    } else if IS_INTER_16x16(mbType) {
+    debug_assert!(
+        !IS_DIRECT(mbType),
+        "B_Direct_16x16 is handled by decode_b_direct_16x16"
+    );
+    if IS_INTER_16x16(mbType) {
         if bAdaptiveMotionPredFlag {
             for listIdx in LIST_0..LIST_A {
                 if IS_DIR(mbType, 0, listIdx) {
@@ -2462,7 +2417,11 @@ pub fn GetMbResProperty(pMBproperty: &mut i32, pResidualProperty: &mut i32, bCav
             *pMBproperty = 7;
             *pResidualProperty = LUMA_DC_AC_8;
         }
-        _ => {}
+        _ => {
+            if !bCavlc {
+                *pMBproperty = *pResidualProperty;
+            }
+        }
     }
 }
 
@@ -3045,10 +3004,11 @@ pub fn WelsResidualBlockCavlc8x8(
     let mut iLevel = [0i32; 16];
     let mut iRun = [0i32; 16];
 
+    let qp_mod6 = (uiQp % 6) as usize;
     let kpDequantCoeff: &[u16] = if pCtx.bUseScalingList && pCtx.bDequantCoeff4x4Init {
-        &pCtx.pDequant_coeff_buffer8x8[(iMbResProperty - 6) as usize][uiQp as usize][..]
+        &pCtx.pDequant_coeff_buffer8x8[(iMbResProperty - 6) as usize][qp_mod6][..]
     } else {
-        &g_kuiDequantCoeff8x8[uiQp as usize][..]
+        &g_kuiDequantCoeff8x8[qp_mod6][..]
     };
 
     let max_level_prefix = pCtx.active_sps().map_or(MAX_LEVEL_PREFIX, |sps| {

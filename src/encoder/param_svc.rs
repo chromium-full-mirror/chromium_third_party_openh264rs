@@ -36,19 +36,16 @@
 
 use crate::{
     EComplexityMode, EParameterSetStrategy, EUsageType, RCMode, SEncParamBase, SEncParamExt,
-    SSpatialLayerConfig, SliceMode,
+    SSpatialLayerConfig,
 };
-// Profile/level/complexity/SPS-id enumerators live in api::codec_api (one definition
+// Profile/level/SPS-id enumerators live in api::codec_api (one definition
 // per type); glob-import the variants so the C++ spellings stay bare.
-use crate::api::codec_api::ECOMPLEXITY_MODE::*;
 use crate::api::codec_api::ELevelIdc::*;
 use crate::api::codec_api::EParameterSetStrategy::*;
 use crate::api::codec_api::EProfileIdc;
 use crate::api::codec_api::EProfileIdc::*;
-use crate::api::codec_api::{
-    EColorMatrix, EColorPrimaries, ESampleAspectRatio, ETransferCharacteristics, EVideoFormatSPS,
-};
 pub use crate::encoder::encoder_context::SCropOffset;
+pub use crate::encoder::error_code::{ENC_RETURN_INVALIDINPUT, ENC_RETURN_SUCCESS};
 
 pub const INVALID_TEMPORAL_ID: u8 = 0xff;
 
@@ -57,17 +54,10 @@ pub const MAX_GOP_SIZE: usize = 1 << (MAX_TEMPORAL_LEVEL - 1); // 8
 pub const MAX_DEPENDENCY_LAYER: usize = 4;
 pub const MAX_SPATIAL_LAYER_NUM: usize = 4;
 pub const MAX_SPS_COUNT: usize = 32;
-/// `codec_app_def.h:56` — `(MAX_NAL_UNITS_IN_LAYER - SAVED_NALUNIT_NUM_TMP) / 3`
-/// = (128 - 21) / 3 = 35. Both `ParamTranscode` and `FillDefault` compute
-/// `kiLesserSliceNum = min (MAX_SLICES_NUM, MAX_SLICES_NUM_TMP)` (param_svc.h:203).
-pub use crate::api::codec_api::MAX_SLICES_NUM_TMP;
 /// The encoder's PPS ceiling — `wels_const.h:51` sets `MAX_PPS_COUNT` to
 /// `MAX_PPS_COUNT_LIMITED` (57), not the standard's 256, "because of known
 /// limitation of receiver endpoints".
 pub use crate::encoder::encoder_context::MAX_PPS_COUNT;
-/// `svc_enc_slice_segment.h:62` — `(MAX_NAL_UNITS_IN_LAYER - SAVED_NALUNIT_NUM) / 3`
-/// = (128 - 21) / 3 = 35.
-pub use crate::encoder::wels_encoder_ext::MAX_SLICES_NUM;
 
 /// `wels_const.h:60`: `MAX_FRAME_RATE` is 60.
 pub use crate::encoder::wels_encoder_ext::{MAX_FRAME_RATE, MIN_FRAME_RATE};
@@ -77,17 +67,10 @@ pub const AUTO_REF_PIC_COUNT: i32 = -1;
 pub const MIN_REF_PIC_COUNT: i32 = 1;
 pub const MAX_REF_PIC_COUNT: i32 = 16;
 
-pub const QP_MAX_VALUE: i32 = 51;
-pub const QP_MIN_VALUE: i32 = 0;
-
-pub const IDR_BITRATE_RATIO: i32 = 4;
 pub const SVC_QUALITY_BASE_QP: i32 = 26;
 
 pub const MB_WIDTH_LUMA: i32 = 16;
 pub const MB_HEIGHT_LUMA: i32 = 16;
-
-pub const ENC_RETURN_SUCCESS: i32 = 0;
-pub const ENC_RETURN_INVALIDINPUT: i32 = 0x10;
 
 pub const ASP_UNSPECIFIED: i32 = 0;
 pub const VF_UNDEF: u8 = 5;
@@ -244,49 +227,50 @@ pub struct SWelsSvcCodingParam {
 
 impl Default for SWelsSvcCodingParam {
     fn default() -> Self {
-        let mut param = Self {
-            iUsageType: EUsageType::CAMERA_VIDEO_REAL_TIME,
-            iPicWidth: 0,
-            iPicHeight: 0,
-            iTargetBitrate: UNSPECIFIED_BIT_RATE,
-            iRCMode: RCMode::RC_QUALITY_MODE,
-            fMaxFrameRate: MAX_FRAME_RATE,
-            iTemporalLayerNum: 1,
-            iSpatialLayerNum: 1,
-            sSpatialLayers: [SSpatialLayerConfig::default(); MAX_SPATIAL_LAYER_NUM],
-            iComplexityMode: LOW_COMPLEXITY,
-            uiIntraPeriod: 0,
-            iNumRefFrame: AUTO_REF_PIC_COUNT,
-            eSpsPpsIdStrategy: INCREASING_ID,
-            bPrefixNalAddingCtrl: false,
-            bEnableSSEI: false,
-            bSimulcastAVC: false,
-            iPaddingFlag: 0,
-            iEntropyCodingModeFlag: 0,
-            bEnableFrameCroppingFlag: true,
-            iLoopFilterDisableIdc: 0,
-            iLoopFilterAlphaC0Offset: 0,
-            iLoopFilterBetaOffset: 0,
-            bEnableDenoise: false,
-            bEnableSceneChangeDetect: true,
-            bEnableBackgroundDetection: true,
-            bEnableAdaptiveQuant: true,
-            bEnableFrameSkip: true,
-            bEnableLongTermReference: false,
-            iLtrMarkPeriod: 30,
-            iMultipleThreadIdc: 1,
-            bUseLoadBalancing: true,
-            iMaxBitrate: UNSPECIFIED_BIT_RATE,
-            iMinQp: QP_MIN_VALUE,
-            iMaxQp: QP_MAX_VALUE,
-            uiMaxNalSize: 0,
-            bIsLosslessLink: false,
-            iLTRRefNum: 0,
-            bFixRCOverShoot: true,
-            iIdrBitrateRatio: IDR_BITRATE_RATIO * 100,
-            bPsnrY: false,
-            bPsnrU: false,
-            bPsnrV: false,
+        let ext = SEncParamExt::default();
+        Self {
+            iUsageType: ext.iUsageType,
+            iPicWidth: ext.iPicWidth,
+            iPicHeight: ext.iPicHeight,
+            iTargetBitrate: ext.iTargetBitrate,
+            iRCMode: ext.iRCMode,
+            fMaxFrameRate: ext.fMaxFrameRate,
+            iTemporalLayerNum: ext.iTemporalLayerNum,
+            iSpatialLayerNum: ext.iSpatialLayerNum,
+            sSpatialLayers: ext.sSpatialLayers,
+            iComplexityMode: ext.iComplexityMode,
+            uiIntraPeriod: ext.uiIntraPeriod,
+            iNumRefFrame: ext.iNumRefFrame,
+            eSpsPpsIdStrategy: ext.eSpsPpsIdStrategy,
+            bPrefixNalAddingCtrl: ext.bPrefixNalAddingCtrl,
+            bEnableSSEI: ext.bEnableSSEI,
+            bSimulcastAVC: ext.bSimulcastAVC,
+            iPaddingFlag: ext.iPaddingFlag,
+            iEntropyCodingModeFlag: ext.iEntropyCodingModeFlag,
+            bEnableFrameCroppingFlag: ext.bEnableFrameCroppingFlag,
+            iLoopFilterDisableIdc: ext.iLoopFilterDisableIdc,
+            iLoopFilterAlphaC0Offset: ext.iLoopFilterAlphaC0Offset,
+            iLoopFilterBetaOffset: ext.iLoopFilterBetaOffset,
+            bEnableDenoise: ext.bEnableDenoise,
+            bEnableSceneChangeDetect: ext.bEnableSceneChangeDetect,
+            bEnableBackgroundDetection: ext.bEnableBackgroundDetection,
+            bEnableAdaptiveQuant: ext.bEnableAdaptiveQuant,
+            bEnableFrameSkip: ext.bEnableFrameSkip,
+            bEnableLongTermReference: ext.bEnableLongTermReference,
+            iLtrMarkPeriod: ext.iLtrMarkPeriod,
+            iMultipleThreadIdc: ext.iMultipleThreadIdc,
+            bUseLoadBalancing: ext.bUseLoadBalancing,
+            iMaxBitrate: ext.iMaxBitrate,
+            iMinQp: ext.iMinQp,
+            iMaxQp: ext.iMaxQp,
+            uiMaxNalSize: ext.uiMaxNalSize,
+            bIsLosslessLink: ext.bIsLosslessLink,
+            iLTRRefNum: ext.iLTRRefNum,
+            bFixRCOverShoot: ext.bFixRCOverShoot,
+            iIdrBitrateRatio: ext.iIdrBitrateRatio,
+            bPsnrY: ext.bPsnrY,
+            bPsnrU: ext.bPsnrU,
+            bPsnrV: ext.bPsnrV,
 
             sDependencyLayers: [SSpatialLayerInternal::default(); MAX_DEPENDENCY_LAYER],
             uiGopSize: 1,
@@ -295,194 +279,13 @@ impl Default for SWelsSvcCodingParam {
             iBitsVaryPercentage: 10,
             iDecompStages: 0,
             iMaxNumRefFrame: AUTO_REF_PIC_COUNT,
-        };
-        param.FillDefault();
-        param
+        }
     }
 }
 
 impl SWelsSvcCodingParam {
     pub fn FillDefaultExt(param: &mut SEncParamExt) {
-        param.uiIntraPeriod = 0;
-        param.iNumRefFrame = AUTO_REF_PIC_COUNT;
-        param.iPicWidth = 0;
-        param.iPicHeight = 0;
-        param.fMaxFrameRate = MAX_FRAME_RATE;
-        param.iComplexityMode = LOW_COMPLEXITY;
-        param.iTargetBitrate = UNSPECIFIED_BIT_RATE;
-        param.iMaxBitrate = UNSPECIFIED_BIT_RATE;
-        param.iMultipleThreadIdc = 1;
-        param.bUseLoadBalancing = true;
-
-        param.iLTRRefNum = 0;
-
-        param.bEnableSSEI = false;
-        param.bSimulcastAVC = false;
-        param.bEnableFrameCroppingFlag = true;
-
-        param.iLoopFilterDisableIdc = 0;
-        param.iLoopFilterAlphaC0Offset = 0;
-        param.iLoopFilterBetaOffset = 0;
-
-        param.iRCMode = RCMode::RC_QUALITY_MODE;
-        param.iPaddingFlag = 0;
-        param.iEntropyCodingModeFlag = 0;
-        param.bEnableDenoise = false;
-        param.bEnableSceneChangeDetect = true;
-        param.bEnableBackgroundDetection = true;
-        param.bEnableAdaptiveQuant = true;
-        param.bEnableFrameSkip = true;
-        param.bEnableLongTermReference = false;
-        param.iLtrMarkPeriod = 30;
-        param.eSpsPpsIdStrategy = INCREASING_ID;
-        param.bPrefixNalAddingCtrl = false;
-        param.iSpatialLayerNum = 1;
-        param.iTemporalLayerNum = 1;
-
-        param.iMaxQp = QP_MAX_VALUE;
-        param.iMinQp = QP_MIN_VALUE;
-        param.iUsageType = EUsageType::CAMERA_VIDEO_REAL_TIME;
-        param.uiMaxNalSize = 0;
-        param.bIsLosslessLink = false;
-        param.bFixRCOverShoot = true;
-        param.iIdrBitrateRatio = IDR_BITRATE_RATIO * 100;
-        param.bPsnrY = false;
-        param.bPsnrU = false;
-        param.bPsnrV = false;
-
-        for iLayer in 0..MAX_SPATIAL_LAYER_NUM {
-            let layer = &mut param.sSpatialLayers[iLayer];
-            layer.uiProfileIdc = PRO_UNKNOWN;
-            layer.uiLevelIdc = LEVEL_UNKNOWN;
-            layer.iDLayerQp = SVC_QUALITY_BASE_QP;
-            layer.fFrameRate = param.fMaxFrameRate;
-            layer.iMaxSpatialBitrate = UNSPECIFIED_BIT_RATE;
-            layer.iSpatialBitrate = 0;
-            layer.iVideoWidth = 0;
-            layer.iVideoHeight = 0;
-
-            layer.sSliceArgument.uiSliceMode = SliceMode::SM_SINGLE_SLICE;
-            layer.sSliceArgument.uiSliceNum = 0;
-            layer.sSliceArgument.uiSliceSizeConstraint = 1500;
-
-            layer.bAspectRatioPresent = false;
-            layer.eAspectRatio = ESampleAspectRatio::ASP_UNSPECIFIED;
-            layer.sAspectRatioExtWidth = 0;
-            layer.sAspectRatioExtHeight = 0;
-
-            let kiLesserSliceNum = if MAX_SLICES_NUM < MAX_SLICES_NUM_TMP {
-                MAX_SLICES_NUM
-            } else {
-                MAX_SLICES_NUM_TMP
-            };
-            for idx in 0..kiLesserSliceNum.min(layer.sSliceArgument.uiSliceMbNum.len()) {
-                layer.sSliceArgument.uiSliceMbNum[idx] = 0;
-            }
-
-            // See codec_app_def.h: defaults write no colour information to the header.
-            layer.bVideoSignalTypePresent = false;
-            layer.uiVideoFormat = EVideoFormatSPS::VF_UNDEF as u8;
-            layer.bFullRange = false;
-            layer.bColorDescriptionPresent = false;
-            layer.uiColorPrimaries = EColorPrimaries::CP_UNDEF as u8;
-            layer.uiTransferCharacteristics = ETransferCharacteristics::TRC_UNDEF as u8;
-            layer.uiColorMatrix = EColorMatrix::CM_UNDEF as u8;
-        }
-    }
-
-    pub fn FillDefault(&mut self) {
-        self.uiIntraPeriod = 0;
-        self.iNumRefFrame = AUTO_REF_PIC_COUNT;
-        self.iPicWidth = 0;
-        self.iPicHeight = 0;
-        self.fMaxFrameRate = MAX_FRAME_RATE;
-        self.iComplexityMode = LOW_COMPLEXITY;
-        self.iTargetBitrate = UNSPECIFIED_BIT_RATE;
-        self.iMaxBitrate = UNSPECIFIED_BIT_RATE;
-        self.iMultipleThreadIdc = 1;
-        self.bUseLoadBalancing = true;
-
-        self.iLTRRefNum = 0;
-        self.iLtrMarkPeriod = 30;
-
-        self.bEnableSSEI = false;
-        self.bSimulcastAVC = false;
-        self.bEnableFrameCroppingFlag = true;
-
-        self.iLoopFilterDisableIdc = 0;
-        self.iLoopFilterAlphaC0Offset = 0;
-        self.iLoopFilterBetaOffset = 0;
-
-        self.iRCMode = RCMode::RC_QUALITY_MODE;
-        self.iPaddingFlag = 0;
-        self.iEntropyCodingModeFlag = 0;
-        self.bEnableDenoise = false;
-        self.bEnableSceneChangeDetect = true;
-        self.bEnableBackgroundDetection = true;
-        self.bEnableAdaptiveQuant = true;
-        self.bEnableFrameSkip = true;
-        self.bEnableLongTermReference = false;
-        self.eSpsPpsIdStrategy = INCREASING_ID;
-        self.bPrefixNalAddingCtrl = false;
-        self.iSpatialLayerNum = 1;
-        self.iTemporalLayerNum = 1;
-
-        self.iMaxQp = QP_MAX_VALUE;
-        self.iMinQp = QP_MIN_VALUE;
-        self.iUsageType = EUsageType::CAMERA_VIDEO_REAL_TIME;
-        self.uiMaxNalSize = 0;
-        self.bIsLosslessLink = false;
-        self.bFixRCOverShoot = true;
-        self.iIdrBitrateRatio = IDR_BITRATE_RATIO * 100;
-        self.bPsnrY = false;
-        self.bPsnrU = false;
-        self.bPsnrV = false;
-
-        for iLayer in 0..MAX_SPATIAL_LAYER_NUM {
-            let layer = &mut self.sSpatialLayers[iLayer];
-            layer.uiProfileIdc = PRO_UNKNOWN;
-            layer.uiLevelIdc = LEVEL_UNKNOWN;
-            layer.iDLayerQp = SVC_QUALITY_BASE_QP;
-            layer.fFrameRate = self.fMaxFrameRate;
-            layer.iMaxSpatialBitrate = UNSPECIFIED_BIT_RATE;
-            layer.iSpatialBitrate = 0;
-            layer.iVideoWidth = 0;
-            layer.iVideoHeight = 0;
-
-            layer.sSliceArgument.uiSliceMode = SliceMode::SM_SINGLE_SLICE;
-            layer.sSliceArgument.uiSliceNum = 0;
-            layer.sSliceArgument.uiSliceSizeConstraint = 1500;
-
-            layer.bAspectRatioPresent = false;
-            layer.eAspectRatio = ESampleAspectRatio::ASP_UNSPECIFIED;
-            layer.sAspectRatioExtWidth = 0;
-            layer.sAspectRatioExtHeight = 0;
-
-            let kiLesserSliceNum = if MAX_SLICES_NUM < MAX_SLICES_NUM_TMP {
-                MAX_SLICES_NUM
-            } else {
-                MAX_SLICES_NUM_TMP
-            };
-            for idx in 0..kiLesserSliceNum.min(layer.sSliceArgument.uiSliceMbNum.len()) {
-                layer.sSliceArgument.uiSliceMbNum[idx] = 0;
-            }
-
-            // See codec_app_def.h: defaults write no colour information to the header.
-            layer.bVideoSignalTypePresent = false;
-            layer.uiVideoFormat = EVideoFormatSPS::VF_UNDEF as u8;
-            layer.bFullRange = false;
-            layer.bColorDescriptionPresent = false;
-            layer.uiColorPrimaries = EColorPrimaries::CP_UNDEF as u8;
-            layer.uiTransferCharacteristics = ETransferCharacteristics::TRC_UNDEF as u8;
-            layer.uiColorMatrix = EColorMatrix::CM_UNDEF as u8;
-        }
-
-        self.uiGopSize = 1;
-        self.iMaxNumRefFrame = AUTO_REF_PIC_COUNT;
-        self.SUsedPicRect = SUsedPicRect::default();
-        self.bDeblockingParallelFlag = false;
-        self.iDecompStages = 0;
-        self.iBitsVaryPercentage = 10;
+        *param = SEncParamExt::default();
     }
 
     pub fn ParamBaseTranscode(&mut self, pCodingParam: &SEncParamBase) -> i32 {
@@ -513,7 +316,7 @@ impl SWelsSvcCodingParam {
             // that way (uiProfileIdc, uiLevelIdc, iSpatialBitrate, iMaxSpatialBitrate,
             // iDLayerQp) and five index it properly (fFrameRate, iVideoWidth/Height and
             // the two internal ones). So at more than one spatial layer `[1..]`'s
-            // profile, level, bitrate and QP keep whatever FillDefault left, and
+            // profile, level, bitrate and QP keep whatever `SEncParamExt::default()` left, and
             // `[0]`'s profile ends at PRO_SCALABLE_BASELINE because the last iteration
             // rewrites it (param_svc.h:222).
             self.sSpatialLayers[0].uiProfileIdc = uiProfileIdc;
@@ -608,8 +411,8 @@ impl SWelsSvcCodingParam {
         self.bEnableLongTermReference = pCodingParam.bEnableLongTermReference;
         self.iLtrMarkPeriod = pCodingParam.iLtrMarkPeriod;
         self.bIsLosslessLink = pCodingParam.bIsLosslessLink;
-        // These five are copied here (`param_svc.h:349-353`); the constants above
-        // belong to `FillDefault`.
+        // These five are copied here (`param_svc.h:349-353`); the defaults above
+        // belong to `SEncParamExt::default()`.
         self.bFixRCOverShoot = pCodingParam.bFixRCOverShoot;
         self.iIdrBitrateRatio = pCodingParam.iIdrBitrateRatio;
         self.bPsnrY = pCodingParam.bPsnrY;
@@ -1158,20 +961,19 @@ impl Default for SExistingParasetList {
     }
 }
 
-/// The encoder's own copy of the coding parameters.
-///
-/// The starting image is `Default`'s rather than all-zero: `SWelsSvcCodingParam` holds
-/// `repr(C)` enums whose zero is not in every case a declared variant. `FillDefault`
-/// then writes the fields it owns.
+/// The encoder's own copy of the coding parameters, initialized to the canonical
+/// defaults (`SWelsSvcCodingParam::default()` / `SEncParamExt::default()`).
 pub fn NewCodingParam() -> Box<SWelsSvcCodingParam> {
-    let mut p = Box::new(SWelsSvcCodingParam::default());
-    p.FillDefault();
-    p
+    Box::new(SWelsSvcCodingParam::default())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::codec_api::{
+        EColorMatrix, EColorPrimaries, ESampleAspectRatio, ETransferCharacteristics,
+        EVideoFormatSPS,
+    };
 
     #[test]
     fn test_log_factor() {
@@ -1185,6 +987,27 @@ mod tests {
 
     #[test]
     fn test_param_defaults() {
+        let ext = SEncParamExt::default();
+        assert_eq!(ext.fMaxFrameRate, 60.0);
+        assert_eq!(ext.iNumRefFrame, AUTO_REF_PIC_COUNT);
+        assert!(ext.bEnableFrameSkip);
+        assert_eq!(ext.iLtrMarkPeriod, 30);
+        assert!(ext.bUseLoadBalancing);
+        assert!(ext.bFixRCOverShoot);
+        assert_eq!(ext.iIdrBitrateRatio, 400);
+        for layer in &ext.sSpatialLayers {
+            assert_eq!(layer.fFrameRate, 60.0);
+            assert_eq!(layer.iDLayerQp, SVC_QUALITY_BASE_QP);
+            assert_eq!(layer.sSliceArgument.uiSliceSizeConstraint, 1500);
+            assert_eq!(layer.uiVideoFormat, EVideoFormatSPS::VF_UNDEF as u8);
+            assert_eq!(layer.uiColorPrimaries, EColorPrimaries::CP_UNDEF as u8);
+            assert_eq!(
+                layer.uiTransferCharacteristics,
+                ETransferCharacteristics::TRC_UNDEF as u8
+            );
+            assert_eq!(layer.uiColorMatrix, EColorMatrix::CM_UNDEF as u8);
+        }
+
         let param = SWelsSvcCodingParam::default();
         assert_eq!(param.uiGopSize, 1);
         // MAX_FRAME_RATE is 60 (wels_const.h:60).

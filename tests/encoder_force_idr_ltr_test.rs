@@ -15,8 +15,8 @@
 
 use openh264rs::api::codec_api::*;
 
-/// `VALID_SIZE` (`encode_decode_api_test.h`) — the fixture rounds odd dimensions up.
-fn valid_size(x: i32) -> i32 {
+/// Upstream `VALID_SIZE` (`encode_decode_api_test.h`) rounds odd dimensions up to even.
+fn round_up_even(x: i32) -> i32 {
     if x % 2 == 1 { x + 1 } else { x }
 }
 
@@ -33,7 +33,7 @@ fn force_idr_frame_types(
     let mut param = SEncParamExt::default();
     assert_eq!(enc.default_params(&mut param), CM_RESULT_SUCCESS);
     // `EncodeDecodeTestBase::prepareParam`.
-    let (w, h) = (valid_size(width), valid_size(height));
+    let (w, h) = (round_up_even(width), round_up_even(height));
     param.iUsageType = EUsageType::CAMERA_VIDEO_REAL_TIME;
     param.iPicWidth = w;
     param.iPicHeight = h;

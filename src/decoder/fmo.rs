@@ -180,17 +180,21 @@ pub fn FmoGenerateSliceGroup(
     }
 
     let bResolutionChanged = iNumMb != pFmo.iCountMbNum || kiMbWidth != pFmo.iMbWidth;
+    let bAllocated = bResolutionChanged || pFmo.pMbAllocMap.len() != iNumMb as usize;
 
-    if bResolutionChanged || pFmo.pMbAllocMap.len() != iNumMb as usize {
+    if bAllocated {
         pFmo.pMbAllocMap = vec![0u8; iNumMb as usize];
     }
 
     pFmo.iCountMbNum = iNumMb;
 
     if kpPps.uiNumSliceGroups < 2 && iNumMb > 0 {
-        pFmo.pMbAllocMap.fill(0);
+        if !bAllocated {
+            pFmo.pMbAllocMap.fill(0);
+        }
         pFmo.iMbWidth = kiMbWidth;
         pFmo.iSliceGroupCount = 1;
+        pFmo.iSliceGroupType = kpPps.uiSliceGroupMapType as i32;
         return ERR_NONE;
     }
 
@@ -406,7 +410,28 @@ mod tests {
         assert_eq!(ret, ERR_NONE);
         assert_eq!(fmo.iCountMbNum, 16);
         assert_eq!(fmo.iSliceGroupCount, 1);
+        assert_eq!(fmo.iSliceGroupType, pps.uiSliceGroupMapType as i32);
         assert!(!fmo.pMbAllocMap.is_empty());
+
+        // Subsequent slices using the same single-slice-group PPS must not look "changed"
+        // once `FmoParamUpdate` marks the FMO slot active.
+        let mut fmo2 = TagFmo::default();
+        let mut sps = SSps::default();
+        sps.iMbWidth = 4;
+        sps.iMbHeight = 4;
+        let mut active_num = 0;
+        assert_eq!(
+            FmoParamUpdate(Some(&mut fmo2), Some(&sps), Some(&pps), &mut active_num),
+            ERR_NONE
+        );
+        assert_eq!(active_num, 1);
+        assert!(fmo2.bActiveFlag);
+        assert!(!FmoParamSetsChanged(
+            Some(&fmo2),
+            16,
+            pps.uiSliceGroupMapType as i32,
+            pps.uiNumSliceGroups as i32,
+        ));
 
         for i in 0..16 {
             assert_eq!(FmoMbToSliceGroup(Some(&fmo), i), 0);

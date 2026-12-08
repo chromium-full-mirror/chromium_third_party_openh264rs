@@ -121,13 +121,7 @@ fn nodelay_row(data: &[u8]) -> (usize, (i32, i32), String, Vec<i32>, Vec<i32>) {
             return;
         }
         let sys = *info.UsrData.sys();
-        for row in info
-            .y_rows(dec)
-            .chain(info.u_rows(dec))
-            .chain(info.v_rows(dec))
-        {
-            hasher.update(row);
-        }
+        common::update_hash_from_frame(hasher, dec, info);
         *frames += 1;
         if first.0 == 0 {
             *first = (sys.iWidth, sys.iHeight);
@@ -206,13 +200,7 @@ fn decode_and_flush_pass(dec: &mut Decoder, data: &[u8]) -> (usize, i32, String)
         if info.iBufferStatus != 1 {
             return;
         }
-        for row in info
-            .y_rows(dec)
-            .chain(info.u_rows(dec))
-            .chain(info.v_rows(dec))
-        {
-            hasher.update(row);
-        }
+        common::update_hash_from_frame(&mut hasher, dec, info);
         frames += 1;
     };
 

@@ -82,7 +82,7 @@ const MB_WIDTH_LUMA: i32 = 16;
 /// `IS_INTRA(type)` — `wels_common_defs.h`, `(type) & MB_TYPE_INTRA`.
 #[inline]
 fn IS_INTRA(uiMbType: u32) -> bool {
-    (uiMbType & crate::encoder::svc_encode_mb::MB_TYPE_INTRA) != 0
+    (uiMbType & crate::common::wels_common_defs::MB_TYPE_INTRA) != 0
 }
 
 #[inline]

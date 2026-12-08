@@ -12,11 +12,8 @@
 mod common;
 
 use common::frame_gen::{fill_camera_frame, fill_seeded_noise};
+use common::valid_size;
 use openh264rs::api::codec_api::*;
-
-fn valid_size(size: i32) -> i32 {
-    size.max(16)
-}
 
 fn prepare_src_frame(
     buf: &mut Vec<u8>,

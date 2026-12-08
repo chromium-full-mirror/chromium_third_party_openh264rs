@@ -282,7 +282,6 @@ pub(super) mod lanes {
     }
 }
 
-pub mod copy;
 pub mod dct;
 pub mod deblock;
 pub mod intra_pred;

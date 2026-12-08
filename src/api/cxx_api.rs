@@ -23,7 +23,6 @@ use crate::api::types::{
     self as rust_types, CM_INIT_PARA_ERROR, CM_MALLOC_MEM_ERROR, CM_RESULT_SUCCESS,
     CM_UNKNOWN_REASON, DECODING_STATE, abi_guard, read_sanitized_decoding_param,
     read_sanitized_enc_param_base, read_sanitized_enc_param_ext, read_sanitized_source_picture,
-    sanitize_frame_bs_info_in_place,
 };
 use std::ptr;
 
@@ -322,12 +321,14 @@ impl ISVCEncoder {
     pub unsafe fn get_default_params(&mut self, param: *mut ffi::SEncParamExt) -> i32 {
         let log = self.log_ctx();
         abi_guard!("ISVCEncoder::GetDefaultParams", log, CM_UNKNOWN_REASON, {
-            let Some(param_mut) = (unsafe { param.as_mut() }) else {
+            if param.is_null() {
                 return CM_INIT_PARA_ERROR;
-            };
+            }
             let mut rust_param = rust_types::SEncParamExt::default();
             let rc = self.inner.default_params(&mut rust_param);
-            *param_mut = rust_param.into();
+            // `param` is a pure out-parameter that may arrive uninitialized from C++
+            // (and contains `bool` fields), so write directly without forming `&mut`.
+            unsafe { param.write(rust_param.into()) };
             rc
         })
     }
@@ -353,9 +354,12 @@ impl ISVCEncoder {
             }
             let rust_src = unsafe { read_sanitized_source_picture(src_pic.cast()) };
             let src_pic = unsafe { rust_src.as_source_picture() };
-            unsafe { sanitize_frame_bs_info_in_place(bs_info.cast()) };
+            // `bs_info` is a pure out-parameter and may arrive uninitialized from C++.
+            // Zeroing all bytes establishes a valid `rust_types::SFrameBSInfo`
+            // (`EVideoFrameType::videoFrameTypeInvalid == 0`) without reading uninit memory.
+            unsafe { ptr::write_bytes(bs_info, 0, 1) };
             let bs_mut = unsafe { &mut *bs_info.cast::<rust_types::SFrameBSInfo>() };
-            self.inner.encode_frame(&src_pic, bs_mut)
+            self.inner.encode_frame_prezeroed(&src_pic, bs_mut)
         })
     }
 
@@ -370,9 +374,10 @@ impl ISVCEncoder {
                 if bs_info.is_null() {
                     return CM_INIT_PARA_ERROR;
                 }
-                unsafe { sanitize_frame_bs_info_in_place(bs_info.cast()) };
+                // Pure out-parameter; zero before forming `&mut rust_types::SFrameBSInfo`.
+                unsafe { ptr::write_bytes(bs_info, 0, 1) };
                 let bs_mut = unsafe { &mut *bs_info.cast::<rust_types::SFrameBSInfo>() };
-                self.inner.encode_parameter_sets(bs_mut)
+                self.inner.encode_parameter_sets_prezeroed(bs_mut)
             }
         )
     }
@@ -511,15 +516,19 @@ impl ISVCDecoder {
                     return state;
                 }
                 let sys = &buf_info.UsrData.sSystemBuffer;
-                if let Some(stride_out) = unsafe { stride.cast::<[i32; 2]>().as_mut() } {
-                    stride_out[0] = sys.iStride[0];
-                    stride_out[1] = sys.iStride[1];
+                // `stride`, `width`, and `height` are pure out-parameters and may arrive
+                // uninitialized from C++.
+                if !stride.is_null() {
+                    unsafe {
+                        stride.write(sys.iStride[0]);
+                        stride.add(1).write(sys.iStride[1]);
+                    }
                 }
-                if let Some(w_out) = unsafe { width.as_mut() } {
-                    *w_out = sys.iWidth;
+                if !width.is_null() {
+                    unsafe { width.write(sys.iWidth) };
                 }
-                if let Some(h_out) = unsafe { height.as_mut() } {
-                    *h_out = sys.iHeight;
+                if !height.is_null() {
+                    unsafe { height.write(sys.iHeight) };
                 }
                 state
             }
@@ -565,15 +574,29 @@ impl ISVCDecoder {
                 } else {
                     Some(unsafe { std::slice::from_raw_parts(src, src_len as usize) })
                 };
-                let Some(dst_planes) = (unsafe { dst.cast::<[*mut u8; 3]>().as_mut() }) else {
+                if dst.is_null() || dst_info.is_null() {
                     return DECODING_STATE::dsInitialOptExpected.0;
-                };
-                let Some(dst_info_mut) =
-                    (unsafe { dst_info.cast::<rust_types::SBufferInfo>().as_mut() })
-                else {
+                }
+                if !self.core.has_ctx() {
                     return DECODING_STATE::dsInitialOptExpected.0;
+                }
+                // `dst` is pure out, and C++ callers may initialize only
+                // `dst_info->uiInBsTimeStamp` before calling `DecodeFrame2`. Stage into
+                // initialized locals so we never form `&mut` over uninitialized memory.
+                let mut dst_planes = [ptr::null_mut(); 3];
+                let mut info = rust_types::SBufferInfo {
+                    uiInBsTimeStamp: unsafe { ptr::addr_of!((*dst_info).uiInBsTimeStamp).read() },
+                    ..rust_types::SBufferInfo::default()
                 };
-                self.core.decode_raw(src_slice, dst_planes, dst_info_mut).0
+                let rc = self
+                    .core
+                    .decode_raw(src_slice, &mut dst_planes, &mut info)
+                    .0;
+                unsafe {
+                    dst.cast::<[*mut u8; 3]>().write(dst_planes);
+                    dst_info.cast::<rust_types::SBufferInfo>().write(info);
+                }
+                rc
             }
         )
     }
@@ -589,14 +612,19 @@ impl ISVCDecoder {
             log,
             DECODING_STATE::dsBitstreamError.0,
             {
-                let (Some(dst_planes), Some(dst_info_mut)) =
-                    (unsafe { dst.cast::<[*mut u8; 3]>().as_mut() }, unsafe {
-                        dst_info.cast::<rust_types::SBufferInfo>().as_mut()
-                    })
-                else {
+                if dst.is_null() || dst_info.is_null() {
                     return DECODING_STATE::dsErrorFree.0;
-                };
-                self.core.flush_raw(dst_planes, dst_info_mut).0
+                }
+                // Upstream `FlushFrame` treats both `dst` and `dst_info` as pure
+                // out-parameters; stage into initialized locals and write via `ptr::write`.
+                let mut dst_planes = [ptr::null_mut(); 3];
+                let mut info = rust_types::SBufferInfo::default();
+                let rc = self.core.flush_raw(&mut dst_planes, &mut info).0;
+                unsafe {
+                    dst.cast::<[*mut u8; 3]>().write(dst_planes);
+                    dst_info.cast::<rust_types::SBufferInfo>().write(info);
+                }
+                rc
             }
         )
     }
@@ -618,12 +646,19 @@ impl ISVCDecoder {
                 } else {
                     Some(unsafe { std::slice::from_raw_parts(src, src_len as usize) })
                 };
-                let Some(dst_info_mut) =
-                    (unsafe { dst_info.cast::<rust_types::SParserBsInfo>().as_mut() })
-                else {
+                if dst_info.is_null() {
                     return DECODING_STATE::dsInitialOptExpected.0;
-                };
-                self.core.decode_parser(src_slice, dst_info_mut).0
+                }
+                // Only `uiInBsTimeStamp` is read as input when parse-only decoding runs;
+                // stage into an initialized local and write back via `ptr::write`.
+                let mut info = rust_types::SParserBsInfo::default();
+                if self.core.is_parse_only() {
+                    info.uiInBsTimeStamp =
+                        unsafe { ptr::addr_of!((*dst_info).uiInBsTimeStamp).read() };
+                }
+                let rc = self.core.decode_parser(src_slice, &mut info).0;
+                unsafe { dst_info.cast::<rust_types::SParserBsInfo>().write(info) };
+                rc
             }
         )
     }
@@ -731,10 +766,11 @@ pub unsafe fn wels_destroy_decoder(p_decoder: *mut ISVCDecoder) {
 #[allow(unsafe_code)]
 pub unsafe fn wels_get_decoder_capability(p_dec_capability: *mut ffi::SDecoderCapability) -> i32 {
     abi_guard!("WelsGetDecoderCapability", None, CM_INIT_PARA_ERROR, {
-        let Some(cap_out) = (unsafe { p_dec_capability.as_mut() }) else {
+        if p_dec_capability.is_null() {
             return CM_INIT_PARA_ERROR;
-        };
-        *cap_out = Decoder::capability().into();
+        }
+        // Pure out-parameter (contains `bRedPicCap: bool`); write without forming `&mut`.
+        unsafe { p_dec_capability.write(Decoder::capability().into()) };
         CM_RESULT_SUCCESS
     })
 }
@@ -745,8 +781,8 @@ pub fn wels_get_codec_version() -> ffi::OpenH264Version {
 
 #[allow(unsafe_code)]
 pub unsafe fn wels_get_codec_version_ex(p_version: *mut ffi::OpenH264Version) {
-    if let Some(ver_out) = unsafe { p_version.as_mut() } {
-        *ver_out = crate::api::version::G_ST_CODEC_VERSION.into();
+    if !p_version.is_null() {
+        unsafe { p_version.write(crate::api::version::G_ST_CODEC_VERSION.into()) };
     }
 }
 

@@ -12,6 +12,7 @@
 mod common;
 
 use common::frame_gen::{fill_camera_frame, xorshift32};
+use common::valid_size;
 use openh264rs::api::codec_api::*;
 
 #[derive(Clone, Copy)]
@@ -56,10 +57,6 @@ const K_FILE_PARAM_ARRAY: [LtrTestParam; 3] = [
         loss_sequence: b"000000000000001010111010101011101010101001101010100000010101110011010101",
     },
 ];
-
-fn valid_size(size: i32) -> i32 {
-    if size > 16 { size } else { 16 }
-}
 
 fn prepare_param_default(
     encoder: &Encoder,

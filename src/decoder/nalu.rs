@@ -102,9 +102,7 @@ pub const NUM_REF_IDX_L1_DEFAULT_ACTIVE_OFFSET: u32 = 1;
 pub const PIC_INIT_QP_OFFSET: i32 = 26;
 pub const PIC_INIT_QS_OFFSET: i32 = 26;
 
-pub const dsBitstreamError: i32 = 0x04;
-pub const dsNoParamSets: i32 = 0x10;
-pub const dsOutOfMemory: i32 = 0x4000;
+pub use crate::decoder::error_code::{dsBitstreamError, dsNoParamSets, dsOutOfMemory};
 
 // Re-exported so the parser and `WriteBackActiveParameters` agree on the bits
 // (`decoder_context.h`: PPS = 1, SPS = 2, SUBSETSPS = 4).

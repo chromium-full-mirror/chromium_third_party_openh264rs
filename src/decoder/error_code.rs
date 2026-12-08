@@ -32,6 +32,19 @@
 //! comparisons (`==` / `!=`) never collide across independently numbered constants.
 
 #![forbid(unsafe_code)]
+#![allow(non_upper_case_globals)]
+
+use crate::api::types::DECODING_STATE;
+
+// Decoding status bitmasks (`codec_def.h`), derived directly from `DECODING_STATE`.
+pub const dsErrorFree: i32 = DECODING_STATE::dsErrorFree.0;
+pub const dsFramePending: i32 = DECODING_STATE::dsFramePending.0;
+pub const dsRefLost: i32 = DECODING_STATE::dsRefLost.0;
+pub const dsBitstreamError: i32 = DECODING_STATE::dsBitstreamError.0;
+pub const dsNoParamSets: i32 = DECODING_STATE::dsNoParamSets.0;
+pub const dsDataErrorConcealed: i32 = DECODING_STATE::dsDataErrorConcealed.0;
+pub const dsRefListNullPtrs: i32 = DECODING_STATE::dsRefListNullPtrs.0;
+pub const dsOutOfMemory: i32 = DECODING_STATE::dsOutOfMemory.0;
 
 pub const ERR_NONE: i32 = 0;
 pub const ERR_INVALID_PARAMETERS: i32 = 1;

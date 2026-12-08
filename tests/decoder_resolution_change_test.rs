@@ -35,13 +35,7 @@ const CPP_BUFS: &[i32] = &[0, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0];
 fn hash_frame(dec: &Decoder, info: &SBufferInfo) -> (i32, i32, String) {
     let sys = info.UsrData.sys();
     let mut hasher = Sha1Hasher::new();
-    for row in info
-        .y_rows(dec)
-        .chain(info.u_rows(dec))
-        .chain(info.v_rows(dec))
-    {
-        hasher.update(row);
-    }
+    common::update_hash_from_frame(&mut hasher, dec, info);
     (sys.iWidth, sys.iHeight, hasher.digest())
 }
 

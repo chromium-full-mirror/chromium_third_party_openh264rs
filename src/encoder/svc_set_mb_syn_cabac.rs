@@ -45,21 +45,12 @@ pub use crate::encoder::encoder_context::SMVUnitXY;
 pub const LEFT_MB_POS: u8 = 0x01;
 pub const TOP_MB_POS: u8 = 0x02;
 
-pub const MB_TYPE_INTRA4x4: u32 = 0x00000001;
-pub const MB_TYPE_INTRA16x16: u32 = 0x00000002;
-pub const MB_TYPE_INTRA8x8: u32 = 0x00000004;
-pub const MB_TYPE_16x16: u32 = 0x00000008;
-pub const MB_TYPE_16x8: u32 = 0x00000010;
-pub const MB_TYPE_8x16: u32 = 0x00000020;
-pub const MB_TYPE_8x8: u32 = 0x00000040;
-pub const MB_TYPE_8x8_REF0: u32 = 0x00000080;
-pub const MB_TYPE_SKIP: u32 = 0x00000100;
-pub const MB_TYPE_INTRA_PCM: u32 = 0x00000200;
+use crate::common::wels_common_defs::{
+    MB_TYPE_8x8, MB_TYPE_8x8_REF0, MB_TYPE_8x16, MB_TYPE_16x8, MB_TYPE_16x16, MB_TYPE_INTRA,
+    MB_TYPE_INTRA4x4, MB_TYPE_INTRA16x16, MB_TYPE_SKIP,
+};
 
 pub const SUB_MB_TYPE_8x8: u32 = 0x00000001;
-
-pub const MB_TYPE_INTRA: u32 =
-    MB_TYPE_INTRA4x4 | MB_TYPE_INTRA16x16 | MB_TYPE_INTRA8x8 | MB_TYPE_INTRA_PCM;
 
 #[inline(always)]
 pub fn IS_INTRA(mb_type: u32) -> bool {
@@ -1110,7 +1101,7 @@ pub fn WelsSpatialWriteMbSynCabac(
     let pCurDqLayer = current_layer_expect(pEncCtx);
 
     let Some(pPps) = layer_pps_ref(pEncCtx, pCurDqLayer) else {
-        return crate::encoder::wels_encoder_ext::ENC_RETURN_UNEXPECTED;
+        return crate::encoder::error_code::ENC_RETURN_UNEXPECTED;
     };
     let uiChromaQpIndexOffset = pPps.uiChromaQpIndexOffset;
     let mut iRet = 0;

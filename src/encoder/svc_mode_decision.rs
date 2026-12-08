@@ -35,7 +35,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::common::mc::{mc_chroma, mc_luma};
+use crate::common::mc::mc_chroma;
 use crate::encoder::encode_mb_aux::copy_block_to_cursor;
 pub use crate::encoder::encoder_context::EWelsSliceType;
 pub use crate::encoder::encoder_context::SMVComponentUnit;
@@ -58,10 +58,10 @@ use crate::encoder::svc_encode_slice::{
 };
 pub use crate::encoder::svc_motion_estimate::SWelsME;
 use crate::encoder::svc_set_mb_syn_cavlc::IS_INTRA16x16;
-use crate::encoder::vlc_encoder::BsSizeUE;
 pub use crate::encoder::wels_func_ptr_def::SWelsFuncPtrList;
 pub use crate::encoder::wels_preprocess::EStaticBlockIdc;
 pub use crate::encoder::wels_preprocess::SVAAFrameInfoExt;
+use crate::safe::bits::size_ue;
 use crate::safe::mvd_cost::MvdCostCursor;
 use crate::safe::plane::{PlaneCursor, PlaneCursorMut};
 
@@ -146,20 +146,10 @@ pub const TOPLEFT_MB_POS: u8 = 0x08;
 
 // Macroblock Types
 pub type Mb_Type = u32;
-pub const MB_TYPE_INTRA4x4: Mb_Type = 0x00000001;
-pub const MB_TYPE_INTRA16x16: Mb_Type = 0x00000002;
-pub const MB_TYPE_INTRA8x8: Mb_Type = 0x00000004;
-pub const MB_TYPE_16x16: Mb_Type = 0x00000008;
-pub const MB_TYPE_16x8: Mb_Type = 0x00000010;
-pub const MB_TYPE_8x16: Mb_Type = 0x00000020;
-pub const MB_TYPE_8x8: Mb_Type = 0x00000040;
-pub const MB_TYPE_SKIP: Mb_Type = 0x00000100;
-pub const MB_TYPE_INTRA_PCM: Mb_Type = 0x00000200;
-pub const MB_TYPE_INTRA_BL: Mb_Type = 0x00000400;
-pub const MB_TYPE_BACKGROUND: Mb_Type = 0x00010000;
-
-pub const MB_TYPE_INTRA: Mb_Type =
-    MB_TYPE_INTRA4x4 | MB_TYPE_INTRA16x16 | MB_TYPE_INTRA8x8 | MB_TYPE_INTRA_PCM;
+pub use crate::common::wels_common_defs::{
+    MB_TYPE_8x8, MB_TYPE_8x16, MB_TYPE_16x8, MB_TYPE_16x16, MB_TYPE_BACKGROUND, MB_TYPE_INTRA,
+    MB_TYPE_INTRA_BL, MB_TYPE_INTRA16x16, MB_TYPE_SKIP,
+};
 
 // Sub-MB Types
 pub const SUB_MB_TYPE_8x8: u8 = 0x01;
@@ -359,10 +349,10 @@ pub fn WelsMdInterSecondaryModesEnc<'a>(
         WelsMdInterMbRefinement(pEncCtx, pWelsMd, pCurMb, &mut pSlice.sMbCacheInfo, &enc_mbc);
 
         //step 7: invoke encoding
-        WelsMdInterEncode(pEncCtx, pSlice, pCurMb, &enc_mbc, &mut bands.rec);
+        WelsMdInterEncode(pEncCtx, pSlice, pCurMb, &enc_mbc);
 
         //step 8: double check Pskip
-        WelsMdInterDoubleCheckPskip(pCurMb, &mut pSlice.sMbCacheInfo);
+        WelsMdInterDoubleCheckPskip(pCurMb, &mut pSlice.sMbCacheInfo, &mut bands.rec);
     }
 }
 
@@ -429,17 +419,17 @@ fn VaaBackgroundMbDataUpdate(sc: &MdSliceCtx<'_>, enc: &mut EncPicBand<'_>, pCur
     let (lx, ly) = (((pCurMb.iMbX as isize) << 4), ((pCurMb.iMbY as isize) << 4));
     let (cx, cy) = (((pCurMb.iMbX as isize) << 3), ((pCurMb.iMbY as isize) << 3));
 
-    kernels::copy::copy_16x16(
-        &mut cur_planes[0].cursor_mut(lx, ly),
+    crate::common::copy_mb::copy_16x16(
         &ref_pic.plane(0).cursor(lx, ly),
+        &mut cur_planes[0].cursor_mut(lx, ly),
     );
-    kernels::copy::copy_8x8(
-        &mut cur_planes[1].cursor_mut(cx, cy),
+    crate::common::copy_mb::copy_8x8(
         &ref_pic.plane(1).cursor(cx, cy),
+        &mut cur_planes[1].cursor_mut(cx, cy),
     );
-    kernels::copy::copy_8x8(
-        &mut cur_planes[2].cursor_mut(cx, cy),
+    crate::common::copy_mb::copy_8x8(
         &ref_pic.plane(2).cursor(cx, cy),
+        &mut cur_planes[2].cursor_mut(cx, cy),
     );
 }
 
@@ -490,9 +480,9 @@ pub fn WelsMdBackgroundMbEnc(
             g_kuiChromaQpTable[CLIP3_QP_0_51(pCurMb.uiLumaQp as i32 + sc.chroma_qp_offset)];
 
         let (mut cRecY, mut cRecCb, mut cRecCr) = bands.rec.mb_cursors_mut(mb_x, mb_y);
-        kernels::copy::copy_16x16(&mut cRecY, &mbc.ref_y);
-        kernels::copy::copy_8x8(&mut cRecCb, &mbc.ref_cb);
-        kernels::copy::copy_8x8(&mut cRecCr, &mbc.ref_cr);
+        crate::common::copy_mb::copy_16x16(&mbc.ref_y, &mut cRecY);
+        crate::common::copy_mb::copy_8x8(&mbc.ref_cb, &mut cRecCb);
+        crate::common::copy_mb::copy_8x8(&mbc.ref_cr, &mut cRecCr);
         pCurMb.iNonZeroCount = [0; MB_LUMA_CHROMA_BLOCK4x4_NUM];
         VaaBackgroundMbDataUpdate(sc, &mut bands.enc, pCurMb);
         return;
@@ -512,17 +502,17 @@ pub fn WelsMdBackgroundMbEnc(
             let kiOff = mem_pred_luma_off(pMbCache.uiMemPredLumaHalf);
             let mut cDstLuma =
                 PlaneCursorMut::new(&mut pMbCache.sMemPredMb[kiOff..kiOff + 256], 0, 16);
-            mc_luma(&mbc.ref_y, &mut cDstLuma, 0, 0, 16, 16);
+            crate::common::copy_mb::copy_16x16(&mbc.ref_y, &mut cDstLuma);
         }
         {
             let kiOff = mem_pred_chroma_off(pMbCache.uiMemPredLumaHalf);
             let mut cDstCb = PlaneCursorMut::new(&mut pMbCache.sMemPredMb[kiOff..kiOff + 64], 0, 8);
-            mc_chroma(&mbc.ref_cb, &mut cDstCb, 0, 0, 8, 8);
+            crate::common::copy_mb::copy_8x8(&mbc.ref_cb, &mut cDstCb);
         }
         {
             let kiOff = mem_pred_chroma_off(pMbCache.uiMemPredLumaHalf) + 64;
             let mut cDstCr = PlaneCursorMut::new(&mut pMbCache.sMemPredMb[kiOff..kiOff + 64], 0, 8);
-            mc_chroma(&mbc.ref_cr, &mut cDstCr, 0, 0, 8, 8);
+            crate::common::copy_mb::copy_8x8(&mbc.ref_cr, &mut cDstCr);
         }
     }
     let cRefLuma = pWelsMd.mbc().ref_y;
@@ -554,15 +544,6 @@ pub fn WelsMdBackgroundMbEnc(
 
     WelsInterMbEncode(pEncCtx, pSlice, pCurMb, &enc_mbc.y);
     WelsPMbChromaEncode(pEncCtx, &mut *pSlice, pCurMb, &enc_mbc.cb, &enc_mbc.cr);
-
-    let (mut cRecY, mut cRecCb, mut cRecCr) = bands.rec.mb_cursors_mut(mb_x, mb_y);
-    let pMbCache = &pSlice.sMbCacheInfo;
-    let kiLumaOff = mem_pred_luma_off(pMbCache.uiMemPredLumaHalf);
-    let kiChromaOff = mem_pred_chroma_off(pMbCache.uiMemPredLumaHalf);
-    let src = &pMbCache.sMemPredMb;
-    copy_block_to_cursor::<16, 16>(&src[kiLumaOff..kiLumaOff + 256], &mut cRecY);
-    copy_block_to_cursor::<8, 8>(&src[kiChromaOff..kiChromaOff + 64], &mut cRecCb);
-    copy_block_to_cursor::<8, 8>(&src[kiChromaOff + 64..kiChromaOff + 128], &mut cRecCr);
 }
 
 // ============================================================================
@@ -990,7 +971,7 @@ pub fn WelsMdI16x16(
                 cEncLuma,
             );
             let mode_val = g_kiMapModeI16x16[iCurMode as usize] as u32;
-            iCurCost += iLambda * (BsSizeUE(mode_val) as i32);
+            iCurCost += iLambda * (size_ue(mode_val) as i32);
             if iCurCost < iBestCost {
                 iBestMode = iCurMode as u8;
                 iBestCost = iCurCost;
@@ -1034,7 +1015,7 @@ pub fn WelsMdI16x16(
             cEncLuma,
         );
         let mode_val = g_kiMapModeI16x16[iCurMode as usize] as u32;
-        iCurCost += iLambda * (BsSizeUE(mode_val) as i32);
+        iCurCost += iLambda * (size_ue(mode_val) as i32);
         if iCurCost < iBestCost {
             iBestMode = iCurMode;
             iBestCost = iCurCost;
@@ -1797,21 +1778,13 @@ pub fn SvcMdSCDMbEnc(
         (pFunc.pfUpdateMbMv)(&mut pCurMb.sMv, sMvp);
         pCurMb.uiMbType = MB_TYPE_SKIP;
         let (mut cRecLuma, mut cRecCb, mut cRecCr) = bands.rec.mb_cursors_mut(mb_x, mb_y);
-        kernels::copy::copy_16x16(&mut cRecLuma, &cRefLuma);
+        crate::common::copy_mb::copy_16x16(&cRefLuma, &mut cRecLuma);
         if ((sMvp.iMvX | sMvp.iMvY) & 0x07) == 0 {
-            kernels::copy::copy_8x8(&mut cRecCb, &cRefCb);
-            kernels::copy::copy_8x8(&mut cRecCr, &cRefCr);
+            crate::common::copy_mb::copy_8x8(&cRefCb, &mut cRecCb);
+            crate::common::copy_mb::copy_8x8(&cRefCr, &mut cRecCr);
         } else {
-            {
-                let mut cDstCb = PlaneCursorMut::new(&mut pMbCache.sSkipMb[256..320], 0, 8);
-                mc_chroma(&cRefCb, &mut cDstCb, sMvp.iMvX, sMvp.iMvY, 8, 8);
-            }
-            {
-                let mut cDstCr = PlaneCursorMut::new(&mut pMbCache.sSkipMb[320..384], 0, 8);
-                mc_chroma(&cRefCr, &mut cDstCr, sMvp.iMvX, sMvp.iMvY, 8, 8);
-            }
-            copy_block_to_cursor::<8, 8>(&pMbCache.sSkipMb[256..320], &mut cRecCb);
-            copy_block_to_cursor::<8, 8>(&pMbCache.sSkipMb[320..384], &mut cRecCr);
+            mc_chroma(&cRefCb, &mut cRecCb, sMvp.iMvX, sMvp.iMvY, 8, 8);
+            mc_chroma(&cRefCr, &mut cRecCr, sMvp.iMvX, sMvp.iMvY, 8, 8);
         }
         pCurMb.iNonZeroCount = [0; MB_LUMA_CHROMA_BLOCK4x4_NUM];
         WelsMdInterUpdatePskip(sc.chroma_qp_offset, &mut *pSlice, pCurMb);
@@ -1822,7 +1795,7 @@ pub fn SvcMdSCDMbEnc(
     {
         let mut cDst =
             PlaneCursorMut::new(&mut pMbCache.sMemPredMb[luma_off..luma_off + 256], 0, 16);
-        mc_luma(&cRefLuma, &mut cDst, 0, 0, 16, 16);
+        crate::common::copy_mb::copy_16x16(&cRefLuma, &mut cDst);
     }
     for (cRef, extra) in [(&cRefCb, 0usize), (&cRefCr, 64)] {
         let o = chroma_off + extra;
@@ -1857,26 +1830,6 @@ pub fn SvcMdSCDMbEnc(
 
     WelsInterMbEncode(pEncCtx, pSlice, pCurMb, &enc_mbc.y);
     WelsPMbChromaEncode(pEncCtx, &mut *pSlice, pCurMb, &enc_mbc.cb, &enc_mbc.cr);
-
-    let pMbCache = &pSlice.sMbCacheInfo;
-    let luma_off = mem_pred_luma_off(pMbCache.uiMemPredLumaHalf);
-    let chroma_off = mem_pred_chroma_off(pMbCache.uiMemPredLumaHalf);
-    let (mut cRecY, mut cRecCb, mut cRecCr) = bands
-        .rec
-        .mb_cursors_mut(pMbCache.SPicData.iMbX, pMbCache.SPicData.iMbY);
-    (pFunc.pfCopy16x16Aligned)(
-        &mut cRecY,
-        &PlaneCursor::new(&pMbCache.sMemPredMb, luma_off, 16),
-    );
-    let copy8 = pFunc.pfCopy8x8Aligned;
-    copy8(
-        &mut cRecCb,
-        &PlaneCursor::new(&pMbCache.sMemPredMb, chroma_off, 8),
-    );
-    copy8(
-        &mut cRecCr,
-        &PlaneCursor::new(&pMbCache.sMemPredMb, chroma_off + 64, 8),
-    );
 }
 
 pub fn MdInterSCDPskipProcess(
@@ -2457,7 +2410,7 @@ mod tests {
         // Every neighbour sample is 128 and every source sample is 138, so V, H and
         // DC all predict 128 and all score SAD = 256 * 10 = 2560. The tie is broken
         // by the first candidate, g_kiIntra16AvaliMode[7][0] = I16_PRED_V, whose
-        // mode-signalling cost is iLambda * BsSizeUE(g_kiMapModeI16x16[V]=0) = 10.
+        // mode-signalling cost is iLambda * size_ue(g_kiMapModeI16x16[V]=0) = 10.
         assert_eq!(mb_cache.uiLumaI16x16Mode, I16_PRED_V as u8);
         assert_eq!(cost, 2560 + iLambda);
 

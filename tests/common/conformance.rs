@@ -321,3 +321,44 @@ pub fn decode_access_units_no_delay(
         state_union,
     }
 }
+
+/// Bitstream feed granularity for conformance assertions.
+#[derive(Copy, Clone, Debug)]
+pub enum FeedMode {
+    PerNal,
+    PerAu,
+    NoDelay,
+}
+
+/// Decodes `data` in `mode` and asserts error-free state, exact frame count, and SHA-1.
+pub fn assert_stream_in_mode(file: &str, frames: usize, sha1: &str, data: &[u8], mode: FeedMode) {
+    let aus = split_access_units(data);
+    assert_eq!(
+        aus.len(),
+        frames,
+        "{file}: access-unit splitter produced {} units, expected {frames} frames",
+        aus.len()
+    );
+
+    let run = match mode {
+        FeedMode::PerNal => decode_bytes_per_nal(data, file, false),
+        FeedMode::PerAu => decode_access_units(&aus, file, false),
+        FeedMode::NoDelay => decode_access_units_no_delay(&aus, file, false),
+    };
+
+    assert_eq!(
+        run.state_union,
+        DECODING_STATE::dsErrorFree,
+        "{file} ({mode:?}): expected dsErrorFree on every call, got {:?}",
+        run.state_union
+    );
+    assert_eq!(
+        run.frames, frames,
+        "{file} ({mode:?}): decoded frame count mismatch"
+    );
+    assert_eq!(
+        run.sha1, sha1,
+        "{file} ({mode:?}): SHA-1 mismatch ({} frames decoded)",
+        run.frames
+    );
+}

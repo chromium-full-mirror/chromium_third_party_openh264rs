@@ -50,13 +50,8 @@ pub const LIST_0: usize = 0;
 pub const LIST_1: usize = 1;
 pub const LIST_A: usize = 2;
 
-// Error Codes matching `codec/decoder/core/inc/error_code.h`
+// Error Codes & Decoding Status Flags
 use crate::decoder::error_code::*;
-
-// Decoding status flags (bitwise error code flags)
-pub const dsNoParamSets: i32 = 0x10;
-pub const dsDataErrorConcealed: i32 = 0x20;
-pub const dsOutOfMemory: i32 = 0x4000;
 
 // Log levels — the bit mask at `codec_app_def.h:323-331`.
 pub use crate::common::wels_trace::{WELS_LOG_ERROR, WELS_LOG_INFO, WELS_LOG_WARNING, WelsLog};
@@ -1006,7 +1001,7 @@ pub fn WelsFillFrameNumGaps(
             pGap.pRefPic = [[None; MAX_DPB_COUNT]; LIST_A];
             pGap.pMbType
                 .as_mut_slice()
-                .fill(crate::decoder::mv_pred::MB_TYPE_INTRA16x16);
+                .fill(crate::common::wels_common_defs::MB_TYPE_INTRA16x16);
             pGap.expand_as_reference();
         }
         if AddShortTermToList(pCtx, false, Some(gap_slot)) != ERR_NONE {
@@ -2207,7 +2202,7 @@ mod tests {
                 .pMbType
                 .as_slice()
                 .iter()
-                .all(|&t| t == crate::decoder::mv_pred::MB_TYPE_INTRA16x16)
+                .all(|&t| t == crate::common::wels_common_defs::MB_TYPE_INTRA16x16)
         );
     }
 

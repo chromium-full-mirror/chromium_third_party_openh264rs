@@ -17,7 +17,6 @@
 
 #![deny(unsafe_code)]
 
-pub mod copy;
 pub mod dct;
 pub mod deblock;
 pub mod intra_pred;
@@ -68,6 +67,21 @@ mod lanes {
     pub(super) fn ld4(r: &[u8]) -> uint8x8_t {
         let w = u32::from_ne_bytes(*r.first_chunk::<4>().expect("4 bytes"));
         vcreate_u8(w as u64)
+    }
+
+    /// Packs two 4-byte rows into one 8-lane vector (`a` in lanes `0..4`, `b` in `4..8`)
+    /// directly via scalar word loads without a stack staging array.
+    #[target_feature(enable = "neon")]
+    #[inline]
+    pub(super) fn pair4_arr(a: [u8; 4], b: [u8; 4]) -> uint8x8_t {
+        let lo = u32::from_ne_bytes(a) as u64;
+        let hi = u32::from_ne_bytes(b) as u64;
+        let word = if cfg!(target_endian = "big") {
+            (lo << 32) | hi
+        } else {
+            lo | (hi << 32)
+        };
+        vcreate_u8(word)
     }
 
     /// `ld1 {v.8h}` — eight `u16` lanes.

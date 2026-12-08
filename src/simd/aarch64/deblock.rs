@@ -227,9 +227,7 @@ fn ld8_dup(r: &[u8; 8]) -> uint8x16_t {
 #[inline]
 #[target_feature(enable = "neon")]
 fn pack_row_pair_4(a: [u8; 4], b: [u8; 4]) -> uint8x8_t {
-    let lo = u32::from_ne_bytes(a) as u64;
-    let hi = u32::from_ne_bytes(b) as u64;
-    vcreate_u8(lo | (hi << 32))
+    super::lanes::pair4_arr(a, b)
 }
 
 /// An 8x8 byte transpose, its own inverse: after the three `trn` stages, lane `i`

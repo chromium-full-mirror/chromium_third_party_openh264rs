@@ -380,6 +380,8 @@ pub struct TagSlice {
     // slice_data
     pub iMbSkipRun: i32,
     pub iTotalMbInCurSlice: i32,
+    /// MB count within this slice where fused reconstruction first failed, or `-1` if none.
+    pub iReconFailMbCount: i32,
 
     // misc use
     pub bSliceHeaderExtFlag: bool,
@@ -400,6 +402,7 @@ impl Default for TagSlice {
             iLastMbQp: 0,
             iMbSkipRun: 0,
             iTotalMbInCurSlice: 0,
+            iReconFailMbCount: -1,
             bSliceHeaderExtFlag: false,
             eSliceType: 0,
             uiPadding: [0; 2],

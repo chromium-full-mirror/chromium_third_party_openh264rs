@@ -758,7 +758,7 @@ impl Default for SSliceArgument {
             uiSliceMode: SliceModeEnum::SM_SINGLE_SLICE,
             uiSliceNum: 0,
             uiSliceMbNum: [0; MAX_SLICES_NUM_TMP],
-            uiSliceSizeConstraint: 0,
+            uiSliceSizeConstraint: 1500,
         }
     }
 }
@@ -797,20 +797,22 @@ impl Default for SSpatialLayerConfig {
         Self {
             iVideoWidth: 0,
             iVideoHeight: 0,
-            fFrameRate: 0.0,
+            // Matches `SWelsSvcCodingParam::FillDefault` (`MAX_FRAME_RATE`, `SVC_QUALITY_BASE_QP`,
+            // and `*_UNDEF` VUI defaults in `codec_app_def.h` / `param_svc.h`).
+            fFrameRate: 60.0,
             iSpatialBitrate: 0,
-            iMaxSpatialBitrate: 0,
+            iMaxSpatialBitrate: UNSPECIFIED_BIT_RATE,
             uiProfileIdc: EProfileIdc::PRO_UNKNOWN,
             uiLevelIdc: ELevelIdc::LEVEL_UNKNOWN,
-            iDLayerQp: 0,
+            iDLayerQp: 26,
             sSliceArgument: SSliceArgument::default(),
             bVideoSignalTypePresent: false,
-            uiVideoFormat: 0,
+            uiVideoFormat: EVideoFormatSPS::VF_UNDEF as u8,
             bFullRange: false,
             bColorDescriptionPresent: false,
-            uiColorPrimaries: 0,
-            uiTransferCharacteristics: 0,
-            uiColorMatrix: 0,
+            uiColorPrimaries: EColorPrimaries::CP_UNDEF as u8,
+            uiTransferCharacteristics: ETransferCharacteristics::TRC_UNDEF as u8,
+            uiColorMatrix: EColorMatrix::CM_UNDEF as u8,
             bAspectRatioPresent: false,
             eAspectRatio: ESampleAspectRatio::ASP_UNSPECIFIED,
             sAspectRatioExtWidth: 0,
@@ -889,35 +891,37 @@ pub struct SEncParamExt {
 
 impl Default for SEncParamExt {
     fn default() -> Self {
+        // Canonical defaults matching upstream `SWelsSvcCodingParam::FillDefault(SEncParamExt&)`
+        // (`codec/encoder/core/inc/param_svc.h`).
         Self {
             iUsageType: EUsageType::CAMERA_VIDEO_REAL_TIME,
             iPicWidth: 0,
             iPicHeight: 0,
-            iTargetBitrate: 0,
+            iTargetBitrate: UNSPECIFIED_BIT_RATE,
             iRCMode: RC_MODES::RC_QUALITY_MODE,
-            fMaxFrameRate: 0.0,
+            fMaxFrameRate: 60.0,
             iTemporalLayerNum: 1,
             iSpatialLayerNum: 1,
             sSpatialLayers: [SSpatialLayerConfig::default(); MAX_SPATIAL_LAYER_NUM],
             iComplexityMode: ECOMPLEXITY_MODE::LOW_COMPLEXITY,
             uiIntraPeriod: 0,
-            iNumRefFrame: 1,
+            iNumRefFrame: AUTO_REF_PIC_COUNT,
             eSpsPpsIdStrategy: EParameterSetStrategy::INCREASING_ID,
             bPrefixNalAddingCtrl: false,
             bEnableSSEI: false,
             bSimulcastAVC: false,
             iPaddingFlag: 0,
             iEntropyCodingModeFlag: 0,
-            bEnableFrameSkip: false,
+            bEnableFrameSkip: true,
             iMaxBitrate: UNSPECIFIED_BIT_RATE,
             iMaxQp: 51,
             iMinQp: 0,
             uiMaxNalSize: 0,
             bEnableLongTermReference: false,
             iLTRRefNum: 0,
-            iLtrMarkPeriod: 0,
+            iLtrMarkPeriod: 30,
             iMultipleThreadIdc: 1,
-            bUseLoadBalancing: false,
+            bUseLoadBalancing: true,
             iLoopFilterDisableIdc: 0,
             iLoopFilterAlphaC0Offset: 0,
             iLoopFilterBetaOffset: 0,
@@ -927,8 +931,8 @@ impl Default for SEncParamExt {
             bEnableFrameCroppingFlag: true,
             bEnableSceneChangeDetect: true,
             bIsLosslessLink: false,
-            bFixRCOverShoot: false,
-            iIdrBitrateRatio: 0,
+            bFixRCOverShoot: true,
+            iIdrBitrateRatio: 400,
             bPsnrY: false,
             bPsnrU: false,
             bPsnrV: false,
@@ -1752,20 +1756,6 @@ pub(crate) unsafe fn read_sanitized_source_picture(p: *const SSourcePicture) -> 
         sanitize_bool_at(ptr::addr_of_mut!((*ptr).bPsnrU));
         sanitize_bool_at(ptr::addr_of_mut!((*ptr).bPsnrV));
         buf.assume_init()
-    }
-}
-
-#[cfg(feature = "cxx-api")]
-#[allow(unsafe_code)]
-pub(crate) unsafe fn sanitize_frame_bs_info_in_place(p: *mut SFrameBSInfo) {
-    unsafe {
-        let ft = ptr::addr_of_mut!((*p).eFrameType).cast::<i32>();
-        ft.write(EVideoFrameType::from_raw(ft.read()) as i32);
-        let layers = ptr::addr_of_mut!((*p).sLayerInfo).cast::<SLayerBSInfo>();
-        for i in 0..MAX_LAYER_NUM_OF_FRAME {
-            let lft = ptr::addr_of_mut!((*layers.add(i)).eFrameType).cast::<i32>();
-            lft.write(EVideoFrameType::from_raw(lft.read()) as i32);
-        }
     }
 }
 

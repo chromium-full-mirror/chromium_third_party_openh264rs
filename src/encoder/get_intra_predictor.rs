@@ -40,7 +40,13 @@
 #![deny(unsafe_code)]
 #![forbid(unsafe_code)]
 
-use crate::common::intra_pred_common::{i16x16_luma_pred_h, i16x16_luma_pred_v};
+use crate::common::intra_pred_common::{
+    Packed, chroma_dc_left_means, chroma_dc_rows, chroma_dc_top_row_from_top, chroma_plane_coeffs,
+    chroma_plane_fill_scalar, fill_chroma_dc_rows, fill_rows, i4x4_dc_left_mean, i4x4_dc_mean,
+    i4x4_dc_top_mean, i4x4_ddl_from_top, i4x4_ddr, i4x4_hd, i4x4_hu, i4x4_vl_from_top, i4x4_vr,
+    i16x16_dc_mean_both, i16x16_dc_mean_left, i16x16_dc_mean_top, i16x16_luma_pred_h,
+    i16x16_luma_pred_v, i16x16_plane_coeffs, i16x16_plane_fill_scalar, pred_h,
+};
 use crate::encoder::svc_base_layer_md::{
     I4_PRED_DC, I4_PRED_DC_128, I4_PRED_DC_L, I4_PRED_DC_T, I4_PRED_DDL, I4_PRED_DDR, I4_PRED_H,
     I4_PRED_HD, I4_PRED_HU, I4_PRED_V, I4_PRED_VL, I4_PRED_VR,
@@ -52,8 +58,6 @@ use crate::common::cpu_core::WELS_CPU_SSE2;
 /// The kernel set the dispatch sites below call: `simd::x86_64` or `simd::aarch64` by
 /// default, `simd::scalar` under `--features scalar` or on a target with neither.
 use crate::simd::kernels;
-
-use crate::common::macros::WelsClip1;
 
 // ============================================================================
 // Safe kernels
@@ -88,11 +92,7 @@ use crate::common::macros::WelsClip1;
 /// alone, so it cannot read to the left.
 #[inline(always)]
 pub fn i4x4_luma_pred_v(pred: &mut [u8; 16], top: &[u8; 4]) {
-    for y in 0..4 {
-        if let Some(row) = pred[y * 4..].first_chunk_mut::<4>() {
-            *row = *top;
-        }
-    }
+    fill_rows(&mut Packed::<4>(pred), 4, top);
 }
 
 /// C++: `WelsI4x4LumaPredH_c`, `:87`.
@@ -101,44 +101,27 @@ pub fn i4x4_luma_pred_v(pred: &mut [u8; 16], top: &[u8; 4]) {
 /// `REACH_I4X4_LEFT`, nothing above.
 #[inline(always)]
 pub fn i4x4_luma_pred_h(pred: &mut [u8; 16], reference: &impl RefSamples) {
-    for y in 0..4 {
-        let v = reference.at(-1, y as isize);
-        if let Some(row) = pred[y * 4..].first_chunk_mut::<4>() {
-            row.fill(v);
-        }
-    }
+    pred_h::<4, _, _>(reference, &mut Packed::<4>(pred), 4);
 }
 
 /// C++: `WelsI4x4LumaPredDc_c`, `:106`. Mean of the four left and four top
 /// samples; reach `REACH_I4X4_DC`.
 #[inline(always)]
 pub fn i4x4_luma_pred_dc(pred: &mut [u8; 16], reference: &impl RefSamples) {
-    let mut sum: i32 = 4;
-    for y in 0..4 {
-        sum += reference.at(-1, y) as i32;
-    }
-    for v in reference.row_n::<4>(-1, 0) {
-        sum += v as i32;
-    }
-    pred.fill((sum >> 3) as u8);
+    pred.fill(i4x4_dc_mean(reference));
 }
 
 /// C++: `WelsI4x4LumaPredDcLeft_c`, `:114`. Mean of the four left samples only;
 /// reach `REACH_I4X4_LEFT`.
 #[inline(always)]
 pub fn i4x4_luma_pred_dc_left(pred: &mut [u8; 16], reference: &impl RefSamples) {
-    let mut sum: i32 = 2;
-    for y in 0..4 {
-        sum += reference.at(-1, y) as i32;
-    }
-    pred.fill((sum >> 2) as u8);
+    pred.fill(i4x4_dc_left_mean(reference));
 }
 
 /// C++: `WelsI4x4LumaPredDcTop_c`, `:121`. Mean of the four top samples only.
 #[inline(always)]
 pub fn i4x4_luma_pred_dc_top(pred: &mut [u8; 16], top: &[u8; 4]) {
-    let sum: i32 = 2 + top.iter().map(|&v| v as i32).sum::<i32>();
-    pred.fill((sum >> 2) as u8);
+    pred.fill(i4x4_dc_top_mean(top));
 }
 
 /// C++: `WelsI4x4LumaPredDcNA_c`, `:127`. Neither neighbour exists; the block
@@ -154,214 +137,42 @@ pub fn i4x4_luma_pred_dc_na(pred: &mut [u8; 16]) {
 /// is the reach that makes this mode conditional on the top-right neighbour.
 #[inline(always)]
 pub fn i4x4_luma_pred_ddl(pred: &mut [u8; 16], top: &[u8; 8]) {
-    let t = |i: usize| top[i] as i32;
-    let ddl0 = ((2 + t(0) + t(2) + (t(1) << 1)) >> 2) as u8;
-    let ddl1 = ((2 + t(1) + t(3) + (t(2) << 1)) >> 2) as u8;
-    let ddl2 = ((2 + t(2) + t(4) + (t(3) << 1)) >> 2) as u8;
-    let ddl3 = ((2 + t(3) + t(5) + (t(4) << 1)) >> 2) as u8;
-    let ddl4 = ((2 + t(4) + t(6) + (t(5) << 1)) >> 2) as u8;
-    let ddl5 = ((2 + t(5) + t(7) + (t(6) << 1)) >> 2) as u8;
-    let ddl6 = ((2 + t(6) + t(7) + (t(7) << 1)) >> 2) as u8;
-    pred[0] = ddl0;
-    pred[1] = ddl1;
-    pred[4] = ddl1;
-    pred[2] = ddl2;
-    pred[5] = ddl2;
-    pred[8] = ddl2;
-    pred[3] = ddl3;
-    pred[6] = ddl3;
-    pred[9] = ddl3;
-    pred[12] = ddl3;
-    pred[7] = ddl4;
-    pred[10] = ddl4;
-    pred[13] = ddl4;
-    pred[11] = ddl5;
-    pred[14] = ddl5;
-    pred[15] = ddl6;
+    *pred = i4x4_ddl_from_top(top);
 }
 
 /// C++: `WelsI4x4LumaPredDDR_c`, `:186` — diagonal down-right. Reach
 /// `REACH_I4X4_DDR`: the corner sample, four above and four left.
 #[inline(always)]
 pub fn i4x4_luma_pred_ddr(pred: &mut [u8; 16], reference: &impl RefSamples) {
-    let lt = reference.at(-1, -1) as i32;
-    let l0 = reference.at(-1, 0) as i32;
-    let l1 = reference.at(-1, 1) as i32;
-    let l2 = reference.at(-1, 2) as i32;
-    let l3 = reference.at(-1, 3) as i32;
-    let top = reference.row_n::<4>(-1, 0);
-    let (t0, t1, t2, t3) = (top[0] as i32, top[1] as i32, top[2] as i32, top[3] as i32);
-    let tl0 = 1 + lt + l0;
-    let lt0 = 1 + lt + t0;
-    let t01 = 1 + t0 + t1;
-    let t12 = 1 + t1 + t2;
-    let t23 = 1 + t2 + t3;
-    let l01 = 1 + l0 + l1;
-    let l12 = 1 + l1 + l2;
-    let l23 = 1 + l2 + l3;
-    let ddr0 = ((tl0 + lt0) >> 2) as u8;
-    let ddr1 = ((lt0 + t01) >> 2) as u8;
-    let ddr2 = ((t01 + t12) >> 2) as u8;
-    let ddr3 = ((t12 + t23) >> 2) as u8;
-    let ddr4 = ((tl0 + l01) >> 2) as u8;
-    let ddr5 = ((l01 + l12) >> 2) as u8;
-    let ddr6 = ((l12 + l23) >> 2) as u8;
-    pred[0] = ddr0;
-    pred[5] = ddr0;
-    pred[10] = ddr0;
-    pred[15] = ddr0;
-    pred[1] = ddr1;
-    pred[6] = ddr1;
-    pred[11] = ddr1;
-    pred[2] = ddr2;
-    pred[7] = ddr2;
-    pred[3] = ddr3;
-    pred[4] = ddr4;
-    pred[9] = ddr4;
-    pred[14] = ddr4;
-    pred[8] = ddr5;
-    pred[13] = ddr5;
-    pred[12] = ddr6;
+    *pred = i4x4_ddr(reference);
 }
 
 /// C++: `WelsI4x4LumaPredVL_c`, `:228` — vertical left. **Seven** top samples, not
 /// eight: `kuiVL9` is the last tap and it stops at `T6`.
 #[inline(always)]
 pub fn i4x4_luma_pred_vl(pred: &mut [u8; 16], top: &[u8; 7]) {
-    let t = |i: usize| top[i] as i32;
-    let vl0 = ((1 + t(0) + t(1)) >> 1) as u8;
-    let vl1 = ((1 + t(1) + t(2)) >> 1) as u8;
-    let vl2 = ((1 + t(2) + t(3)) >> 1) as u8;
-    let vl3 = ((1 + t(3) + t(4)) >> 1) as u8;
-    let vl4 = ((1 + t(4) + t(5)) >> 1) as u8;
-    let vl5 = ((2 + t(0) + (t(1) << 1) + t(2)) >> 2) as u8;
-    let vl6 = ((2 + t(1) + (t(2) << 1) + t(3)) >> 2) as u8;
-    let vl7 = ((2 + t(2) + (t(3) << 1) + t(4)) >> 2) as u8;
-    let vl8 = ((2 + t(3) + (t(4) << 1) + t(5)) >> 2) as u8;
-    let vl9 = ((2 + t(4) + (t(5) << 1) + t(6)) >> 2) as u8;
-    pred[0] = vl0;
-    pred[1] = vl1;
-    pred[8] = vl1;
-    pred[2] = vl2;
-    pred[9] = vl2;
-    pred[3] = vl3;
-    pred[10] = vl3;
-    pred[4] = vl5;
-    pred[5] = vl6;
-    pred[12] = vl6;
-    pred[6] = vl7;
-    pred[13] = vl7;
-    pred[7] = vl8;
-    pred[14] = vl8;
-    pred[11] = vl4;
-    pred[15] = vl9;
+    *pred = i4x4_vl_from_top(top);
 }
 
 /// C++: `WelsI4x4LumaPredVR_c`, `:294` — vertical right. Reach `REACH_I4X4_VR`:
 /// the corner, four above, and **three** left — `L3` is never read.
 #[inline(always)]
 pub fn i4x4_luma_pred_vr(pred: &mut [u8; 16], reference: &impl RefSamples) {
-    let lt = reference.at(-1, -1) as i32;
-    let l0 = reference.at(-1, 0) as i32;
-    let l1 = reference.at(-1, 1) as i32;
-    let l2 = reference.at(-1, 2) as i32;
-    let top = reference.row_n::<4>(-1, 0);
-    let (t0, t1, t2, t3) = (top[0] as i32, top[1] as i32, top[2] as i32, top[3] as i32);
-    let vr0 = ((1 + lt + t0) >> 1) as u8;
-    let vr1 = ((1 + t0 + t1) >> 1) as u8;
-    let vr2 = ((1 + t1 + t2) >> 1) as u8;
-    let vr3 = ((1 + t2 + t3) >> 1) as u8;
-    let vr4 = ((2 + l0 + (lt << 1) + t0) >> 2) as u8;
-    let vr5 = ((2 + lt + (t0 << 1) + t1) >> 2) as u8;
-    let vr6 = ((2 + t0 + (t1 << 1) + t2) >> 2) as u8;
-    let vr7 = ((2 + t1 + (t2 << 1) + t3) >> 2) as u8;
-    let vr8 = ((2 + lt + (l0 << 1) + l1) >> 2) as u8;
-    let vr9 = ((2 + l0 + (l1 << 1) + l2) >> 2) as u8;
-    pred[0] = vr0;
-    pred[9] = vr0;
-    pred[1] = vr1;
-    pred[10] = vr1;
-    pred[2] = vr2;
-    pred[11] = vr2;
-    pred[3] = vr3;
-    pred[4] = vr4;
-    pred[13] = vr4;
-    pred[5] = vr5;
-    pred[14] = vr5;
-    pred[6] = vr6;
-    pred[15] = vr6;
-    pred[7] = vr7;
-    pred[8] = vr8;
-    pred[12] = vr9;
+    *pred = i4x4_vr(reference);
 }
 
 /// C++: `WelsI4x4LumaPredHU_c`, `:332` — horizontal up. Reach
 /// `REACH_I4X4_LEFT`: four left samples, nothing above.
 #[inline(always)]
 pub fn i4x4_luma_pred_hu(pred: &mut [u8; 16], reference: &impl RefSamples) {
-    let l0 = reference.at(-1, 0) as i32;
-    let l1 = reference.at(-1, 1) as i32;
-    let l2 = reference.at(-1, 2) as i32;
-    let l3 = reference.at(-1, 3) as i32;
-    let l01 = 1 + l0 + l1;
-    let l12 = 1 + l1 + l2;
-    let l23 = 1 + l2 + l3;
-    let hu0 = (l01 >> 1) as u8;
-    let hu1 = ((l01 + l12) >> 2) as u8;
-    let hu2 = (l12 >> 1) as u8;
-    let hu3 = ((l12 + l23) >> 2) as u8;
-    let hu4 = (l23 >> 1) as u8;
-    let hu5 = ((1 + l23 + (l3 << 1)) >> 2) as u8;
-    pred[0] = hu0;
-    pred[1] = hu1;
-    pred[2] = hu2;
-    pred[4] = hu2;
-    pred[3] = hu3;
-    pred[5] = hu3;
-    pred[6] = hu4;
-    pred[8] = hu4;
-    pred[7] = hu5;
-    pred[9] = hu5;
-    pred[10..16].fill(l3 as u8);
+    *pred = i4x4_hu(reference);
 }
 
 /// C++: `WelsI4x4LumaPredHD_c`, `:363` — horizontal down. Reach
 /// `REACH_I4X4_HD`: the corner, **three** above, four left — `T3` is never read.
 #[inline(always)]
 pub fn i4x4_luma_pred_hd(pred: &mut [u8; 16], reference: &impl RefSamples) {
-    let lt = reference.at(-1, -1) as i32;
-    let l0 = reference.at(-1, 0) as i32;
-    let l1 = reference.at(-1, 1) as i32;
-    let l2 = reference.at(-1, 2) as i32;
-    let l3 = reference.at(-1, 3) as i32;
-    let top = reference.row_n::<3>(-1, 0);
-    let (t0, t1, t2) = (top[0] as i32, top[1] as i32, top[2] as i32);
-    let hd0 = ((1 + lt + l0) >> 1) as u8;
-    let hd1 = ((2 + l0 + (lt << 1) + t0) >> 2) as u8;
-    let hd2 = ((2 + lt + (t0 << 1) + t1) >> 2) as u8;
-    let hd3 = ((2 + t0 + (t1 << 1) + t2) >> 2) as u8;
-    let hd4 = ((1 + l0 + l1) >> 1) as u8;
-    let hd5 = ((2 + lt + (l0 << 1) + l1) >> 2) as u8;
-    let hd6 = ((1 + l1 + l2) >> 1) as u8;
-    let hd7 = ((2 + l0 + (l1 << 1) + l2) >> 2) as u8;
-    let hd8 = ((1 + l2 + l3) >> 1) as u8;
-    let hd9 = ((2 + l1 + (l2 << 1) + l3) >> 2) as u8;
-    pred[0] = hd0;
-    pred[6] = hd0;
-    pred[1] = hd1;
-    pred[7] = hd1;
-    pred[2] = hd2;
-    pred[3] = hd3;
-    pred[4] = hd4;
-    pred[10] = hd4;
-    pred[5] = hd5;
-    pred[11] = hd5;
-    pred[8] = hd6;
-    pred[14] = hd6;
-    pred[9] = hd7;
-    pred[15] = hd7;
-    pred[12] = hd8;
-    pred[13] = hd9;
+    *pred = i4x4_hd(reference);
 }
 
 // --- chroma 8x8: kernels -----------------------------------------------------
@@ -370,53 +181,22 @@ pub fn i4x4_luma_pred_hd(pred: &mut [u8; 16], reference: &impl RefSamples) {
 #[allow(dead_code)] // Scalar reference backend for `simd::scalar` and SIMD parity tests.
 #[inline(always)]
 pub fn chroma_pred_v(pred: &mut [u8; 64], top: &[u8; 8]) {
-    for y in 0..8 {
-        if let Some(row) = pred[y * 8..].first_chunk_mut::<8>() {
-            *row = *top;
-        }
-    }
+    fill_rows(&mut Packed::<8>(pred), 8, top);
 }
 
 /// C++: `WelsIChromaPredH_c`, `:417`. Row `y` is `(-1, y)` broadcast.
 #[allow(dead_code)] // Scalar reference backend for `simd::scalar` and SIMD parity tests.
 #[inline(always)]
 pub fn chroma_pred_h(pred: &mut [u8; 64], reference: &impl RefSamples) {
-    for y in 0..8 {
-        let v = reference.at(-1, y as isize);
-        if let Some(row) = pred[y * 8..].first_chunk_mut::<8>() {
-            row.fill(v);
-        }
-    }
+    pred_h::<8, _, _>(reference, &mut Packed::<8>(pred), 8);
 }
 
 /// C++: `WelsIChromaPredPlane_c`, `:433`. Reach `REACH_CHROMA_PLANE`.
-///
-/// Every intermediate is `i32`: the sums are bounded by `10 * 255 = 2550`,
-/// `lt_shift` by `510 << 4 = 8160`, and the per-sample expression by roughly `2^16`.
 #[allow(dead_code)] // Scalar reference backend for `simd::scalar` and SIMD parity tests.
 #[inline(always)]
 pub fn chroma_pred_plane(pred: &mut [u8; 64], reference: &impl RefSamples) {
-    let mut top_sum: i32 = 0;
-    let mut left_sum: i32 = 0;
-    for i in 0..4isize {
-        top_sum +=
-            (i as i32 + 1) * (reference.at(4 + i, -1) as i32 - reference.at(2 - i, -1) as i32);
-        left_sum +=
-            (i as i32 + 1) * (reference.at(-1, 4 + i) as i32 - reference.at(-1, 2 - i) as i32);
-    }
-
-    let lt_shift = (reference.at(-1, 7) as i32 + reference.at(7, -1) as i32) << 4;
-    let top_shift = (17 * top_sum + 16) >> 5;
-    let left_shift = (17 * left_sum + 16) >> 5;
-
-    for i in 0..8i32 {
-        let base = lt_shift + left_shift * (i - 3) + 16;
-        if let Some(row) = pred[i as usize * 8..].first_chunk_mut::<8>() {
-            for (j, dst) in row.iter_mut().enumerate() {
-                *dst = WelsClip1((base + top_shift * (j as i32 - 3)) >> 5);
-            }
-        }
-    }
+    let (top_shift, left_shift, lt_shift) = chroma_plane_coeffs(reference);
+    chroma_plane_fill_scalar(&mut Packed::<8>(pred), top_shift, left_shift, lt_shift);
 }
 
 /// C++: `WelsIChromaPredDc_c`, `:457`. Four quadrant means over the eight top and
@@ -424,62 +204,25 @@ pub fn chroma_pred_plane(pred: &mut [u8; 64], reference: &impl RefSamples) {
 #[allow(dead_code)] // Scalar reference backend for `simd::scalar` and SIMD parity tests.
 #[inline(always)]
 pub fn chroma_pred_dc(pred: &mut [u8; 64], reference: &impl RefSamples) {
-    let top = reference.row_n::<8>(-1, 0);
-    let left = [
-        reference.at(-1, 0),
-        reference.at(-1, 1),
-        reference.at(-1, 2),
-        reference.at(-1, 3),
-        reference.at(-1, 4),
-        reference.at(-1, 5),
-        reference.at(-1, 6),
-        reference.at(-1, 7),
-    ];
-    let mean1 = ((top[..4]
-        .iter()
-        .chain(left[..4].iter())
-        .map(|&v| v as i32)
-        .sum::<i32>()
-        + 4)
-        >> 3) as u8;
-    let sum2: u32 = top[4..].iter().map(|&v| v as u32).sum();
-    let sum3: u32 = left[4..].iter().map(|&v| v as u32).sum();
-    let mean2 = ((sum2 + 2) >> 2) as u8;
-    let mean3 = ((sum3 + 2) >> 2) as u8;
-    let mean4 = ((sum2 + sum3 + 4) >> 3) as u8;
-
-    let top_mean = [mean1, mean1, mean1, mean1, mean2, mean2, mean2, mean2];
-    let bottom_mean = [mean3, mean3, mean3, mean3, mean4, mean4, mean4, mean4];
-    for y in 0..8 {
-        if let Some(row) = pred[y * 8..].first_chunk_mut::<8>() {
-            *row = if y < 4 { top_mean } else { bottom_mean };
-        }
-    }
+    let (top, bot) = chroma_dc_rows(reference);
+    fill_chroma_dc_rows(&mut Packed::<8>(pred), &top, &bot);
 }
 
 /// C++: `WelsIChromaPredDcLeft_c`, `:489`. Reach `REACH_CHROMA_LEFT` — the top
 /// half of the block takes the mean of `L0..L3`, the bottom half `L4..L7`.
 #[inline(always)]
 pub fn chroma_pred_dc_left(pred: &mut [u8; 64], reference: &impl RefSamples) {
-    let l = |y: isize| reference.at(-1, y) as i32;
-    let top_mean = ((l(0) + l(1) + l(2) + l(3) + 2) >> 2) as u8;
-    let bottom_mean = ((l(4) + l(5) + l(6) + l(7) + 2) >> 2) as u8;
-    pred[..32].fill(top_mean);
-    pred[32..].fill(bottom_mean);
+    let (up, down) = chroma_dc_left_means(reference);
+    pred[..32].fill(up);
+    pred[32..].fill(down);
 }
 
 /// C++: `WelsIChromaPredDcTop_c`, `:512`. The left and right halves of every row
 /// take the means of `T0..T3` and `T4..T7`; reads only the row above.
 #[inline(always)]
 pub fn chroma_pred_dc_top(pred: &mut [u8; 64], top: &[u8; 8]) {
-    let mean1 = ((top[..4].iter().map(|&v| v as i32).sum::<i32>() + 2) >> 2) as u8;
-    let mean2 = ((top[4..].iter().map(|&v| v as i32).sum::<i32>() + 2) >> 2) as u8;
-    let mean = [mean1, mean1, mean1, mean1, mean2, mean2, mean2, mean2];
-    for y in 0..8 {
-        if let Some(row) = pred[y * 8..].first_chunk_mut::<8>() {
-            *row = mean;
-        }
-    }
+    let row = chroma_dc_top_row_from_top(top);
+    fill_rows(&mut Packed::<8>(pred), 8, &row);
 }
 
 /// C++: `WelsIChromaPredDcNA_c`, `:529`. Neither neighbour exists.
@@ -493,32 +236,12 @@ pub fn chroma_pred_dc_na(pred: &mut [u8; 64]) {
 // The vertical and horizontal modes live in `common/intra_pred_common.rs`, shared
 // with the decoder; `WelsInitIntraPredFuncs` installs those two by import.
 
-/// C++: `WelsI16x16LumaPredPlane_c`, `:542`. Reach `REACH_I16X16_PLANE`;
-/// intermediates as in [`chroma_pred_plane`], with `top_sum` bounded by `36 * 255`.
+/// C++: `WelsI16x16LumaPredPlane_c`, `:542`. Reach `REACH_I16X16_PLANE`.
 #[allow(dead_code)] // Scalar reference backend for `simd::scalar` and SIMD parity tests.
 #[inline(always)]
 pub fn i16x16_luma_pred_plane(pred: &mut [u8; 256], reference: &impl RefSamples) {
-    let mut top_sum: i32 = 0;
-    let mut left_sum: i32 = 0;
-    for i in 0..8isize {
-        top_sum +=
-            (i as i32 + 1) * (reference.at(8 + i, -1) as i32 - reference.at(6 - i, -1) as i32);
-        left_sum +=
-            (i as i32 + 1) * (reference.at(-1, 8 + i) as i32 - reference.at(-1, 6 - i) as i32);
-    }
-
-    let lt_shift = (reference.at(-1, 15) as i32 + reference.at(15, -1) as i32) << 4;
-    let top_shift = (5 * top_sum + 32) >> 6;
-    let left_shift = (5 * left_sum + 32) >> 6;
-
-    for i in 0..16i32 {
-        let base = lt_shift + left_shift * (i - 7) + 16;
-        if let Some(row) = pred[i as usize * 16..].first_chunk_mut::<16>() {
-            for (j, dst) in row.iter_mut().enumerate() {
-                *dst = WelsClip1((base + top_shift * (j as i32 - 7)) >> 5);
-            }
-        }
-    }
+    let (top_shift, left_shift, lt_shift) = i16x16_plane_coeffs(reference);
+    i16x16_plane_fill_scalar(&mut Packed::<16>(pred), top_shift, left_shift, lt_shift);
 }
 
 /// C++: `WelsI16x16LumaPredDc_c`, `:566`. Mean of the sixteen top and sixteen left
@@ -526,32 +249,20 @@ pub fn i16x16_luma_pred_plane(pred: &mut [u8; 256], reference: &impl RefSamples)
 #[allow(dead_code)] // Scalar reference backend for `simd::scalar` and SIMD parity tests.
 #[inline(always)]
 pub fn i16x16_luma_pred_dc(pred: &mut [u8; 256], reference: &impl RefSamples) {
-    let mut sum: i32 = 16;
-    for v in reference.row_n::<16>(-1, 0) {
-        sum += v as i32;
-    }
-    for y in 0..16 {
-        sum += reference.at(-1, y) as i32;
-    }
-    pred.fill((sum >> 5) as u8);
+    pred.fill(i16x16_dc_mean_both(reference));
 }
 
 /// C++: `WelsI16x16LumaPredDcTop_c`, `:582`. Sixteen top samples only.
 #[inline(always)]
 pub fn i16x16_luma_pred_dc_top(pred: &mut [u8; 256], top: &[u8; 16]) {
-    let sum: i32 = 8 + top.iter().map(|&v| v as i32).sum::<i32>();
-    pred.fill((sum >> 4) as u8);
+    pred.fill(i16x16_dc_mean_top(top));
 }
 
 /// C++: `WelsI16x16LumaPredDcLeft_c`, `:595`. Reach `REACH_I16X16_LEFT` —
 /// sixteen left samples only.
 #[inline(always)]
 pub fn i16x16_luma_pred_dc_left(pred: &mut [u8; 256], reference: &impl RefSamples) {
-    let mut sum: i32 = 8;
-    for y in 0..16 {
-        sum += reference.at(-1, y) as i32;
-    }
-    pred.fill((sum >> 4) as u8);
+    pred.fill(i16x16_dc_mean_left(reference));
 }
 
 /// C++: `WelsI16x16LumaPredDcNA_c`, `:610`. Neither neighbour exists.

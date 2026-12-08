@@ -9,23 +9,33 @@
 #[cfg_attr(feature = "scalar", allow(dead_code))]
 pub mod x86_64;
 
-/// The NEON kernels.
-#[cfg(target_arch = "aarch64")]
+/// The NEON kernels (little-endian AArch64 only; `aarch64_be` falls back to `scalar`).
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[cfg_attr(feature = "scalar", allow(dead_code))]
 pub mod aarch64;
 
 /// The scalar forwards, compiled only where they are what [`kernels`] names.
 #[cfg(any(
     feature = "scalar",
-    not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    ))
 ))]
 pub mod scalar;
 
-#[cfg(all(target_arch = "aarch64", not(feature = "scalar")))]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    not(feature = "scalar")
+))]
 pub use aarch64 as kernels;
 #[cfg(any(
     feature = "scalar",
-    not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    ))
 ))]
 pub use scalar as kernels;
 /// The kernel set, and the whole of the dispatch. Every direct call site and every
@@ -137,7 +147,7 @@ fn arch_cpu_features() -> u32 {
 /// target, and there is no wider register file to pick one for.
 ///
 /// The word is `0` under `--features scalar`.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 fn arch_cpu_features() -> u32 {
     if cfg!(feature = "scalar") {
         return 0;
@@ -145,9 +155,12 @@ fn arch_cpu_features() -> u32 {
     WELS_CPU_SSE2 | WELS_CPU_NEON
 }
 
-/// Off x86_64 and aarch64 there are no vector kernels: every bit stays clear and every
-/// dispatch site takes its scalar fallback.
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+/// Off x86_64 and little-endian aarch64 there are no vector kernels: every bit stays
+/// clear and every dispatch site takes its scalar fallback.
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+)))]
 fn arch_cpu_features() -> u32 {
     0
 }
@@ -370,7 +383,7 @@ pub mod tokens {
         }
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[inline(always)]
     pub fn neon_token() -> NeonToken {
         NeonToken::try_new().expect("NEON is baseline on aarch64")
@@ -401,7 +414,10 @@ pub mod tokens {
 /// capability token (`NeonToken`, `Sse2Token`, `Ssse3Token`, or `Avx2Token`) into a
 /// safe outer function + a `#[target_feature]` inner function where SIMD intrinsics are
 /// safe. Compile-time type checking rejects missing or mismatched capability tokens.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
 macro_rules! simd_entry {
     (@id $kw:ident $id:ident) => { $id };
     (@id $id:ident) => { $id };
@@ -432,7 +448,10 @@ macro_rules! simd_entry {
         }
     )+};
 }
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
 pub(crate) use simd_entry;
 
 /// Stateless two-cursor AVX2 SAD kernel that can be reified into a higher-ranked

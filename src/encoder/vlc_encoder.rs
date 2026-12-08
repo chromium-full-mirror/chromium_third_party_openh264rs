@@ -64,9 +64,6 @@ pub const g_kuiEncNcMapTable: [u8; 18] = [0, 0, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3,
 /// Matches `g_kuiZeroLeftMap[16]` in `codec/encoder/core/src/set_mb_syn_cavlc.cpp`.
 pub const g_kuiZeroLeftMap: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7];
 
-// `g_kuiGolombUELength` is a common-layer table (`common_tables.cpp:886`).
-pub use crate::common::wels_common_defs::g_kuiGolombUELength;
-
 /// Coeff token lookup table: `[nc_idx][total_coeff][trailing_ones][0--value, 1--bit count]`
 /// Dimensions: `[5][17][4][2]`
 pub const g_kuiVlcCoeffToken: [[[[u8; 2]; 4]; 17]; 5] = [
@@ -650,27 +647,6 @@ pub fn BsWriteOneBit(buf: &mut [u8], pBs: &mut BsWriter, kuiValue: u32) -> i32 {
 pub fn BsFlush(buf: &mut [u8], pBs: &mut BsWriter) -> i32 {
     pBs.flush(buf);
     if pBs.is_overflow() { -1 } else { 0 }
-}
-
-/// Bit length of an unsigned Exp-Golomb code: `2 * floor(log2(value + 1)) + 1`.
-#[inline(always)]
-pub fn BsSizeUE(kiValue: u32) -> u32 {
-    if kiValue < 256 {
-        g_kuiGolombUELength[kiValue as usize]
-    } else {
-        let mut n: u32 = 0;
-        let mut iTmpValue = kiValue + 1;
-        if (iTmpValue & 0xffff0000) != 0 {
-            iTmpValue >>= 16;
-            n += 16;
-        }
-        if (iTmpValue & 0xff00) != 0 {
-            iTmpValue >>= 8;
-            n += 8;
-        }
-        n += g_kuiGolombUELength[(iTmpValue - 1) as usize] >> 1;
-        (n << 1) + 1
-    }
 }
 
 /// Write an unsigned Exp-Golomb code (`ue(v)`).

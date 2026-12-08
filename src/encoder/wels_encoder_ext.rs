@@ -137,15 +137,11 @@ pub const cmInitExpected: i32 = 4;
 pub const cmUnsupportedData: i32 = 5;
 
 // Encoder core return codes — codec/encoder/core/inc/wels_const.h:161-171.
-// These are a bit field in C++.
-pub const ENC_RETURN_SUCCESS: i32 = 0;
-pub const ENC_RETURN_MEMALLOCERR: i32 = 0x01;
-pub const ENC_RETURN_UNSUPPORTED_PARA: i32 = 0x02;
-pub const ENC_RETURN_UNEXPECTED: i32 = 0x04;
-pub const ENC_RETURN_CORRECTED: i32 = 0x08;
-pub const ENC_RETURN_INVALIDINPUT: i32 = 0x10;
-pub const ENC_RETURN_MEMOVERFLOWFOUND: i32 = 0x20;
-pub const ENC_RETURN_VLCOVERFLOWFOUND: i32 = 0x40;
+pub use crate::encoder::error_code::{
+    ENC_RETURN_CORRECTED, ENC_RETURN_INVALIDINPUT, ENC_RETURN_MEMALLOCERR,
+    ENC_RETURN_MEMOVERFLOWFOUND, ENC_RETURN_SUCCESS, ENC_RETURN_UNEXPECTED,
+    ENC_RETURN_UNSUPPORTED_PARA, ENC_RETURN_VLCOVERFLOWFOUND,
+};
 
 // Log levels matching WELS_LOG_LEVEL
 // The six levels are `codec_app_def.h:323`'s.
@@ -1616,7 +1612,9 @@ impl CWelsH264SVCEncoder {
         };
         let mut sConfig = SWelsSvcCodingParam::default();
         if sConfig.ParamBaseTranscode(argv) != 0 {
-            self.TraceParamInfo(&sConfig.to_param_ext());
+            if self.log_ctx().is_enabled(WELS_LOG_INFO) {
+                self.TraceParamInfo(&sConfig.to_param_ext());
+            }
             self.Uninitialize();
             return cmInitParaError;
         }
@@ -1734,7 +1732,9 @@ impl CWelsH264SVCEncoder {
         pCfg.iLoopFilterAlphaC0Offset = WELS_CLIP3(pCfg.iLoopFilterAlphaC0Offset, -6, 6);
         pCfg.iLoopFilterBetaOffset = WELS_CLIP3(pCfg.iLoopFilterBetaOffset, -6, 6);
 
-        self.TraceParamInfo(&pCfg.to_param_ext());
+        if self.log_ctx().is_enabled(WELS_LOG_INFO) {
+            self.TraceParamInfo(&pCfg.to_param_ext());
+        }
         let log_ctx = self.m_pWelsTrace.m_sLogCtx;
 
         if WelsInitEncoderExt(&mut self.m_pEncContext, pCfg, log_ctx, None) != 0 {
@@ -1768,6 +1768,16 @@ impl CWelsH264SVCEncoder {
 
     pub fn EncodeFrame(&mut self, kpSrcPic: &SourcePicture<'_>, pBsInfo: &mut SFrameBSInfo) -> i32 {
         *pBsInfo = SFrameBSInfo::default();
+        self.EncodeFramePrezeroed(kpSrcPic, pBsInfo)
+    }
+
+    /// Encodes `kpSrcPic` assuming `pBsInfo` is already zero-initialized (`SFrameBSInfo::default()`).
+    pub(crate) fn EncodeFramePrezeroed(
+        &mut self,
+        kpSrcPic: &SourcePicture<'_>,
+        pBsInfo: &mut SFrameBSInfo,
+    ) -> i32 {
+        debug_assert_eq!(pBsInfo.iLayerNum, 0, "pBsInfo must be prezeroed");
         self.m_lastBsLayerNum = 0;
         if !self.m_bInitialFlag {
             return cmInitParaError;
@@ -1822,6 +1832,12 @@ impl CWelsH264SVCEncoder {
 
     pub fn EncodeParameterSets(&mut self, pBsInfo: &mut SFrameBSInfo) -> i32 {
         *pBsInfo = SFrameBSInfo::default();
+        self.EncodeParameterSetsPrezeroed(pBsInfo)
+    }
+
+    /// Emits SPS/PPS assuming `pBsInfo` is already zero-initialized (`SFrameBSInfo::default()`).
+    pub(crate) fn EncodeParameterSetsPrezeroed(&mut self, pBsInfo: &mut SFrameBSInfo) -> i32 {
+        debug_assert_eq!(pBsInfo.iLayerNum, 0, "pBsInfo must be prezeroed");
         self.m_lastBsLayerNum = 0;
         if !self.m_bInitialFlag {
             return cmInitParaError;
@@ -1864,6 +1880,9 @@ impl CWelsH264SVCEncoder {
     /// `iLoopFilterDisableIdc (offset(alpha/beta):` is not closed until the tail's own
     /// `)`. Every `bool` reaches `%d` as 0 or 1.
     pub fn TraceParamInfo(&mut self, pParam: &SEncParamExt) {
+        if !self.log_ctx().is_enabled(WELS_LOG_INFO) {
+            return;
+        }
         let b = |v: bool| if v { 1 } else { 0 };
         WelsLog(
             self.log_ctx(),

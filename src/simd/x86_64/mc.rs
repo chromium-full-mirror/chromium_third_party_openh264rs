@@ -13,6 +13,7 @@
 
 use super::lanes::{ld4, ld8, ld16, st4, st8, st8_i16, st16};
 use super::{sse2_token, ssse3_token};
+use crate::common::copy_mb::copy_block;
 use crate::common::mc::mc_luma_with;
 use crate::common::mc::{
     McLeaves, WelsClip1, avg_shaped, cen_shaped, chroma_shaped, filter_input_8bit, g_kuiABCD,
@@ -107,22 +108,6 @@ fn avg_block<A: RefSamples, B: RefSamples, const W: usize, const H: usize>(
     b: &B,
 ) {
     avg_block_sse2::<A, B, W, H>(dst, a, b, sse2_token());
-}
-
-/// The run-time-shape twin — cold; see [`McLeaves`].
-fn avg_any<A: RefSamples, B: RefSamples>(
-    dst: &mut PlaneCursorMut<'_>,
-    a: &A,
-    b: &B,
-    width: usize,
-    height: usize,
-) {
-    for dy in 0..height as isize {
-        let out = dst.row_mut(dy, 0, width);
-        for (j, o) in out.iter_mut().enumerate() {
-            *o = (((a.at(j as isize, dy) as u32) + (b.at(j as isize, dy) as u32) + 1) >> 1) as u8;
-        }
-    }
 }
 
 /// Public safe entry point for SSE2 pixel averaging.
@@ -318,61 +303,6 @@ simd_entry! {
     }
 }
 
-/// The run-time-shape twin — cold; see [`McLeaves`].
-fn chroma_any<S: RefSamples + Copy>(
-    src: &S,
-    dst: &mut PlaneCursorMut<'_>,
-    w: &[u8; 4],
-    width: usize,
-    height: usize,
-) {
-    let (iA, iB, iC, iD) = (w[0] as i32, w[1] as i32, w[2] as i32, w[3] as i32);
-    for dy in 0..height as isize {
-        let out = dst.row_mut(dy, 0, width);
-        for (j, o) in out.iter_mut().enumerate() {
-            let x = j as isize;
-            *o = ((iA * (src.at(x, dy) as i32)
-                + iB * (src.at(x + 1, dy) as i32)
-                + iC * (src.at(x, dy + 1) as i32)
-                + iD * (src.at(x + 1, dy + 1) as i32)
-                + 32)
-                >> 6) as u8;
-        }
-    }
-}
-
-/// SIMD block copy for whole-pixel motion vectors.
-#[inline(always)]
-fn copy_block_simd<const W: usize, const H: usize, S: RefSamples + Copy>(
-    src: &S,
-    dst: &mut PlaneCursorMut<'_>,
-) {
-    #[cold]
-    #[inline(never)]
-    fn narrow<const W: usize, const H: usize, S: RefSamples + Copy>(
-        src: &S,
-        dst: &mut PlaneCursorMut<'_>,
-    ) {
-        let s = src.span::<W, H>(0, 0);
-        let mut d = dst.span_mut::<W, H>(0, 0);
-        for y in 0..H {
-            *d.row_mut::<W>(y, 0) = s.row::<W>(y, 0);
-        }
-    }
-    let s = src.span::<W, H>(0, 0);
-    let mut d = dst.span_mut::<W, H>(0, 0);
-    if let (Some((mut sh, st)), Some((mut dh, dt))) =
-        (s.split_rows::<W, H>(), d.split_rows_mut::<W, H>())
-    {
-        for _ in 0..(H - 1) {
-            *dh.next().expect("mc copy dst row") = sh.next().expect("mc copy src row");
-        }
-        *dt = st();
-    } else {
-        narrow::<W, H, S>(src, dst);
-    }
-}
-
 /// Public safe entry point for SSE2 chroma MC.
 #[inline(always)]
 pub fn mc_chroma<S: RefSamples + Copy>(
@@ -385,13 +315,13 @@ pub fn mc_chroma<S: RefSamples + Copy>(
 ) {
     if (mv_x & 0x07) == 0 && (mv_y & 0x07) == 0 {
         match (width, height) {
-            (8, 8) => copy_block_simd::<8, 8, S>(src, dst),
-            (8, 4) => copy_block_simd::<8, 4, S>(src, dst),
-            (4, 8) => copy_block_simd::<4, 8, S>(src, dst),
-            (4, 4) => copy_block_simd::<4, 4, S>(src, dst),
-            (4, 2) => copy_block_simd::<4, 2, S>(src, dst),
-            (2, 4) => copy_block_simd::<2, 4, S>(src, dst),
-            (2, 2) => copy_block_simd::<2, 2, S>(src, dst),
+            (8, 8) => copy_block::<8, 8, S>(src, dst),
+            (8, 4) => copy_block::<8, 4, S>(src, dst),
+            (4, 8) => copy_block::<4, 8, S>(src, dst),
+            (4, 4) => copy_block::<4, 4, S>(src, dst),
+            (4, 2) => copy_block::<4, 2, S>(src, dst),
+            (2, 4) => copy_block::<2, 4, S>(src, dst),
+            (2, 2) => copy_block::<2, 2, S>(src, dst),
             _ => mc_copy(src, dst, width, height),
         }
         return;
@@ -630,26 +560,6 @@ simd_entry! {
             hor_row_view!(dt, st, W, SW, AVG);
         } else {
             hor_narrow::<S, W, SW, H, AVG>(src, dst);
-        }
-    }
-}
-
-/// The run-time-shape twin — cold, and scalar; see [`McLeaves`].
-fn hor_any<S: RefSamples + Copy, const AVG: usize>(
-    src: &S,
-    dst: &mut PlaneCursorMut<'_>,
-    width: usize,
-    height: usize,
-) {
-    for dy in 0..height as isize {
-        let out = dst.row_mut(dy, 0, width);
-        for (x, o) in out.iter_mut().enumerate() {
-            let t: [u8; 6] = std::array::from_fn(|k| src.at(x as isize + k as isize - 2, dy));
-            let mut v = WelsClip1((filter_input_8bit(&t) + 16) >> 5);
-            if AVG != 0 {
-                v = ((v as u32 + t[AVG] as u32 + 1) >> 1) as u8;
-            }
-            *o = v;
         }
     }
 }
@@ -1012,26 +922,6 @@ fn ver_block<
         }
     } else {
         ver_block_sse2::<S, W, H, SH, AVG>(src, dst, sse2_token())
-    }
-}
-
-/// The run-time-shape twin — cold, and scalar; see [`McLeaves`].
-fn ver_any<S: RefSamples + Copy, const AVG: usize>(
-    src: &S,
-    dst: &mut PlaneCursorMut<'_>,
-    width: usize,
-    height: usize,
-) {
-    for dy in 0..height as isize {
-        let out = dst.row_mut(dy, 0, width);
-        for (x, o) in out.iter_mut().enumerate() {
-            let t: [u8; 6] = std::array::from_fn(|k| src.at(x as isize, dy + k as isize - 2));
-            let mut v = WelsClip1((filter_input_8bit(&t) + 16) >> 5);
-            if AVG != 0 {
-                v = ((v as u32 + t[AVG] as u32 + 1) >> 1) as u8;
-            }
-            *o = v;
-        }
     }
 }
 
@@ -1532,33 +1422,6 @@ simd_entry! {
     }
 }
 
-/// The run-time-shape twin — cold; see [`McLeaves`]. The `width <= 17` contract is what
-/// sizes `iTmp`.
-fn cen_any<S: RefSamples + Copy>(
-    src: &S,
-    dst: &mut PlaneCursorMut<'_>,
-    width: usize,
-    height: usize,
-) {
-    assert!(
-        width <= 17,
-        "mc_hor_ver22 width {width} exceeds the 17 iTmp is sized for"
-    );
-    let n = width + 5;
-    let mut iTmp = [0i16; 17 + 5];
-    for dy in 0..height as isize {
-        for (j, t) in iTmp[..n].iter_mut().enumerate() {
-            let x = j as isize - 2;
-            let p: [u8; 6] = std::array::from_fn(|k| src.at(x, dy + k as isize - 2));
-            *t = filter_input_8bit(&p) as i16;
-        }
-        let out = dst.row_mut(dy, 0, width);
-        for (o, t) in out.iter_mut().zip(iTmp[..n].windows(6)) {
-            *o = WelsClip1((hor_filter_input_16bit(t.try_into().expect("six taps")) + 512) >> 10);
-        }
-    }
-}
-
 /// Public safe entry point for SSE2 center half-pel filter.
 pub fn mc_hor_ver22<S: RefSamples + Copy>(
     src: &S,
@@ -1594,15 +1457,6 @@ impl McLeaves for Sse2Leaves {
         hor_block::<S, W, SW, H, AVG>(src, dst, ssse3_token())
     }
     #[inline(always)]
-    fn hor_any<S: RefSamples + Copy, const AVG: usize>(
-        src: &S,
-        dst: &mut PlaneCursorMut<'_>,
-        width: usize,
-        height: usize,
-    ) {
-        hor_any::<S, AVG>(src, dst, width, height)
-    }
-    #[inline(always)]
     fn ver<
         S: RefSamples + Copy,
         const W: usize,
@@ -1616,15 +1470,6 @@ impl McLeaves for Sse2Leaves {
         ver_block::<S, W, H, SH, AVG>(src, dst)
     }
     #[inline(always)]
-    fn ver_any<S: RefSamples + Copy, const AVG: usize>(
-        src: &S,
-        dst: &mut PlaneCursorMut<'_>,
-        width: usize,
-        height: usize,
-    ) {
-        ver_any::<S, AVG>(src, dst, width, height)
-    }
-    #[inline(always)]
     fn cen<
         S: RefSamples + Copy,
         const W: usize,
@@ -1636,15 +1481,6 @@ impl McLeaves for Sse2Leaves {
         dst: &mut PlaneCursorMut<'_>,
     ) {
         cen_block::<S, W, SW, H, SH, 0>(src, dst, ssse3_token())
-    }
-    #[inline(always)]
-    fn cen_any<S: RefSamples + Copy>(
-        src: &S,
-        dst: &mut PlaneCursorMut<'_>,
-        width: usize,
-        height: usize,
-    ) {
-        cen_any::<S>(src, dst, width, height)
     }
     #[inline(always)]
     fn cen_qpel<
@@ -1684,16 +1520,6 @@ impl McLeaves for Sse2Leaves {
         avg_block::<A, B, W, H>(dst, a, b);
     }
     #[inline(always)]
-    fn avg_any<A: RefSamples, B: RefSamples>(
-        dst: &mut PlaneCursorMut<'_>,
-        a: &A,
-        b: &B,
-        width: usize,
-        height: usize,
-    ) {
-        avg_any::<A, B>(dst, a, b, width, height)
-    }
-    #[inline(always)]
     fn chroma<
         S: RefSamples + Copy,
         const W: usize,
@@ -1706,16 +1532,6 @@ impl McLeaves for Sse2Leaves {
         w: &[u8; 4],
     ) {
         chroma_block::<S, W, SW, H, SH>(src, dst, w, ssse3_token())
-    }
-    #[inline(always)]
-    fn chroma_any<S: RefSamples + Copy>(
-        src: &S,
-        dst: &mut PlaneCursorMut<'_>,
-        w: &[u8; 4],
-        width: usize,
-        height: usize,
-    ) {
-        chroma_any::<S>(src, dst, w, width, height)
     }
 }
 
@@ -1731,13 +1547,13 @@ pub fn mc_luma<S: RefSamples + Copy>(
 ) {
     if (mv_x & 0x03) == 0 && (mv_y & 0x03) == 0 {
         match (width, height) {
-            (16, 16) => copy_block_simd::<16, 16, S>(src, dst),
-            (16, 8) => copy_block_simd::<16, 8, S>(src, dst),
-            (8, 16) => copy_block_simd::<8, 16, S>(src, dst),
-            (8, 8) => copy_block_simd::<8, 8, S>(src, dst),
-            (8, 4) => copy_block_simd::<8, 4, S>(src, dst),
-            (4, 8) => copy_block_simd::<4, 8, S>(src, dst),
-            (4, 4) => copy_block_simd::<4, 4, S>(src, dst),
+            (16, 16) => copy_block::<16, 16, S>(src, dst),
+            (16, 8) => copy_block::<16, 8, S>(src, dst),
+            (8, 16) => copy_block::<8, 16, S>(src, dst),
+            (8, 8) => copy_block::<8, 8, S>(src, dst),
+            (8, 4) => copy_block::<8, 4, S>(src, dst),
+            (4, 8) => copy_block::<4, 8, S>(src, dst),
+            (4, 4) => copy_block::<4, 4, S>(src, dst),
             _ => mc_copy(src, dst, width, height),
         }
         return;

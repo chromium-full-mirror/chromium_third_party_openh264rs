@@ -228,7 +228,7 @@ impl EntropyCoder {
         self,
         buf: &mut [u8],
         pBs: &mut BsWriter,
-        pDss: &mut SDynamicSlicingStack<'_>,
+        pDss: &mut SDynamicSlicingStack,
         pCabacCtx: &mut SCabacCtx,
         kuiLastMbQp: u8,
         iMbSkipRun: i32,
@@ -250,7 +250,7 @@ impl EntropyCoder {
         self,
         buf: &mut [u8],
         pBs: &mut BsWriter,
-        pDss: &mut SDynamicSlicingStack<'_>,
+        pDss: &mut SDynamicSlicingStack,
         pCabacCtx: &mut SCabacCtx,
     ) -> i32 {
         match self {

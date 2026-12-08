@@ -44,11 +44,10 @@
 pub const NAL_HEADER_SIZE: usize = 4;
 
 /// Return codes matching OpenH264 encoder error specifications.
-pub const ENC_RETURN_SUCCESS: i32 = 0;
-pub const ENC_RETURN_MEMALLOCERR: i32 = 0x01;
-pub const ENC_RETURN_UNEXPECTED: i32 = 0x04;
-pub const ENC_RETURN_INVALIDINPUT: i32 = 0x10;
-pub const ENC_RETURN_VLCOVERFLOWFOUND: i32 = 0x40;
+pub use crate::encoder::error_code::{
+    ENC_RETURN_INVALIDINPUT, ENC_RETURN_MEMALLOCERR, ENC_RETURN_SUCCESS, ENC_RETURN_UNEXPECTED,
+    ENC_RETURN_VLCOVERFLOWFOUND,
+};
 
 // ============================================================================
 // Enums & Structs

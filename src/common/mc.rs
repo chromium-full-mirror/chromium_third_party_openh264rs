@@ -30,6 +30,7 @@
 #![forbid(unsafe_code)]
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 
+use crate::common::copy_mb::copy_block;
 use crate::safe::plane::{BlockRows, PlaneCursor, PlaneCursorMut, RefSamples};
 
 /// The kernel set the dispatch sites below call: `simd::x86_64` or `simd::aarch64` by
@@ -170,46 +171,6 @@ pub fn hor_filter_input_16bit(p: &[i16; 6]) -> i32 {
     let iPix14 = (p[1] as i32) + (p[4] as i32);
     let iPix23 = (p[2] as i32) + (p[3] as i32);
     iPix05 - (iPix14 * 5) + (iPix23 * 20)
-}
-
-#[cold]
-#[inline(never)]
-fn copy_block_narrow<const WIDTH: usize, const HEIGHT: usize, S: RefSamples + Copy>(
-    src: &S,
-    dst: &mut PlaneCursorMut<'_>,
-) {
-    let s = src.span::<WIDTH, HEIGHT>(0, 0);
-    let mut d = dst.span_mut::<WIDTH, HEIGHT>(0, 0);
-    for y in 0..HEIGHT {
-        *d.row_mut::<WIDTH>(y, 0) = s.row::<WIDTH>(y, 0);
-    }
-}
-
-/// A `WIDTH`x`HEIGHT` block, source to destination, through one bounds-checked span
-/// per operand.
-///
-/// Walks rows via `split_rows` / `split_rows_mut` so LLVM lowers the constant-width
-/// loops directly to unaligned vector loads and stores without per-row bounds checks.
-#[inline(always)]
-fn copy_block<const WIDTH: usize, const HEIGHT: usize, S: RefSamples + Copy>(
-    src: &S,
-    dst: &mut PlaneCursorMut<'_>,
-) {
-    {
-        let s = src.span::<WIDTH, HEIGHT>(0, 0);
-        let mut d = dst.span_mut::<WIDTH, HEIGHT>(0, 0);
-        if let (Some((sh, st)), Some((dh, dt))) = (
-            s.split_rows::<WIDTH, HEIGHT>(),
-            d.split_rows_mut::<WIDTH, HEIGHT>(),
-        ) {
-            for (sr, dr) in sh.zip(dh) {
-                *dr = sr;
-            }
-            *dt = st();
-            return;
-        }
-    }
-    copy_block_narrow::<WIDTH, HEIGHT, _>(src, dst);
 }
 
 /// `WIDTH` bytes of each of `height` rows, source to destination.
@@ -354,7 +315,7 @@ pub(crate) fn hor_shaped<L: McLeaves, S: RefSamples + Copy, const AVG: usize>(
         (9, 8) => L::hor::<S, 9, 14, 8, AVG>(src, dst),
         _ => {
             note_runtime_shape();
-            L::hor_any::<S, AVG>(src, dst, width, height)
+            hor_any_c::<S, AVG>(src, dst, width, height)
         }
     }
 }
@@ -382,7 +343,7 @@ pub(crate) fn ver_shaped<L: McLeaves, S: RefSamples + Copy, const AVG: usize>(
         (8, 9) => L::ver::<S, 8, 9, 14, AVG>(src, dst),
         _ => {
             note_runtime_shape();
-            L::ver_any::<S, AVG>(src, dst, width, height)
+            ver_any_c::<S, AVG>(src, dst, width, height)
         }
     }
 }
@@ -409,7 +370,7 @@ pub(crate) fn cen_shaped<L: McLeaves, S: RefSamples + Copy>(
         (9, 9) => L::cen::<S, 9, 14, 9, 14>(src, dst),
         _ => {
             note_runtime_shape();
-            L::cen_any::<S>(src, dst, width, height)
+            cen_any_c::<S>(src, dst, width, height)
         }
     }
 }
@@ -434,7 +395,7 @@ pub(crate) fn avg_shaped<L: McLeaves, A: RefSamples, B: RefSamples>(
         (4, 4) => L::avg::<A, B, 4, 4>(dst, a, b),
         _ => {
             note_runtime_shape();
-            L::avg_any::<A, B>(dst, a, b, width, height)
+            avg_any_c::<A, B>(dst, a, b, width, height)
         }
     }
 }
@@ -459,7 +420,7 @@ pub(crate) fn chroma_shaped<L: McLeaves, S: RefSamples + Copy>(
         (2, 2) => L::chroma::<S, 2, 3, 2, 3>(src, dst, w),
         _ => {
             note_runtime_shape();
-            L::chroma_any::<S>(src, dst, w, width, height)
+            chroma_any_c::<S>(src, dst, w, width, height)
         }
     }
 }
@@ -601,8 +562,9 @@ fn scratch() -> [u8; 256] {
 /// quarter-pel kernels and 3 for `_AVERAGE_WITH_1`. Only the sets that fuse those
 /// forms instantiate it non-zero.
 ///
-/// Each method has an `_any` twin taking the shape at run time, so a shape the tables
-/// above do not carry is slow rather than a panic.
+/// Any non-standard runtime shape falls through to the shared cold scalar `*_any_c`
+/// helpers in this module, so a shape the tables above do not carry is slow rather
+/// than a panic.
 pub trait McLeaves {
     /// Whether this set fuses the `_AVERAGE_WITH_` quarter-pel kernels into the two
     /// direct filters: `McHorVer10/30/01/03` are the horizontal or vertical filter
@@ -622,12 +584,6 @@ pub trait McLeaves {
         src: &S,
         dst: &mut PlaneCursorMut<'_>,
     );
-    fn hor_any<S: RefSamples + Copy, const AVG: usize>(
-        src: &S,
-        dst: &mut PlaneCursorMut<'_>,
-        width: usize,
-        height: usize,
-    );
     /// `McHorVer02` — the vertical half-pel filter. Reads `SH = H + 5` rows.
     fn ver<
         S: RefSamples + Copy,
@@ -639,35 +595,16 @@ pub trait McLeaves {
         src: &S,
         dst: &mut PlaneCursorMut<'_>,
     );
-    fn ver_any<S: RefSamples + Copy, const AVG: usize>(
-        src: &S,
-        dst: &mut PlaneCursorMut<'_>,
-        width: usize,
-        height: usize,
-    );
     /// `McHorVer22` — the centre filter, vertical into 16-bit then horizontal.
     fn cen<S: RefSamples + Copy, const W: usize, const SW: usize, const H: usize, const SH: usize>(
         src: &S,
         dst: &mut PlaneCursorMut<'_>,
-    );
-    fn cen_any<S: RefSamples + Copy>(
-        src: &S,
-        dst: &mut PlaneCursorMut<'_>,
-        width: usize,
-        height: usize,
     );
     /// `McSampleAvg` — the rounded two-source average.
     fn avg<A: RefSamples, B: RefSamples, const W: usize, const H: usize>(
         dst: &mut PlaneCursorMut<'_>,
         a: &A,
         b: &B,
-    );
-    fn avg_any<A: RefSamples, B: RefSamples>(
-        dst: &mut PlaneCursorMut<'_>,
-        a: &A,
-        b: &B,
-        width: usize,
-        height: usize,
     );
     /// `McChromaWithFragMv` — the bilinear filter by the four weights `g_kuiABCD`
     /// selects. Reads `SW = W + 1` per row over `SH = H + 1` rows.
@@ -681,13 +618,6 @@ pub trait McLeaves {
         src: &S,
         dst: &mut PlaneCursorMut<'_>,
         w: &[u8; 4],
-    );
-    fn chroma_any<S: RefSamples + Copy>(
-        src: &S,
-        dst: &mut PlaneCursorMut<'_>,
-        w: &[u8; 4],
-        width: usize,
-        height: usize,
     );
     /// `McHorVer12/21/32/23` — the centre filter averaged with a vertical (`MODE == 1`
     /// for `ver(0,0)`, `MODE == 3` for `ver(1,0)`) or horizontal (`MODE == 2` for
@@ -802,7 +732,8 @@ fn hor_block_c<
 }
 
 /// The run-time-shape twin, sample by sample through [`RefSamples::at`]; cold.
-#[allow(dead_code)]
+#[cold]
+#[inline(never)]
 fn hor_any_c<S: RefSamples + Copy, const AVG: usize>(
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
@@ -861,7 +792,8 @@ fn ver_block_c<
 }
 
 /// The run-time-shape twin; see [`hor_any_c`].
-#[allow(dead_code)]
+#[cold]
+#[inline(never)]
 fn ver_any_c<S: RefSamples + Copy, const AVG: usize>(
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
@@ -918,14 +850,19 @@ fn cen_block_c<
     }
 }
 
-/// The run-time-shape twin; see [`hor_any_c`].
-#[allow(dead_code)]
+/// The run-time-shape twin; see [`hor_any_c`]. The `width <= 17` contract sizes `iTmp`.
+#[cold]
+#[inline(never)]
 fn cen_any_c<S: RefSamples + Copy>(
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
     width: usize,
     height: usize,
 ) {
+    assert!(
+        width <= 17,
+        "mc_hor_ver22 width {width} exceeds the 17 iTmp is sized for"
+    );
     let n = width + 5;
     let mut iTmp = [0i16; 17 + 5];
     for dy in 0..height as isize {
@@ -962,7 +899,8 @@ fn avg_block_c<A: RefSamples, B: RefSamples, const W: usize, const H: usize>(
 }
 
 /// The run-time-shape twin; see [`hor_any_c`].
-#[allow(dead_code)]
+#[cold]
+#[inline(never)]
 fn avg_any_c<A: RefSamples, B: RefSamples>(
     dst: &mut PlaneCursorMut<'_>,
     a: &A,
@@ -1011,7 +949,8 @@ fn chroma_block_c<
 }
 
 /// The run-time-shape twin; see [`hor_any_c`].
-#[allow(dead_code)]
+#[cold]
+#[inline(never)]
 fn chroma_any_c<S: RefSamples + Copy>(
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
@@ -1054,15 +993,6 @@ impl McLeaves for ScalarLeaves {
         hor_block_c::<S, W, SW, H, AVG>(src, dst)
     }
     #[inline(always)]
-    fn hor_any<S: RefSamples + Copy, const AVG: usize>(
-        src: &S,
-        dst: &mut PlaneCursorMut<'_>,
-        width: usize,
-        height: usize,
-    ) {
-        hor_any_c::<S, AVG>(src, dst, width, height)
-    }
-    #[inline(always)]
     fn ver<
         S: RefSamples + Copy,
         const W: usize,
@@ -1074,15 +1004,6 @@ impl McLeaves for ScalarLeaves {
         dst: &mut PlaneCursorMut<'_>,
     ) {
         ver_block_c::<S, W, H, SH, AVG>(src, dst)
-    }
-    #[inline(always)]
-    fn ver_any<S: RefSamples + Copy, const AVG: usize>(
-        src: &S,
-        dst: &mut PlaneCursorMut<'_>,
-        width: usize,
-        height: usize,
-    ) {
-        ver_any_c::<S, AVG>(src, dst, width, height)
     }
     #[inline(always)]
     fn cen<
@@ -1098,31 +1019,12 @@ impl McLeaves for ScalarLeaves {
         cen_block_c::<S, W, SW, H, SH>(src, dst)
     }
     #[inline(always)]
-    fn cen_any<S: RefSamples + Copy>(
-        src: &S,
-        dst: &mut PlaneCursorMut<'_>,
-        width: usize,
-        height: usize,
-    ) {
-        cen_any_c::<S>(src, dst, width, height)
-    }
-    #[inline(always)]
     fn avg<A: RefSamples, B: RefSamples, const W: usize, const H: usize>(
         dst: &mut PlaneCursorMut<'_>,
         a: &A,
         b: &B,
     ) {
         avg_block_c::<A, B, W, H>(dst, a, b)
-    }
-    #[inline(always)]
-    fn avg_any<A: RefSamples, B: RefSamples>(
-        dst: &mut PlaneCursorMut<'_>,
-        a: &A,
-        b: &B,
-        width: usize,
-        height: usize,
-    ) {
-        avg_any_c::<A, B>(dst, a, b, width, height)
     }
     #[inline(always)]
     fn chroma<
@@ -1137,16 +1039,6 @@ impl McLeaves for ScalarLeaves {
         w: &[u8; 4],
     ) {
         chroma_block_c::<S, W, SW, H, SH>(src, dst, w)
-    }
-    #[inline(always)]
-    fn chroma_any<S: RefSamples + Copy>(
-        src: &S,
-        dst: &mut PlaneCursorMut<'_>,
-        w: &[u8; 4],
-        width: usize,
-        height: usize,
-    ) {
-        chroma_any_c::<S>(src, dst, w, width, height)
     }
 }
 
@@ -1481,9 +1373,11 @@ fn luma_shaped<
     }
 }
 
-/// The run-time-shape twin of [`luma_shaped`] — the same sixteen arms over the `_any`
-/// leaves and the same 16-stride scratch; cold.
-fn luma_any<L: McLeaves, S: RefSamples + Copy>(
+/// The run-time-shape twin of [`luma_shaped`] — the same sixteen arms over the cold
+/// scalar `*_any_c` helpers and the same 16-stride scratch.
+#[cold]
+#[inline(never)]
+fn luma_any<S: RefSamples + Copy>(
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
     mv_x: i16,
@@ -1495,17 +1389,17 @@ fn luma_any<L: McLeaves, S: RefSamples + Copy>(
     let (qx, qy) = ((mv_x & 0x03) as u8, (mv_y & 0x03) as u8);
     macro_rules! hor_to {
         ($t:expr, $s:expr) => {
-            L::hor_any::<_, 0>(&$s, &mut PlaneCursorMut::new(&mut $t, 0, 16), w, h)
+            hor_any_c::<_, 0>(&$s, &mut PlaneCursorMut::new(&mut $t, 0, 16), w, h)
         };
     }
     macro_rules! ver_to {
         ($t:expr, $s:expr) => {
-            L::ver_any::<_, 0>(&$s, &mut PlaneCursorMut::new(&mut $t, 0, 16), w, h)
+            ver_any_c::<_, 0>(&$s, &mut PlaneCursorMut::new(&mut $t, 0, 16), w, h)
         };
     }
     macro_rules! cen_to {
         ($t:expr, $s:expr) => {
-            L::cen_any(&$s, &mut PlaneCursorMut::new(&mut $t, 0, 16), w, h)
+            cen_any_c(&$s, &mut PlaneCursorMut::new(&mut $t, 0, 16), w, h)
         };
     }
     macro_rules! plane {
@@ -1515,68 +1409,52 @@ fn luma_any<L: McLeaves, S: RefSamples + Copy>(
     }
     match (qx, qy) {
         (0, 0) => mc_copy(src, dst, w, h),
-        (0, 1) if L::FUSED_QPEL => L::ver_any::<_, 2>(src, dst, w, h),
-        (0, 3) if L::FUSED_QPEL => L::ver_any::<_, 3>(src, dst, w, h),
-        (1, 0) if L::FUSED_QPEL => L::hor_any::<_, 2>(src, dst, w, h),
-        (3, 0) if L::FUSED_QPEL => L::hor_any::<_, 3>(src, dst, w, h),
-        (0, 1) => {
-            ver_to!(p, *src);
-            L::avg_any(dst, src, &plane!(p), w, h)
-        }
-        (0, 2) => L::ver_any::<_, 0>(src, dst, w, h),
-        (0, 3) => {
-            ver_to!(p, *src);
-            L::avg_any(dst, &src.advance(0, 1), &plane!(p), w, h)
-        }
-        (1, 0) => {
-            hor_to!(p, *src);
-            L::avg_any(dst, src, &plane!(p), w, h)
-        }
+        (0, 1) => ver_any_c::<_, 2>(src, dst, w, h),
+        (0, 2) => ver_any_c::<_, 0>(src, dst, w, h),
+        (0, 3) => ver_any_c::<_, 3>(src, dst, w, h),
+        (1, 0) => hor_any_c::<_, 2>(src, dst, w, h),
         (1, 1) => {
             hor_to!(p, *src);
             ver_to!(q, *src);
-            L::avg_any(dst, &plane!(p), &plane!(q), w, h)
+            avg_any_c(dst, &plane!(p), &plane!(q), w, h)
         }
         (1, 2) => {
             ver_to!(p, *src);
             cen_to!(q, *src);
-            L::avg_any(dst, &plane!(p), &plane!(q), w, h)
+            avg_any_c(dst, &plane!(p), &plane!(q), w, h)
         }
         (1, 3) => {
             hor_to!(p, src.advance(0, 1));
             ver_to!(q, *src);
-            L::avg_any(dst, &plane!(p), &plane!(q), w, h)
+            avg_any_c(dst, &plane!(p), &plane!(q), w, h)
         }
-        (2, 0) => L::hor_any::<_, 0>(src, dst, w, h),
+        (2, 0) => hor_any_c::<_, 0>(src, dst, w, h),
         (2, 1) => {
             hor_to!(p, *src);
             cen_to!(q, *src);
-            L::avg_any(dst, &plane!(p), &plane!(q), w, h)
+            avg_any_c(dst, &plane!(p), &plane!(q), w, h)
         }
-        (2, 2) => L::cen_any(src, dst, w, h),
+        (2, 2) => cen_any_c(src, dst, w, h),
         (2, 3) => {
             hor_to!(p, src.advance(0, 1));
             cen_to!(q, *src);
-            L::avg_any(dst, &plane!(p), &plane!(q), w, h)
+            avg_any_c(dst, &plane!(p), &plane!(q), w, h)
         }
-        (3, 0) => {
-            hor_to!(p, *src);
-            L::avg_any(dst, &src.advance(1, 0), &plane!(p), w, h)
-        }
+        (3, 0) => hor_any_c::<_, 3>(src, dst, w, h),
         (3, 1) => {
             hor_to!(p, *src);
             ver_to!(q, src.advance(1, 0));
-            L::avg_any(dst, &plane!(p), &plane!(q), w, h)
+            avg_any_c(dst, &plane!(p), &plane!(q), w, h)
         }
         (3, 2) => {
             ver_to!(p, src.advance(1, 0));
             cen_to!(q, *src);
-            L::avg_any(dst, &plane!(p), &plane!(q), w, h)
+            avg_any_c(dst, &plane!(p), &plane!(q), w, h)
         }
         _ => {
             hor_to!(p, src.advance(0, 1));
             ver_to!(q, src.advance(1, 0));
-            L::avg_any(dst, &plane!(p), &plane!(q), w, h)
+            avg_any_c(dst, &plane!(p), &plane!(q), w, h)
         }
     }
 }
@@ -1605,7 +1483,7 @@ pub fn mc_luma_with<L: McLeaves, S: RefSamples + Copy>(
         (4, 4) => luma_shaped::<L, S, 4, 9, 4, 9>(src, dst, mv_x, mv_y),
         _ => {
             note_runtime_shape();
-            luma_any::<L, S>(src, dst, mv_x, mv_y, width, height)
+            luma_any::<S>(src, dst, mv_x, mv_y, width, height)
         }
     }
 }

@@ -42,28 +42,30 @@
 use std::sync::atomic::{AtomicI32, AtomicU16, Ordering};
 
 use crate::common::wels_common_defs::{EWelsNalRefIdc, EWelsNalUnitType};
+pub use crate::encoder::encoder_context::sWelsEncCtx;
+use crate::encoder::error_code::{
+    ENC_RETURN_MEMALLOCERR, ENC_RETURN_SUCCESS, ENC_RETURN_UNEXPECTED,
+};
+pub use crate::encoder::md::SMB;
 use crate::encoder::nal_encap::{
     WelsEncodeNal, WelsLoadNalForSlice, WelsUnloadNalForSlice, WelsWriteSVCPrefixNal,
 };
 use crate::encoder::picture::SlicePicBands;
+pub use crate::encoder::rc::SWelsSvcRc;
+pub use crate::encoder::svc_encode_slice::SDqLayer;
+pub use crate::encoder::svc_encode_slice::SSlice;
 use crate::encoder::svc_encode_slice::{
     InitOneSliceInThread, SetSliceBoundaryInfo, TakenFramePics, WelsCodeOneSlice,
     current_layer_ref, with_sea_scratch,
 };
-use crate::encoder::svc_motion_estimate::SeaScratch;
-use crate::encoder::vlc_encoder::BsWriter;
-use crate::encoder::wels_encoder_ext::WelsTime;
-pub const ENC_RETURN_UNEXPECTED: i32 = 0x04;
-pub use crate::encoder::encoder_context::sWelsEncCtx;
-pub use crate::encoder::md::SMB;
-pub use crate::encoder::rc::SWelsSvcRc;
-pub use crate::encoder::svc_encode_slice::SDqLayer;
-pub use crate::encoder::svc_encode_slice::SSlice;
 use crate::encoder::svc_encode_slice::{LayerIdx, set_current_layer};
 use crate::encoder::svc_encode_slice::{
     ReallocateSliceInThread, SSliceBufferInfo, UpdateMbNeighbor, current_layer_expect,
     current_layer_expect_mut, slice_in_layer_mut,
 };
+use crate::encoder::svc_motion_estimate::SeaScratch;
+use crate::encoder::vlc_encoder::BsWriter;
+use crate::encoder::wels_encoder_ext::WelsTime;
 use crate::{MAX_SPATIAL_LAYER_NUM, RCMode, SLayerBSInfo, SliceMode};
 
 // ============================================================================
@@ -84,9 +86,6 @@ pub use crate::encoder::wels_encoder_ext::MAX_SLICES_NUM;
 use crate::encoder::worker_pool::WorkerPool;
 use crate::safe::mb_grid::MbArray;
 pub const MAX_DEPENDENCY_LAYER: usize = 4;
-
-pub const ENC_RETURN_SUCCESS: i32 = 0;
-pub const ENC_RETURN_MEMALLOCERR: i32 = 0x01;
 
 /// `DEFAULT_MAXPACKETSIZE_CONSTRAINT` — `svc_enc_slice_segment.h:67`, in bytes.
 pub const DEFAULT_MAXPACKETSIZE_CONSTRAINT: u32 = 1200;
@@ -800,16 +799,14 @@ struct FixedSliceJob<'a, 'mb> {
 
 /// One worker's share of a frame in `SM_SIZELIMITED_SLICE` mode.
 ///
-/// Worker `p` owns partition `p`, bank `p`, bs slot `p`, optional CABAC restore
-/// scratch, optional MB window (`None` for empty partitions), and disjoint
-/// MB-row picture bands `bands`.
+/// Worker `p` owns partition `p`, bank `p`, bs slot `p`, optional MB window
+/// (`None` for empty partitions), and disjoint MB-row picture bands `bands`.
 struct SizeLimitedJob<'a> {
     pCtx: &'a sWelsEncCtx,
     pBsBuf: &'a mut [u8],
     pSeaScratch: &'a mut SeaScratch,
     pMb: Option<crate::safe::mb_grid::MbWindow<'a, SMB>>,
     bands: SlicePicBands<'a>,
-    pDynBsBuf: Option<&'a mut [u8]>,
     pBank: &'a mut SSliceBufferInfo,
     iBsSlot: i32,
     iPartitionIdx: i32,
@@ -912,14 +909,13 @@ impl Drop for FixedForkGuard<'_> {
 }
 
 /// RAII restore guard for [`EncodeSizeLimitedSlicesForked`]: moves the worker
-/// bs scratch buffers, CABAC restore buffers, SEA scratch buffers, per-partition
-/// slice banks, MB grid, and mutable picture planes out of `sWelsEncCtx` and
-/// restores them unconditionally on return or panic unwind.
+/// bs scratch buffers, SEA scratch buffers, per-partition slice banks, MB grid,
+/// and mutable picture planes out of `sWelsEncCtx` and restores them
+/// unconditionally on return or panic unwind.
 struct SizeLimitedForkGuard<'ctx> {
     pCtx: &'ctx mut sWelsEncCtx,
     width: usize,
     bs_bufs: [Vec<u8>; MAX_THREADS_NUM],
-    dyn_bufs: [Vec<u8>; MAX_THREADS_NUM],
     sea_scratches: [SeaScratch; MAX_THREADS_NUM],
     banks: [SSliceBufferInfo; MAX_THREADS_NUM],
     mb_data: MbArray<SMB>,
@@ -936,10 +932,6 @@ impl<'ctx> SizeLimitedForkGuard<'ctx> {
                 debug_assert!(!buf.is_empty(), "job slot {k} has no buffer behind it");
                 *slot = buf;
             }
-        }
-        let mut dyn_bufs: [Vec<u8>; MAX_THREADS_NUM] = std::array::from_fn(|_| Vec::new());
-        for (k, slot) in dyn_bufs[..width].iter_mut().enumerate() {
-            *slot = std::mem::take(&mut pCtx.pDynamicBsBuffer[k]);
         }
         let mut sea_scratches: [SeaScratch; MAX_THREADS_NUM] =
             std::array::from_fn(|_| SeaScratch::default());
@@ -960,7 +952,6 @@ impl<'ctx> SizeLimitedForkGuard<'ctx> {
             pCtx,
             width,
             bs_bufs,
-            dyn_bufs,
             sea_scratches,
             banks,
             mb_data,
@@ -979,9 +970,6 @@ impl Drop for SizeLimitedForkGuard<'_> {
             for (k, slot) in self.bs_bufs[..self.width].iter_mut().enumerate() {
                 pSmt.pThreadBsBuffer[k] = std::mem::take(slot);
             }
-        }
-        for (k, slot) in self.dyn_bufs[..self.width].iter_mut().enumerate() {
-            self.pCtx.pDynamicBsBuffer[k] = std::mem::take(slot);
         }
         let pCurDq = current_layer_expect_mut(self.pCtx);
         pCurDq.sMbDataP = std::mem::replace(&mut self.mb_data, MbArray::empty());
@@ -1088,8 +1076,7 @@ fn EncodeOneSliceInJob(
         }
         WelsLoadNalForSlice(&mut pSlice.sSliceBs, eNalType as i32, eNalRefIdc as i32);
         debug_assert_eq!(iSliceIdx, pSlice.iSliceIdx);
-        // `None` restore scratch: the fixed loops never use it. `None`
-        // next-slice too — the fixed modes never hit the dynamic boundary, so
+        // `None` next-slice: the fixed modes never hit the dynamic boundary, so
         // `AddSliceBoundary` never fires here.
         let mut iReturn = with_sea_scratch(pSeaScratch, pSlice, |pSlice| {
             WelsCodeOneSlice(
@@ -1100,7 +1087,6 @@ fn EncodeOneSliceInJob(
                 &mut pCtxOutBs,
                 &mut mb_run,
                 bands,
-                None,
                 None,
             )
         });
@@ -1837,9 +1823,6 @@ fn EncodeOnePartitionSizeLimited(
     // `iDiffMbIdx == 0` guard, where the partition is known to hold an MB window.
     pMb: Option<crate::safe::mb_grid::MbWindow<'_, SMB>>,
     bands: &mut SlicePicBands<'_>,
-    // This partition's CABAC restore scratch, taken from the context beside the
-    // bitstream slot — reborrowed per coded slice below.
-    mut pRestoreBuf: Option<&mut [u8]>,
     // This worker's slice bank, owned: the size-limited mode grows its bank
     // in-fork. The bank leaves the layer before the spawn (`std::mem::take`,
     // like the grid and the scratch), the growth is an ordinary `Vec` resize on
@@ -1951,7 +1934,6 @@ fn EncodeOnePartitionSizeLimited(
                     &mut pCtxOutBs,
                     &mut mb_window,
                     bands,
-                    pRestoreBuf.as_deref_mut(),
                     pNextSlice,
                 )
             });
@@ -2065,7 +2047,6 @@ pub fn EncodeSizeLimitedSlicesForked(pCtx: &mut sWelsEncCtx, kiPartitionCnt: i32
         let SizeLimitedForkGuard {
             pCtx,
             bs_bufs,
-            dyn_bufs,
             sea_scratches,
             banks,
             mb_data,
@@ -2129,22 +2110,15 @@ pub fn EncodeSizeLimitedSlicesForked(pCtx: &mut sWelsEncCtx, kiPartitionCnt: i32
 
             let mut jobs: [Option<SizeLimitedJob<'_>>; MAX_THREADS_NUM] =
                 std::array::from_fn(|_| None);
-            for (k, ((((((buf, sea_scratch), mb), bands), dynbuf), bank), job_slot)) in bs_bufs
-                [..iWidthU]
+            for (k, (((((buf, sea_scratch), mb), bands), bank), job_slot)) in bs_bufs[..iWidthU]
                 .iter_mut()
                 .zip(sea_scratches[..iWidthU].iter_mut())
                 .zip(vMbPerWorker[..iWidthU].iter_mut())
                 .zip(vBands[..iWidthU].iter_mut())
-                .zip(dyn_bufs[..iWidthU].iter_mut())
                 .zip(banks[..iWidthU].iter_mut())
                 .zip(jobs[..iWidthU].iter_mut())
                 .enumerate()
             {
-                let dynbuf = if dynbuf.is_empty() {
-                    None
-                } else {
-                    Some(dynbuf.as_mut_slice())
-                };
                 debug_assert!(
                     pCtx.pSliceThreading
                         .as_deref()
@@ -2157,7 +2131,6 @@ pub fn EncodeSizeLimitedSlicesForked(pCtx: &mut sWelsEncCtx, kiPartitionCnt: i32
                     pSeaScratch: sea_scratch,
                     pMb: mb.take(),
                     bands: std::mem::replace(bands, SlicePicBands::empty()),
-                    pDynBsBuf: dynbuf,
                     pBank: bank,
                     iBsSlot: k as i32,
                     iPartitionIdx: k as i32,
@@ -2178,7 +2151,6 @@ pub fn EncodeSizeLimitedSlicesForked(pCtx: &mut sWelsEncCtx, kiPartitionCnt: i32
                         job.pBsBuf,
                         job.pMb.take(),
                         &mut job.bands,
-                        job.pDynBsBuf.take(),
                         job.pBank,
                         &mut sea_scratch.scratch,
                     );
@@ -2567,8 +2539,8 @@ mod tests {
     }
 
     /// RAII fork guards (`FixedForkGuard` and `SizeLimitedForkGuard`) unconditionally
-    /// restore `pThreadBsBuffer`, slice banks, `sMbDataP`, `pDynamicBsBuffer`, and
-    /// picture planes back into `sWelsEncCtx` even when a panic unwinds.
+    /// restore `pThreadBsBuffer`, slice banks, `sMbDataP`, and picture planes back
+    /// into `sWelsEncCtx` even when a panic unwinds.
     #[test]
     #[cfg(panic = "unwind")]
     fn fork_guards_restore_context_on_panic_unwind() {
@@ -2661,8 +2633,6 @@ mod tests {
         // 2. SizeLimitedForkGuard unwind restoration.
         let mut ctx = make_mt_ctx(SliceMode::SM_SIZELIMITED_SLICE);
         let bs0_len = ctx.pSliceThreading.as_deref().unwrap().pThreadBsBuffer[0].len();
-        let dyn0_len = ctx.pDynamicBsBuffer[0].len();
-        let dyn1_len = ctx.pDynamicBsBuffer[1].len();
         let bank0_len = current_layer_expect(&ctx).sSliceBufferInfo[0]
             .pSliceBuffer
             .len();
@@ -2674,7 +2644,7 @@ mod tests {
         ctx.sSeaScratch[1].reserve_for_test(512);
         let sea0_cap = ctx.sSeaScratch[0].capacity();
         let sea1_cap = ctx.sSeaScratch[1].capacity();
-        assert!(bs0_len > 0 && dyn0_len > 0 && dyn1_len > 0 && bank0_len > 0 && bank1_len > 0);
+        assert!(bs0_len > 0 && bank0_len > 0 && bank1_len > 0);
 
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = SizeLimitedForkGuard::take(&mut ctx, 2);
@@ -2685,8 +2655,6 @@ mod tests {
             ctx.pSliceThreading.as_deref().unwrap().pThreadBsBuffer[0].len(),
             bs0_len
         );
-        assert_eq!(ctx.pDynamicBsBuffer[0].len(), dyn0_len);
-        assert_eq!(ctx.pDynamicBsBuffer[1].len(), dyn1_len);
         assert_eq!(ctx.sSeaScratch[0].capacity(), sea0_cap);
         assert_eq!(ctx.sSeaScratch[1].capacity(), sea1_cap);
         assert_eq!(
@@ -2776,7 +2744,6 @@ mod tests {
                 &mut bs_buf,
                 None,
                 &mut bands,
-                None,
                 &mut empty_bank,
                 &mut sea_scratch,
             ),
@@ -2798,7 +2765,6 @@ mod tests {
                 &mut bs_buf,
                 None,
                 &mut bands,
-                None,
                 &mut one_slot_bank,
                 &mut sea_scratch,
             ),

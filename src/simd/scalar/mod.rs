@@ -12,7 +12,6 @@
 #![forbid(unsafe_code)]
 #![allow(non_snake_case)]
 
-pub mod copy;
 pub mod dct;
 pub mod deblock;
 pub mod intra_pred;

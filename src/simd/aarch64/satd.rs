@@ -27,7 +27,7 @@
 
 use core::arch::aarch64::*;
 
-use super::lanes::{ld8, ld16};
+use super::lanes::{ld8, ld16, pair4_arr};
 use super::neon_token;
 use crate::safe::plane::{BlockRows, RefSamples};
 use crate::simd::{simd_entry, tokens::NeonToken};
@@ -37,11 +37,10 @@ use crate::simd::{simd_entry, tokens::NeonToken};
 #[target_feature(enable = "neon")]
 fn rows4x4<S: RefSamples>(c: &S) -> (uint8x8_t, uint8x8_t) {
     let s = c.span::<4, 4>(0, 0);
-    let mut a = [0u8; 16];
-    for i in 0..4 {
-        a[i * 4..][..4].copy_from_slice(&s.row::<4>(i, 0));
-    }
-    (ld8(&a[..8]), ld8(&a[8..]))
+    (
+        pair4_arr(s.row::<4>(0, 0), s.row::<4>(1, 0)),
+        pair4_arr(s.row::<4>(2, 0), s.row::<4>(3, 0)),
+    )
 }
 
 simd_entry! {

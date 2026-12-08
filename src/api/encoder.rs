@@ -108,10 +108,28 @@ impl Encoder {
         self.0.EncodeFrame(src, bs)
     }
 
+    /// Like [`Self::encode_frame`], assuming `bs` has already been zero-initialized
+    /// by the caller (e.g. via `ptr::write_bytes` at the C++ FFI boundary).
+    #[cfg(feature = "cxx-api")]
+    pub(crate) fn encode_frame_prezeroed(
+        &mut self,
+        src: &SourcePicture<'_>,
+        bs: &mut SFrameBSInfo,
+    ) -> i32 {
+        self.0.EncodeFramePrezeroed(src, bs)
+    }
+
     /// Emits SPS/PPS into `bs`, with the same single-call output window as
     /// [`Self::encode_frame`].
     pub fn encode_parameter_sets(&mut self, bs: &mut SFrameBSInfo) -> i32 {
         self.0.EncodeParameterSets(bs)
+    }
+
+    /// Like [`Self::encode_parameter_sets`], assuming `bs` has already been
+    /// zero-initialized by the caller.
+    #[cfg(feature = "cxx-api")]
+    pub(crate) fn encode_parameter_sets_prezeroed(&mut self, bs: &mut SFrameBSInfo) -> i32 {
+        self.0.EncodeParameterSetsPrezeroed(bs)
     }
 
     /// Forces the next encoded frame on `layer_id` (or all layers) to be an IDR

@@ -69,19 +69,9 @@ pub use crate::decoder::decode_slice::{
     MB_TYPE_8x8, MB_TYPE_8x8_REF0, MB_TYPE_8x16, MB_TYPE_16x8, MB_TYPE_16x16, MB_TYPE_SKIP,
 };
 
-// Error Codes
+// Error Codes & Decoding Status Flags
 pub use crate::decoder::error_code::ERR_NONE;
 use crate::decoder::error_code::*;
-
-// Bitmask Error Status Flags
-pub const dsErrorFree: i32 = 0x00;
-pub const dsFramePending: i32 = 0x01;
-pub const dsRefLost: i32 = 0x02;
-pub const dsBitstreamError: i32 = 0x04;
-pub const dsNoParamSets: i32 = 0x10;
-pub const dsDataErrorConcealed: i32 = 0x20;
-pub const dsRefListNullPtrs: i32 = 0x40;
-pub const dsOutOfMemory: i32 = 0x4000;
 
 // MMCO Types
 pub const MMCO_END: u32 = 0;
@@ -404,12 +394,17 @@ pub fn WelsDecodeSlice(
     pCurDqLayer: Option<&mut DqLayerState>,
     bFreshSlice: bool,
     pCurNal: Option<usize>,
+    bReconstruct: bool,
 ) -> i32 {
     {
         match pCurDqLayer {
-            Some(dq) => {
-                crate::decoder::decode_slice::WelsDecodeSlice(pCtx, dq, bFreshSlice, pCurNal)
-            }
+            Some(dq) => crate::decoder::decode_slice::WelsDecodeSlice(
+                pCtx,
+                dq,
+                bFreshSlice,
+                pCurNal,
+                bReconstruct,
+            ),
             None => ERR_NONE,
         }
     }
@@ -1235,7 +1230,10 @@ pub fn DecodeFrameConstruction(
         if pCtx.bInstantDecFlag {
             return ERR_INFO_MB_NUM_INADEQUATE;
         }
-    } else if pCurDq.sLayerInfo.sNalHeaderExt.bIdrFlag && pCtx.iErrorCode == dsErrorFree {
+    } else if pCurDq.sLayerInfo.sNalHeaderExt.bIdrFlag
+        && pCtx.iErrorCode == dsErrorFree
+        && !pic.bSliceReconDamaged
+    {
         pic.bIsComplete = true;
         pCtx.bFreezeOutput = false;
     }
@@ -4003,16 +4001,16 @@ pub fn DecodeCurrentAccessUnit(
                 if let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec) {
                     pDec.pRefPic[LIST_0] = [None; MAX_DPB_COUNT];
                     pDec.pRefPic[LIST_1] = [None; MAX_DPB_COUNT];
-                    // The per-8x8 reference pictures are written by
-                    // `WelsRecordRefPicturesSlice` only for the macroblocks a slice
-                    // actually covers, and pictures come out of a pool, so the picture
-                    // starts with "no reference" everywhere rather than with the
-                    // previous tenant's handles.
+                    // Pictures come out of a pool; mark any previously written list
+                    // dirty so `WelsRecordRefPicturesSlice` clears it lazily only if
+                    // an inter slice needs it without overwriting the whole picture.
                     for listIdx in LIST_0..LIST_A {
-                        pDec.pRefPicture[listIdx].as_mut_slice().fill([None; 4]);
+                        pDec.ref_pic_dirty[listIdx] |= pDec.ref_pic_written[listIdx];
+                        pDec.ref_pic_written[listIdx] = false;
                     }
                     pDec.iMbEcedNum = 0;
                     pDec.iMbEcedPropNum = 0;
+                    pDec.bSliceReconDamaged = false;
                 }
             }
 
@@ -4232,8 +4230,14 @@ pub fn DecodeCurrentAccessUnit(
                         ComputeColocatedTemporalScaling(pCtx, dq_cur.as_deref_mut());
                     }
 
-                    iRet =
-                        WelsDecodeSlice(pCtx, dq_cur.as_deref_mut(), bFreshSliceAvailable, pNalCur);
+                    let bFuseRecon = iThreadCount <= 1 && bReconstructSlice;
+                    iRet = WelsDecodeSlice(
+                        pCtx,
+                        dq_cur.as_deref_mut(),
+                        bFreshSliceAvailable,
+                        pNalCur,
+                        bFuseRecon,
+                    );
 
                     if iRet != ERR_NONE {
                         bAllRefComplete = false;
@@ -4293,7 +4297,7 @@ pub fn DecodeCurrentAccessUnit(
             }
 
             if let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec) {
-                pDec.bIsComplete = bAllRefComplete;
+                pDec.bIsComplete = bAllRefComplete && !pDec.bSliceReconDamaged;
             }
             if pCtx.pDec.is_some() && !bAllRefComplete {
                 pCtx.iErrorCode |= dsDataErrorConcealed;
@@ -4726,7 +4730,7 @@ mod tests {
             assert!(
                 layer
                     .grid
-                    .scaled_tcoeff
+                    .nzc
                     .as_slice()
                     .iter()
                     .all(|mb| mb.iter().all(|&c| c == 0))
@@ -4812,7 +4816,7 @@ mod tests {
                 let mut ctx = SWelsDecoderContext::new_boxed();
                 let pCtx = &mut *ctx;
                 assert_eq!(WelsTargetSliceConstruction(pCtx, None), ERR_NONE);
-                assert_eq!(WelsDecodeSlice(pCtx, None, true, None), ERR_NONE);
+                assert_eq!(WelsDecodeSlice(pCtx, None, true, None, true), ERR_NONE);
                 assert_eq!(WelsInitRefList(pCtx, None, 0), ERR_NONE);
                 assert_eq!(WelsInitBSliceRefList(pCtx, None, 0), ERR_NONE);
                 assert_eq!(WelsReorderRefList(pCtx, None), ERR_INFO_INVALID_PTR);

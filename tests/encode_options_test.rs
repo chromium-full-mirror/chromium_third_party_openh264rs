@@ -9,6 +9,7 @@
 mod common;
 
 use common::frame_gen::{fill_camera_frame, fill_screen_frame, fill_seeded_noise};
+use common::valid_size;
 use openh264rs::api::codec_api::*;
 use openh264rs::api::{Decoder, Encoder};
 
@@ -176,10 +177,6 @@ pub(crate) fn test_set_get_option_matches_cxx_for_every_option() {
 // ============================================================================
 // Shared helpers for `EncodeDecodeTestAPI` ports (`test/api/encode_options_test.cpp`)
 // ============================================================================
-
-fn valid_size(size: i32) -> i32 {
-    if size > 16 { size } else { 16 }
-}
 
 fn prepare_param_default(
     encoder: &Encoder,

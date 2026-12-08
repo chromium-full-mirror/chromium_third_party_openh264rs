@@ -159,14 +159,6 @@ pub struct SDeblockingFilter {
     pub iSliceBetaOffset: i8,
     pub iChromaQP: [i8; 2],
     pub iLumaQP: i8,
-
-    /// The two reference lists as identities, snapshotted at filter init.
-    ///
-    /// Boundary strength only asks whether two entries name the same reference
-    /// picture; `None` is an empty slot, and every non-null entry is a pool picture,
-    /// so `Option<PicId>` equality is picture identity. Nothing writes a reference
-    /// list during deblocking, so the snapshot stays valid.
-    pub ref_ids: [[Option<PicId>; MAX_DPB_COUNT]; LIST_A],
 }
 
 pub use crate::decoder::parameter_sets::SPosOffset;
@@ -806,7 +798,7 @@ pub struct SliceCtx<'a> {
     /// never written again.
     pub pVlcTable: &'a SVlcTable,
     pub pDequant_coeff_buffer4x4: &'a [[[u32; 16]; 52]; 6],
-    pub pDequant_coeff_buffer8x8: &'a [[[u16; 64]; 52]; 6],
+    pub pDequant_coeff_buffer8x8: &'a [[[u16; 64]; 6]; 6],
     pub pGetI16x16LumaPredFunc: &'a [PGetIntraPredFunc; 7],
     pub pGetI4x4LumaPredFunc: &'a [PGetIntraPredFunc; 14],
     pub pGetIChromaPredFunc: &'a [PGetIntraPredFunc; 7],
@@ -965,6 +957,10 @@ pub fn slice_ctx<'a>(pCtx: &'a mut SWelsDecoderContext, reader: Option<&BsReader
     slice_view!(pCtx, reader, iThreadCount)
 }
 
+/// Coded-MB coefficient slots buffered between entropy decode and sample
+/// reconstruction in `WelsDecodeSlice` (128 × 768 B = 96 KiB, L2-resident).
+pub const RECON_COEFF_BATCH: usize = 128;
+
 /// The bracket top's split — the pool's two halves and the view, out of one borrow
 /// of the context.
 #[inline]
@@ -976,6 +972,23 @@ pub fn slice_split<'a>(
     PicRefs<'a>,
     SliceCtx<'a>,
     Option<&'a mut SNalUnit>,
+) {
+    let (pDec, pRefs, view, node, _) = slice_split_decode(pCtx, nal);
+    (pDec, pRefs, view, node)
+}
+
+/// Like [`slice_split`], also yielding the reusable L2-resident coefficient batch
+/// buffer used by `WelsDecodeSlice`.
+#[inline]
+pub fn slice_split_decode<'a>(
+    pCtx: &'a mut SWelsDecoderContext,
+    nal: Option<usize>,
+) -> (
+    Option<&'a mut SPicture>,
+    PicRefs<'a>,
+    SliceCtx<'a>,
+    Option<&'a mut SNalUnit>,
+    &'a mut [[i16; 384]; RECON_COEFF_BATCH],
 ) {
     // Whole-context reads happen before the first field borrow.
     let iThreadCount = crate::decoder::decoder_core::GetThreadCount(pCtx);
@@ -989,7 +1002,8 @@ pub fn slice_split<'a>(
     // The reader travels by value, so the node's borrow leaves with it.
     let reader = node.as_deref().map(|n| n.sNalData.sVclNal.sSliceBitsRead);
     let view = slice_view!(pCtx, reader.as_ref(), iThreadCount);
-    (pDec, pRefs, view, node)
+    let coeff_batch = &mut *pCtx.recon_coeff_batch;
+    (pDec, pRefs, view, node, coeff_batch)
 }
 
 /// The bracket top's split for a scope that writes the picture and reads no
@@ -1166,7 +1180,11 @@ pub struct SWelsDecoderContext {
     /// reaches 1,501,440 (21 bits), so this table uses `u32` rather than upstream's
     /// `uint16_t` (`decoder_context.h:506`).
     pub pDequant_coeff_buffer4x4: Box<[[[u32; 16]; 52]; 6]>,
-    pub pDequant_coeff_buffer8x8: Box<[[[u16; 64]; 52]; 6]>,
+    /// Indexed by `[list][qp % 6][pos]`: 8x8 dequant applies the `qp / 6` shift at use.
+    pub pDequant_coeff_buffer8x8: Box<[[[u16; 64]; 6]; 6]>,
+    /// Reusable L2-resident batch of scaled transform coefficients for
+    /// micro-batched slice decoding and reconstruction.
+    pub recon_coeff_batch: Box<[[i16; 384]; RECON_COEFF_BATCH]>,
     pub dequant_cache_key: Option<(u64, i32, Option<SpsRef>)>,
     pub bDequantCoeff4x4Init: bool,
     pub bUseScalingList: bool,
@@ -1279,7 +1297,8 @@ impl Default for SWelsDecoderContext {
             pECRefPic: [None; 16],
             uiTimeStamp: 0,
             pDequant_coeff_buffer4x4: boxed_array([[0; 16]; 52]),
-            pDequant_coeff_buffer8x8: boxed_array([[0; 64]; 52]),
+            pDequant_coeff_buffer8x8: boxed_array([[0; 64]; 6]),
+            recon_coeff_batch: boxed_array([0; 384]),
             dequant_cache_key: None,
             // `WelsCalcDeqCoeffScalingList` writes both buffers and this flag
             // together.

@@ -49,42 +49,17 @@ pub const LIST_1: usize = 1;
 pub const LIST_A: usize = 2;
 
 use crate::decoder::error_code::{
-    ERR_INFO_REFERENCE_PIC_LOST, ERR_LEVEL_SLICE_DATA, ERR_NONE, GENERATE_ERROR_NO,
+    ERR_INFO_REFERENCE_PIC_LOST, ERR_LEVEL_SLICE_DATA, ERR_NONE, GENERATE_ERROR_NO, dsRefLost,
 };
 
-pub const dsRefLost: i32 = 0x02;
-
 // Macroblock type bitmasks
-pub const MB_TYPE_INTRA4x4: u32 = 0x00000001;
-pub const MB_TYPE_INTRA16x16: u32 = 0x00000002;
-pub const MB_TYPE_INTRA8x8: u32 = 0x00000004;
-pub const MB_TYPE_16x16: u32 = 0x00000008;
-pub const MB_TYPE_16x8: u32 = 0x00000010;
-pub const MB_TYPE_8x16: u32 = 0x00000020;
-pub const MB_TYPE_8x8: u32 = 0x00000040;
-pub const MB_TYPE_8x8_REF0: u32 = 0x00000080;
-pub const MB_TYPE_SKIP: u32 = 0x00000100;
-pub const MB_TYPE_INTRA_PCM: u32 = 0x00000200;
-pub const MB_TYPE_DIRECT: u32 = 0x00000800;
-pub const MB_TYPE_P0L0: u32 = 0x00001000;
-pub const MB_TYPE_P1L0: u32 = 0x00002000;
-pub const MB_TYPE_P0L1: u32 = 0x00004000;
-pub const MB_TYPE_P1L1: u32 = 0x00008000;
-pub const MB_TYPE_L0: u32 = MB_TYPE_P0L0 | MB_TYPE_P1L0;
-pub const MB_TYPE_L1: u32 = MB_TYPE_P0L1 | MB_TYPE_P1L1;
+use crate::common::wels_common_defs::{
+    MB_TYPE_8x8, MB_TYPE_8x8_REF0, MB_TYPE_16x16, MB_TYPE_DIRECT, MB_TYPE_INTER, MB_TYPE_INTRA,
+    MB_TYPE_L0, MB_TYPE_L1, MB_TYPE_P0L0, MB_TYPE_P0L1, MB_TYPE_P1L0, MB_TYPE_SKIP,
+};
 
 pub const SUB_MB_TYPE_8x8: u32 = 0x00000001;
 pub const SUB_MB_TYPE_4x4: u32 = 0x00000008;
-
-pub const MB_TYPE_INTRA: u32 =
-    MB_TYPE_INTRA4x4 | MB_TYPE_INTRA16x16 | MB_TYPE_INTRA8x8 | MB_TYPE_INTRA_PCM;
-pub const MB_TYPE_INTER: u32 = MB_TYPE_16x16
-    | MB_TYPE_16x8
-    | MB_TYPE_8x16
-    | MB_TYPE_8x8
-    | MB_TYPE_8x8_REF0
-    | MB_TYPE_SKIP
-    | MB_TYPE_DIRECT;
 
 pub type MbType = u32;
 pub type SubMbType = u32;

@@ -6,10 +6,7 @@
 //! Scalar forwards for the `dct` kernels.
 
 use crate::decoder::decode_mb_aux::idct_res_add_pred_c;
-use crate::encoder::decode_mb_aux::{
-    idct_four_t4_rec_c, idct_four_t4_rec_in_place_c, idct_rec_i16x16_dc_c, idct_t4_rec_c,
-    idct_t4_rec_on_mb_in_place_c,
-};
+use crate::encoder::decode_mb_aux::{idct_four_t4_rec_c, idct_rec_i16x16_dc_c, idct_t4_rec_c};
 use crate::safe::plane::{PlaneCursor, PlaneCursorMut, SampleCursor};
 
 #[inline(always)]
@@ -35,16 +32,6 @@ pub fn idct_t4_rec(rec: &mut PlaneCursorMut<'_>, pred: &PlaneCursor<'_>, dct: &[
 #[inline(always)]
 pub fn idct_four_t4_rec(rec: &mut PlaneCursorMut<'_>, pred: &PlaneCursor<'_>, dct: &[i16; 64]) {
     idct_four_t4_rec_c(rec, pred, dct)
-}
-
-#[inline(always)]
-pub fn idct_four_t4_rec_in_place(rec: &mut PlaneCursorMut<'_>, dct: &[i16; 64]) {
-    idct_four_t4_rec_in_place_c(rec, dct)
-}
-
-#[inline(always)]
-pub fn idct_t4_rec_on_mb_in_place(rec: &mut PlaneCursorMut<'_>, dct: &[i16; 256]) {
-    idct_t4_rec_on_mb_in_place_c(rec, dct)
 }
 
 #[inline(always)]

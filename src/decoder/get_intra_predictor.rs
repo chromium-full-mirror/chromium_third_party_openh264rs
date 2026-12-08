@@ -37,9 +37,14 @@
  * intra prediction algorithms according to ITU-T H.264 / ISO/IEC 14496-10.
  */
 
+use crate::common::intra_pred_common::{
+    chroma_dc_left_means, chroma_dc_rows, chroma_dc_top_row_from_top, chroma_plane_coeffs,
+    chroma_plane_fill_scalar, fill_chroma_dc_rows, fill_rows, i4x4_dc_left_mean, i4x4_dc_mean,
+    i4x4_dc_top_mean, i4x4_ddl_from_top, i4x4_ddr, i4x4_hd, i4x4_hu, i4x4_vl_from_top, i4x4_vr,
+    i16x16_dc_mean_both, i16x16_dc_mean_left, i16x16_dc_mean_top, i16x16_plane_coeffs,
+    i16x16_plane_fill_scalar, pred_h_in_place, pred_v_in_place, put4,
+};
 use crate::safe::plane::{PlaneCursorMut, RefSamples};
-
-pub use crate::common::macros::WelsClip1;
 
 // ============================================================================
 // Kernels
@@ -57,24 +62,6 @@ fn top4(pred: &PlaneCursorMut<'_>) -> [u8; 4] {
     pred.row_n(-1, 0)
 }
 
-/// The eight samples of the row above a 4x4 block, `dx` in `0..8` — the diagonal
-/// modes read four samples past the block's right edge.
-#[inline]
-fn top8(pred: &PlaneCursorMut<'_>) -> [u8; 8] {
-    pred.row_n(-1, 0)
-}
-
-/// The four samples of the column left of a 4x4 block, `dy` in `0..4`.
-#[inline]
-fn left4(pred: &PlaneCursorMut<'_>) -> [u8; 4] {
-    [
-        pred.at(-1, 0),
-        pred.at(-1, 1),
-        pred.at(-1, 2),
-        pred.at(-1, 3),
-    ]
-}
-
 /// Writes `rows[k]` of a 4x4 block from `list[off[k] .. off[k] + 4]`.
 #[inline]
 fn write4x4_windows(pred: &mut PlaneCursorMut<'_>, list: &[u8], off: [usize; 4]) {
@@ -84,73 +71,50 @@ fn write4x4_windows(pred: &mut PlaneCursorMut<'_>, list: &[u8], off: [usize; 4])
     }
 }
 
-/// Fills all four rows of a 4x4 block with `v`.
-#[inline]
-fn fill4x4(pred: &mut PlaneCursorMut<'_>, v: u8) {
-    for dy in 0..4 {
-        pred.row_mut(dy, 0, 4).fill(v);
-    }
-}
-
 /// C++: `WelsI4x4LumaPredV_c`, `codec/decoder/core/src/get_intra_predictor.cpp`.
+#[inline(always)]
 pub fn i4x4_luma_pred_v(pred: &mut PlaneCursorMut<'_>) {
-    let top = top4(pred);
-    for dy in 0..4 {
-        pred.row_mut(dy, 0, 4).copy_from_slice(&top);
-    }
+    pred_v_in_place::<4>(pred);
 }
 
 /// C++: `WelsI4x4LumaPredH_c`.
+#[inline(always)]
 pub fn i4x4_luma_pred_h(pred: &mut PlaneCursorMut<'_>) {
-    let left = left4(pred);
-    for (dy, &v) in left.iter().enumerate() {
-        pred.row_mut(dy as isize, 0, 4).fill(v);
-    }
+    pred_h_in_place::<4>(pred);
 }
 
 /// C++: `WelsI4x4LumaPredDc_c`.
+#[inline(always)]
 pub fn i4x4_luma_pred_dc(pred: &mut PlaneCursorMut<'_>) {
-    let left = left4(pred);
-    let top = top4(pred);
-    let sum: u32 = left
-        .iter()
-        .chain(top.iter())
-        .map(|&v| v as u32)
-        .sum::<u32>()
-        + 4;
-    fill4x4(pred, (sum >> 3) as u8);
+    let mean = i4x4_dc_mean(pred);
+    fill_rows(pred, 4, &[mean; 4]);
 }
 
 /// C++: `WelsI4x4LumaPredDcLeft_c`.
+#[inline(always)]
 pub fn i4x4_luma_pred_dc_left(pred: &mut PlaneCursorMut<'_>) {
-    let left = left4(pred);
-    let sum: u32 = left.iter().map(|&v| v as u32).sum::<u32>() + 2;
-    fill4x4(pred, (sum >> 2) as u8);
+    let mean = i4x4_dc_left_mean(pred);
+    fill_rows(pred, 4, &[mean; 4]);
 }
 
 /// C++: `WelsI4x4LumaPredDcTop_c`.
+#[inline(always)]
 pub fn i4x4_luma_pred_dc_top(pred: &mut PlaneCursorMut<'_>) {
-    let top = top4(pred);
-    let sum: u32 = top.iter().map(|&v| v as u32).sum::<u32>() + 2;
-    fill4x4(pred, (sum >> 2) as u8);
+    let mean = i4x4_dc_top_mean(&pred.row_n(-1, 0));
+    fill_rows(pred, 4, &[mean; 4]);
 }
 
 /// C++: `WelsI4x4LumaPredDcNA_c` — no neighbours available, so the mid-grey 128.
+#[inline(always)]
 pub fn i4x4_luma_pred_dc_na(pred: &mut PlaneCursorMut<'_>) {
-    fill4x4(pred, 0x80);
+    fill_rows(pred, 4, &[0x80u8; 4]);
 }
 
 /// C++: `WelsI4x4LumaPredDDL_c`.
+#[inline(always)]
 pub fn i4x4_luma_pred_ddl(pred: &mut PlaneCursorMut<'_>) {
-    let t = top8(pred).map(|v| v as u32);
-
-    let mut list = [0u8; 8];
-    for k in 0..6 {
-        list[k] = ((2 + t[k] + t[k + 2] + (t[k + 1] << 1)) >> 2) as u8;
-    }
-    list[6] = ((2 + t[6] + t[7] + (t[7] << 1)) >> 2) as u8;
-
-    write4x4_windows(pred, &list, [0, 1, 2, 3]);
+    let rows = i4x4_ddl_from_top(&pred.row_n(-1, 0));
+    put4(pred, &rows);
 }
 
 /// C++: `WelsI4x4LumaPredDDLTop_c` — the top-right block is unavailable, so `T3`
@@ -179,62 +143,17 @@ pub fn i4x4_luma_pred_ddl_top(pred: &mut PlaneCursorMut<'_>) {
 }
 
 /// C++: `WelsI4x4LumaPredDDR_c`.
+#[inline(always)]
 pub fn i4x4_luma_pred_ddr(pred: &mut PlaneCursorMut<'_>) {
-    let lt = pred.at(-1, -1) as u32;
-    let l = left4(pred).map(|v| v as u32);
-    let t = top4(pred).map(|v| v as u32);
-
-    let tl0 = 1 + lt + l[0];
-    let lt0 = 1 + lt + t[0];
-    let t01 = 1 + t[0] + t[1];
-    let t12 = 1 + t[1] + t[2];
-    let t23 = 1 + t[2] + t[3];
-    let l01 = 1 + l[0] + l[1];
-    let l12 = 1 + l[1] + l[2];
-    let l23 = 1 + l[2] + l[3];
-
-    let list = [
-        ((l12 + l23) >> 2) as u8,
-        ((l01 + l12) >> 2) as u8,
-        ((tl0 + l01) >> 2) as u8,
-        ((tl0 + lt0) >> 2) as u8,
-        ((lt0 + t01) >> 2) as u8,
-        ((t01 + t12) >> 2) as u8,
-        ((t12 + t23) >> 2) as u8,
-        0,
-    ];
-
-    write4x4_windows(pred, &list, [3, 2, 1, 0]);
+    let rows = i4x4_ddr(&*pred);
+    put4(pred, &rows);
 }
 
 /// C++: `WelsI4x4LumaPredVL_c`.
+#[inline(always)]
 pub fn i4x4_luma_pred_vl(pred: &mut PlaneCursorMut<'_>) {
-    let t7: [u8; 7] = pred.row_n(-1, 0);
-    let t = t7.map(|v| v as u32);
-
-    let p = [
-        1 + t[0] + t[1],
-        1 + t[1] + t[2],
-        1 + t[2] + t[3],
-        1 + t[3] + t[4],
-        1 + t[4] + t[5],
-        1 + t[5] + t[6],
-    ];
-
-    let list = [
-        (p[0] >> 1) as u8,
-        (p[1] >> 1) as u8,
-        (p[2] >> 1) as u8,
-        (p[3] >> 1) as u8,
-        (p[4] >> 1) as u8,
-        ((p[0] + p[1]) >> 2) as u8,
-        ((p[1] + p[2]) >> 2) as u8,
-        ((p[2] + p[3]) >> 2) as u8,
-        ((p[3] + p[4]) >> 2) as u8,
-        ((p[4] + p[5]) >> 2) as u8,
-    ];
-
-    write4x4_windows(pred, &list, [0, 5, 1, 6]);
+    let rows = i4x4_vl_from_top(&pred.row_n(-1, 0));
+    put4(pred, &rows);
 }
 
 /// C++: `WelsI4x4LumaPredVLTop_c`.
@@ -265,80 +184,24 @@ pub fn i4x4_luma_pred_vl_top(pred: &mut PlaneCursorMut<'_>) {
 }
 
 /// C++: `WelsI4x4LumaPredVR_c`.
+#[inline(always)]
 pub fn i4x4_luma_pred_vr(pred: &mut PlaneCursorMut<'_>) {
-    let lt = pred.at(-1, -1) as u32;
-    let l = left4(pred).map(|v| v as u32);
-    let t = top4(pred).map(|v| v as u32);
-
-    let list = [
-        ((2 + lt + (l[0] << 1) + l[1]) >> 2) as u8,
-        ((1 + lt + t[0]) >> 1) as u8,
-        ((1 + t[0] + t[1]) >> 1) as u8,
-        ((1 + t[1] + t[2]) >> 1) as u8,
-        ((1 + t[2] + t[3]) >> 1) as u8,
-        ((2 + l[0] + (l[1] << 1) + l[2]) >> 2) as u8,
-        ((2 + l[0] + (lt << 1) + t[0]) >> 2) as u8,
-        ((2 + lt + (t[0] << 1) + t[1]) >> 2) as u8,
-        ((2 + t[0] + (t[1] << 1) + t[2]) >> 2) as u8,
-        ((2 + t[1] + (t[2] << 1) + t[3]) >> 2) as u8,
-    ];
-
-    write4x4_windows(pred, &list, [1, 6, 0, 5]);
+    let rows = i4x4_vr(&*pred);
+    put4(pred, &rows);
 }
 
 /// C++: `WelsI4x4LumaPredHU_c`.
+#[inline(always)]
 pub fn i4x4_luma_pred_hu(pred: &mut PlaneCursorMut<'_>) {
-    let l = left4(pred).map(|v| v as u32);
-
-    let l01 = 1 + l[0] + l[1];
-    let l12 = 1 + l[1] + l[2];
-    let l23 = 1 + l[2] + l[3];
-    let l3 = l[3] as u8;
-
-    let list = [
-        (l01 >> 1) as u8,
-        ((l01 + l12) >> 2) as u8,
-        (l12 >> 1) as u8,
-        ((l12 + l23) >> 2) as u8,
-        (l23 >> 1) as u8,
-        ((1 + l23 + (l[3] << 1)) >> 2) as u8,
-        l3,
-        l3,
-        l3,
-        l3,
-    ];
-
-    write4x4_windows(pred, &list, [0, 2, 4, 6]);
+    let rows = i4x4_hu(&*pred);
+    put4(pred, &rows);
 }
 
 /// C++: `WelsI4x4LumaPredHD_c`.
+#[inline(always)]
 pub fn i4x4_luma_pred_hd(pred: &mut PlaneCursorMut<'_>) {
-    let lt = pred.at(-1, -1) as u32;
-    let l = left4(pred).map(|v| v as u32);
-    let t = top4(pred).map(|v| v as u32);
-
-    let tl0 = 1 + lt + l[0];
-    let lt0 = 1 + lt + t[0];
-    let t01 = 1 + t[0] + t[1];
-    let t12 = 1 + t[1] + t[2];
-    let l01 = 1 + l[0] + l[1];
-    let l12 = 1 + l[1] + l[2];
-    let l23 = 1 + l[2] + l[3];
-
-    let list = [
-        (l23 >> 1) as u8,
-        ((l12 + l23) >> 2) as u8,
-        (l12 >> 1) as u8,
-        ((l01 + l12) >> 2) as u8,
-        (l01 >> 1) as u8,
-        ((tl0 + l01) >> 2) as u8,
-        (tl0 >> 1) as u8,
-        ((tl0 + lt0) >> 2) as u8,
-        ((lt0 + t01) >> 2) as u8,
-        ((t01 + t12) >> 2) as u8,
-    ];
-
-    write4x4_windows(pred, &list, [6, 4, 2, 0]);
+    let rows = i4x4_hd(&*pred);
+    put4(pred, &rows);
 }
 
 // --- 8x8 luma (High Profile) ------------------------------------------------
@@ -693,183 +556,103 @@ pub fn i8x8_luma_pred_hd(pred: &mut PlaneCursorMut<'_>, _tl_avail: bool, tr_avai
 // --- 8x8 chroma -------------------------------------------------------------
 
 /// C++: `WelsIChromaPredV_c`.
+#[inline(always)]
 pub fn chroma_pred_v(pred: &mut PlaneCursorMut<'_>) {
-    let top: [u8; 8] = pred.row_n(-1, 0);
-    for dy in 0..8 {
-        pred.row_mut(dy, 0, 8).copy_from_slice(&top);
-    }
+    pred_v_in_place::<8>(pred);
 }
 
 /// C++: `WelsIChromaPredH_c`.
+#[inline(always)]
 pub fn chroma_pred_h(pred: &mut PlaneCursorMut<'_>) {
-    for dy in 0..8 {
-        let v = pred.at(-1, dy);
-        pred.row_mut(dy, 0, 8).fill(v);
-    }
+    pred_h_in_place::<8>(pred);
 }
 
 /// C++: `WelsIChromaPredPlane_c`.
+#[inline(always)]
 pub fn chroma_pred_plane(pred: &mut PlaneCursorMut<'_>) {
-    let mut h = 0i32;
-    let mut v = 0i32;
-    for i in 0..4i32 {
-        h += (i + 1) * (pred.at(4 + i as isize, -1) as i32 - pred.at(2 - i as isize, -1) as i32);
-        v += (i + 1) * (pred.at(-1, 4 + i as isize) as i32 - pred.at(-1, 2 - i as isize) as i32);
-    }
-
-    let a = (pred.at(-1, 7) as i32 + pred.at(7, -1) as i32) << 4;
-    let b = (17 * h + 16) >> 5;
-    let c = (17 * v + 16) >> 5;
-
-    for i in 0..8i32 {
-        let row = pred.row_mut(i as isize, 0, 8);
-        for j in 0..8i32 {
-            row[j as usize] = WelsClip1((a + b * (j - 3) + c * (i - 3) + 16) >> 5);
-        }
-    }
+    let (top_shift, left_shift, lt_shift) = chroma_plane_coeffs(pred);
+    chroma_plane_fill_scalar(pred, top_shift, left_shift, lt_shift);
 }
 
 /// C++: `WelsIChromaPredDc_c` — four quadrant means, not one.
+#[inline(always)]
 pub fn chroma_pred_dc(pred: &mut PlaneCursorMut<'_>) {
-    let top: [u8; 8] = pred.row_n(-1, 0);
-    let left: [u8; 8] = std::array::from_fn(|i| pred.at(-1, i as isize));
-
-    let sum = |s: &[u8]| s.iter().map(|&v| v as u32).sum::<u32>();
-    let sum_t0 = sum(&top[0..4]);
-    let sum_t1 = sum(&top[4..8]);
-    let sum_l0 = sum(&left[0..4]);
-    let sum_l1 = sum(&left[4..8]);
-
-    let m1 = ((sum_t0 + sum_l0 + 4) >> 3) as u8;
-    let m2 = ((sum_t1 + 2) >> 2) as u8;
-    let m3 = ((sum_l1 + 2) >> 2) as u8;
-    let m4 = ((sum_t1 + sum_l1 + 4) >> 3) as u8;
-
-    let up = [m1, m1, m1, m1, m2, m2, m2, m2];
-    let down = [m3, m3, m3, m3, m4, m4, m4, m4];
-    for dy in 0..8 {
-        let src = if dy < 4 { &up } else { &down };
-        pred.row_mut(dy, 0, 8).copy_from_slice(src);
-    }
+    let (up, down) = chroma_dc_rows(pred);
+    fill_chroma_dc_rows(pred, &up, &down);
 }
 
 /// C++: `WelsIChromaPredDcLeft_c`.
+#[inline(always)]
 pub fn chroma_pred_dc_left(pred: &mut PlaneCursorMut<'_>) {
-    let left: [u8; 8] = std::array::from_fn(|i| pred.at(-1, i as isize));
-    let sum = |s: &[u8]| s.iter().map(|&v| v as u32).sum::<u32>();
-    let up = ((sum(&left[0..4]) + 2) >> 2) as u8;
-    let down = ((sum(&left[4..8]) + 2) >> 2) as u8;
-    for dy in 0..8 {
-        pred.row_mut(dy, 0, 8).fill(if dy < 4 { up } else { down });
-    }
+    let (up, down) = chroma_dc_left_means(pred);
+    fill_chroma_dc_rows(pred, &[up; 8], &[down; 8]);
 }
 
 /// C++: `WelsIChromaPredDcTop_c`.
+#[inline(always)]
 pub fn chroma_pred_dc_top(pred: &mut PlaneCursorMut<'_>) {
-    let top: [u8; 8] = pred.row_n(-1, 0);
-    let sum = |s: &[u8]| s.iter().map(|&v| v as u32).sum::<u32>();
-    let m1 = ((sum(&top[0..4]) + 2) >> 2) as u8;
-    let m2 = ((sum(&top[4..8]) + 2) >> 2) as u8;
-    let m = [m1, m1, m1, m1, m2, m2, m2, m2];
-    for dy in 0..8 {
-        pred.row_mut(dy, 0, 8).copy_from_slice(&m);
-    }
+    let row = chroma_dc_top_row_from_top(&pred.row_n(-1, 0));
+    fill_rows(pred, 8, &row);
 }
 
 /// C++: `WelsIChromaPredDcNA_c`.
+#[inline(always)]
 pub fn chroma_pred_dc_na(pred: &mut PlaneCursorMut<'_>) {
-    for dy in 0..8 {
-        pred.row_mut(dy, 0, 8).fill(0x80);
-    }
+    fill_rows(pred, 8, &[0x80u8; 8]);
 }
 
 // --- 16x16 luma -------------------------------------------------------------
 
-/// Fills all sixteen rows of a 16x16 block with `v`.
-#[inline]
-fn fill16x16(pred: &mut PlaneCursorMut<'_>, v: u8) {
-    for dy in 0..16 {
-        pred.row_mut(dy, 0, 16).fill(v);
-    }
-}
-
-/// The sixteen samples of the column left of a 16x16 block.
-#[inline]
-fn left16(pred: &PlaneCursorMut<'_>) -> [u8; 16] {
-    std::array::from_fn(|i| pred.at(-1, i as isize))
-}
-
 /// C++: `WelsI16x16LumaPredV_c`.
+#[inline(always)]
 pub fn i16x16_luma_pred_v(pred: &mut PlaneCursorMut<'_>) {
-    let top: [u8; 16] = pred.row_n(-1, 0);
-    for dy in 0..16 {
-        pred.row_mut(dy, 0, 16).copy_from_slice(&top);
-    }
+    pred_v_in_place::<16>(pred);
 }
 
 /// C++: `WelsI16x16LumaPredH_c`.
+#[inline(always)]
 pub fn i16x16_luma_pred_h(pred: &mut PlaneCursorMut<'_>) {
-    for dy in 0..16 {
-        let v = pred.at(-1, dy);
-        pred.row_mut(dy, 0, 16).fill(v);
-    }
+    pred_h_in_place::<16>(pred);
 }
 
 /// C++: `WelsI16x16LumaPredPlane_c`.
+#[inline(always)]
 pub fn i16x16_luma_pred_plane(pred: &mut PlaneCursorMut<'_>) {
-    let mut h = 0i32;
-    let mut v = 0i32;
-    for i in 0..8i32 {
-        h += (i + 1) * (pred.at(8 + i as isize, -1) as i32 - pred.at(6 - i as isize, -1) as i32);
-        v += (i + 1) * (pred.at(-1, 8 + i as isize) as i32 - pred.at(-1, 6 - i as isize) as i32);
-    }
-
-    let a = (pred.at(-1, 15) as i32 + pred.at(15, -1) as i32) << 4;
-    let b = (5 * h + 32) >> 6;
-    let c = (5 * v + 32) >> 6;
-
-    for i in 0..16i32 {
-        let row = pred.row_mut(i as isize, 0, 16);
-        for j in 0..16i32 {
-            row[j as usize] = WelsClip1((a + b * (j - 7) + c * (i - 7) + 16) >> 5);
-        }
-    }
+    let (top_shift, left_shift, lt_shift) = i16x16_plane_coeffs(pred);
+    i16x16_plane_fill_scalar(pred, top_shift, left_shift, lt_shift);
 }
 
 /// C++: `WelsI16x16LumaPredDc_c`.
+#[inline(always)]
 pub fn i16x16_luma_pred_dc(pred: &mut PlaneCursorMut<'_>) {
-    let top: [u8; 16] = pred.row_n(-1, 0);
-    let left = left16(pred);
-    let sum: i32 = top
-        .iter()
-        .chain(left.iter())
-        .map(|&v| v as i32)
-        .sum::<i32>();
-    fill16x16(pred, ((16 + sum) >> 5) as u8);
+    let mean = i16x16_dc_mean_both(pred);
+    fill_rows(pred, 16, &[mean; 16]);
 }
 
 /// C++: `WelsI16x16LumaPredDcTop_c`.
+#[inline(always)]
 pub fn i16x16_luma_pred_dc_top(pred: &mut PlaneCursorMut<'_>) {
-    let top: [u8; 16] = pred.row_n(-1, 0);
-    let sum: i32 = top.iter().map(|&v| v as i32).sum();
-    fill16x16(pred, ((8 + sum) >> 4) as u8);
+    let mean = i16x16_dc_mean_top(&pred.row_n(-1, 0));
+    fill_rows(pred, 16, &[mean; 16]);
 }
 
 /// C++: `WelsI16x16LumaPredDcLeft_c`.
+#[inline(always)]
 pub fn i16x16_luma_pred_dc_left(pred: &mut PlaneCursorMut<'_>) {
-    let left = left16(pred);
-    let sum: i32 = left.iter().map(|&v| v as i32).sum();
-    fill16x16(pred, ((8 + sum) >> 4) as u8);
+    let mean = i16x16_dc_mean_left(pred);
+    fill_rows(pred, 16, &[mean; 16]);
 }
 
 /// C++: `WelsI16x16LumaPredDcNA_c`.
+#[inline(always)]
 pub fn i16x16_luma_pred_dc_na(pred: &mut PlaneCursorMut<'_>) {
-    fill16x16(pred, 0x80);
+    fill_rows(pred, 16, &[0x80u8; 16]);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::macros::WelsClip1;
 
     #[test]
     fn test_clip1() {

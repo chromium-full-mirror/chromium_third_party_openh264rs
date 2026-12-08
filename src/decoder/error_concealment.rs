@@ -46,29 +46,16 @@ use crate::decoder::decoder_context::{active_sps, dec_pic, prev_dpb_id};
 pub use crate::api::codec_api::ERROR_CON_IDC;
 
 // Error status bitmask flags
-use crate::decoder::error_code::ERR_NONE;
-pub const dsBitstreamError: i32 = 0x04;
-pub const dsDataErrorConcealed: i32 = 0x20;
+use crate::decoder::error_code::{ERR_NONE, dsBitstreamError, dsDataErrorConcealed};
 
 // Reference picture list index
 pub const LIST_0: usize = 0;
 
 // Macroblock type flags
-pub const MB_TYPE_16x16: u32 = 0x00000008;
-pub const MB_TYPE_16x8: u32 = 0x00000010;
-pub const MB_TYPE_8x16: u32 = 0x00000020;
-pub const MB_TYPE_8x8: u32 = 0x00000040;
-pub const MB_TYPE_8x8_REF0: u32 = 0x00000080;
-pub const MB_TYPE_SKIP: u32 = 0x00000100;
-pub const MB_TYPE_DIRECT: u32 = 0x00000800;
-
-pub const MB_TYPE_INTER: u32 = MB_TYPE_16x16
-    | MB_TYPE_16x8
-    | MB_TYPE_8x16
-    | MB_TYPE_8x8
-    | MB_TYPE_8x8_REF0
-    | MB_TYPE_SKIP
-    | MB_TYPE_DIRECT;
+use crate::common::wels_common_defs::{
+    MB_TYPE_8x8, MB_TYPE_8x8_REF0, MB_TYPE_8x16, MB_TYPE_16x8, MB_TYPE_16x16, MB_TYPE_INTER,
+    MB_TYPE_SKIP,
+};
 
 // Sub-Macroblock types
 pub const SUB_MB_TYPE_8x8: u32 = 0x00000001;

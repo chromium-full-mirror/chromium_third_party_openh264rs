@@ -20,8 +20,9 @@ pub mod sha1;
 
 #[allow(unused_imports)]
 pub use conformance::{
-    DecodeStreamResult, decode_access_units, decode_access_units_no_delay, decode_bytes_per_nal,
-    split_access_units, test_single_bitstream_asset_ex, update_hash_from_frame,
+    DecodeStreamResult, FeedMode, assert_stream_in_mode, decode_access_units,
+    decode_access_units_no_delay, decode_bytes_per_nal, split_access_units,
+    test_single_bitstream_asset_ex, update_hash_from_frame,
 };
 #[allow(unused_imports)]
 pub use sha1::Sha1Hasher;
@@ -68,4 +69,9 @@ pub fn stream_path(name: &str) -> std::path::PathBuf {
 pub fn read_stream(name: &str) -> Vec<u8> {
     let path = stream_path(name);
     std::fs::read(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
+}
+
+/// Clamps an encoder frame dimension to OpenH264's minimum coded size (16).
+pub fn valid_size(size: i32) -> i32 {
+    size.max(16)
 }

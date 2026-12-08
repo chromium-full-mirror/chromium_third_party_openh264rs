@@ -38,15 +38,10 @@
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 
 // Macroblock Coding Types matching `wels_common_defs.h`
-pub const MB_TYPE_INTRA4x4: u32 = 0x00000001;
-pub const MB_TYPE_INTRA16x16: u32 = 0x00000002;
-pub const MB_TYPE_INTRA8x8: u32 = 0x00000004;
-pub const MB_TYPE_16x16: u32 = 0x00000008;
-pub const MB_TYPE_SKIP: u32 = 0x00000100;
-pub const MB_TYPE_INTRA_PCM: u32 = 0x00000200;
-
-pub const MB_TYPE_INTRA: u32 =
-    MB_TYPE_INTRA4x4 | MB_TYPE_INTRA16x16 | MB_TYPE_INTRA8x8 | MB_TYPE_INTRA_PCM;
+use crate::common::wels_common_defs::{
+    MB_TYPE_16x16, MB_TYPE_INTRA, MB_TYPE_INTRA_PCM, MB_TYPE_INTRA4x4, MB_TYPE_INTRA16x16,
+    MB_TYPE_SKIP,
+};
 
 #[inline(always)]
 pub fn IS_INTRA(mb_type: u32) -> bool {
@@ -1065,9 +1060,7 @@ mod tests {
 
     // Boundary strength oracle (moved from production scope; used to verify `DeblockingBSCalc`)
 
-    const MB_TYPE_16x8: u32 = 0x00000010;
-    const MB_TYPE_8x16: u32 = 0x00000020;
-    const MB_TYPE_8x8: u32 = 0x00000040;
+    use crate::common::wels_common_defs::{MB_TYPE_8x8, MB_TYPE_8x16, MB_TYPE_16x8};
 
     fn mb_bs_mv(
         sCurMv: &[SMVUnitXY; MB_BLOCK4x4_NUM],

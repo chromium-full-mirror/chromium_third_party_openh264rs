@@ -5,13 +5,11 @@
 //! Differential tests: `safe::bits` against the codec's other implementations of the
 //! same operations.
 //!
-//! `BsSizeUE` (`vlc_encoder.rs`) is the table-driven version still used in the crate. The
-//! `RawBs` CAVLC pair below is a fixed reference implementation kept for comparison.
+//! The `RawBs` CAVLC pair below is a fixed reference implementation kept for comparison.
 
 use crate::safe::prng::Prng;
 
 use crate::decoder::dec_golomb::{BsGetBits, BsGetOneBit, BsGetSe, BsGetUe, ERR_NONE};
-use crate::encoder::vlc_encoder::BsSizeUE;
 use crate::safe::bits::{BsCursor, BsWriter, size_ue};
 
 /// The RBSP plus the slack the reader relies on: `dump_bits_aux` may sit one byte past
@@ -261,16 +259,20 @@ impl WriteOp {
 }
 
 #[test]
-fn exp_golomb_sizes_match_the_table_driven_versions() {
+fn exp_golomb_sizes_match_spec_and_writer() {
+    let spec_size_ue = |v: u32| 2 * (v + 1).ilog2() + 1;
     for v in 0..70000u32 {
-        assert_eq!(BsSizeUE(v), size_ue(v), "BsSizeUE({v})");
+        assert_eq!(size_ue(v), spec_size_ue(v), "size_ue({v})");
     }
     let mut rng = Prng::new(0x77E1_0004);
     for _ in 0..20000 {
-        // The canonical writer computes `kuiValue + 1`, so u32::MAX is out of contract
-        // for both sides.
+        // `value + 1` overflows at u32::MAX, which is out of contract for ue(v).
         let v = rng.next_u32() & 0x7FFF_FFFF;
-        assert_eq!(BsSizeUE(v), size_ue(v), "BsSizeUE({v})");
+        assert_eq!(size_ue(v), spec_size_ue(v), "size_ue({v})");
+        let mut buf = [0u8; 16];
+        let mut w = BsWriter::new();
+        w.write_ue(&mut buf, v);
+        assert_eq!(w.bits_pos(), size_ue(v) as i32, "write_ue({v})");
     }
 }
 

@@ -412,24 +412,6 @@ simd_entry! {
     }
 
     #[target_feature(enable = "sse2")]
-    fn idct_four_t4_rec_in_place_sse2(
-        rec: &mut PlaneCursorMut<'_>,
-        dct: &[i16; 64],
-        _token: Sse2Token,
-    ) {
-        let mut sr = rec.span_mut::<8, 8>(0, 0);
-        for k in 0..2usize {
-            let sub: &[i16; 32] = (&dct[k * 32..][..32]).try_into().unwrap();
-            let rows = compute_idct_residuals_two!(sub);
-            for (j, res) in rows.into_iter().enumerate() {
-                let y = 4 * k + j;
-                let row = sr.row_mut::<8>(y, 0);
-                *row = add_res_and_clip8(*row, res);
-            }
-        }
-    }
-
-    #[target_feature(enable = "sse2")]
     fn idct_rec_i16x16_dc_sse2_impl(
         rec: &mut PlaneCursorMut<'_>,
         pred: &PlaneCursor<'_>,
@@ -504,22 +486,6 @@ pub fn idct_four_t4_rec(rec: &mut PlaneCursorMut<'_>, pred: &PlaneCursor<'_>, dc
     idct_four_t4_rec_sse2(rec, pred, dct, sse2_token());
 }
 
-/// 4x4 inverse integer DCT added in place over four 4x4 blocks forming an 8x8 quadrant.
-#[inline(always)]
-pub fn idct_four_t4_rec_in_place(rec: &mut PlaneCursorMut<'_>, dct: &[i16; 64]) {
-    idct_four_t4_rec_in_place_sse2(rec, dct, sse2_token());
-}
-
-/// [`idct_four_t4_rec_in_place`] over all four 8x8 quadrants of a 16x16 macroblock.
-#[inline(always)]
-pub fn idct_t4_rec_on_mb_in_place(rec: &mut PlaneCursorMut<'_>, dct: &[i16; 256]) {
-    const QUADS: [(isize, isize); 4] = [(0, 0), (8, 0), (0, 8), (8, 8)];
-    for (k, &(dx, dy)) in QUADS.iter().enumerate() {
-        let sub: &[i16; 64] = (&dct[k << 6..][..64]).try_into().unwrap();
-        idct_four_t4_rec_in_place(&mut rec.reborrow(dx, dy), sub);
-    }
-}
-
 /// 16x16 macroblock DC luma reconstruction using SSE2.
 ///
 /// C++: `WelsIDctRecI16x16Dc_sse2`, `codec/common/x86/dct.asm`.
@@ -539,9 +505,7 @@ mod tests {
     // The `_c` scalar kernels, not the same-named dispatchers: a dispatcher routes to
     // the kernel under test, which would make every assertion below a tautology.
     use crate::decoder::decode_mb_aux::idct_res_add_pred_c;
-    use crate::encoder::decode_mb_aux::{
-        idct_rec_i16x16_dc_c, idct_t4_rec_c, idct_t4_rec_in_place_c,
-    };
+    use crate::encoder::decode_mb_aux::{idct_rec_i16x16_dc_c, idct_t4_rec_c};
     use crate::safe::plane::PaddedPlane;
 
     fn lcg(seed: &mut u64) -> u8 {
@@ -737,8 +701,8 @@ mod tests {
     // ========================================================================
     // The reconstruction-seam entry points.
     //
-    // Each runs an `_sse2` kernel against `idct_t4_rec_c` / `idct_t4_rec_in_place_c` /
-    // `idct_rec_i16x16_dc_c`, which cannot route back here.
+    // Each runs an `_sse2` kernel against `idct_t4_rec_c` / `idct_rec_i16x16_dc_c`,
+    // which cannot route back here.
     //
     // The multi-block forms are referenced against the scalar applied per block at the
     // sub-offsets, not against this file's own four-block loop, so a transposed
@@ -783,7 +747,6 @@ mod tests {
     }
 
     const SUBS: [(isize, isize); 4] = [(0, 0), (4, 0), (0, 4), (4, 4)];
-    const QUADS: [(isize, isize); 4] = [(0, 0), (8, 0), (0, 8), (8, 8)];
 
     #[test]
     fn idct_four_t4_rec_matches_four_scalar_blocks() {
@@ -798,42 +761,6 @@ mod tests {
             idct_t4_rec_c(&mut pa.cursor_mut(6 + dx, 9 + dy), &pp.cursor(dx, dy), sub);
         }
         idct_four_t4_rec(&mut pb.cursor_mut(6, 9), &pp.cursor(0, 0), &dct);
-
-        assert_eq!(pa.as_slice(), pb.as_slice());
-    }
-
-    #[test]
-    fn idct_four_t4_rec_in_place_matches_four_scalar_blocks() {
-        let mut seed = 0x8A5C_D789_635D_2DFFu64;
-        let (mut pa, mut pb) = twin_planes(&mut seed);
-        let dct: [i16; 64] = coeffs(&mut seed);
-
-        for (k, &(dx, dy)) in SUBS.iter().enumerate() {
-            let sub: &[i16; 16] = (&dct[k << 4..][..16]).try_into().unwrap();
-            idct_t4_rec_in_place_c(&mut pa.cursor_mut(6 + dx, 9 + dy), sub);
-        }
-        idct_four_t4_rec_in_place(&mut pb.cursor_mut(6, 9), &dct);
-
-        assert_eq!(pa.as_slice(), pb.as_slice());
-    }
-
-    /// The 16x16 form: four quadrants of four blocks, so a quadrant-level `(dx, dy)`
-    /// swap and a block-level one are both visible.
-    #[test]
-    fn idct_t4_rec_on_mb_in_place_matches_sixteen_scalar_blocks() {
-        let mut seed = 0x9E37_79B9_0000_0001u64;
-        let (mut pa, mut pb) = twin_planes(&mut seed);
-        let dct: [i16; 256] = coeffs(&mut seed);
-
-        for (q, &(qx, qy)) in QUADS.iter().enumerate() {
-            for (k, &(dx, dy)) in SUBS.iter().enumerate() {
-                let off = (q << 6) + (k << 4);
-                let sub: &[i16; 16] = (&dct[off..][..16]).try_into().unwrap();
-                idct_t4_rec_in_place_c(&mut pa.cursor_mut(4 + qx + dx, 6 + qy + dy), sub);
-            }
-        }
-
-        idct_t4_rec_on_mb_in_place(&mut pb.cursor_mut(4, 6), &dct);
 
         assert_eq!(pa.as_slice(), pb.as_slice());
     }

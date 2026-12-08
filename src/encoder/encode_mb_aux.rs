@@ -107,16 +107,6 @@ pub fn blk_four4x4(a: &[i16], off: usize) -> &[i16; 64] {
         .unwrap_or(&ZERO)
 }
 
-/// The whole macroblock's 256 luma coefficients at `off` — `WelsIDctT4RecOnMb`'s
-/// span, which it walks as four quadrants of 64.
-#[inline(always)]
-pub fn blk_mb256(a: &[i16], off: usize) -> &[i16; 256] {
-    static ZERO: [i16; 256] = [0; 256];
-    a.get(off..)
-        .and_then(|s| s.first_chunk::<256>())
-        .unwrap_or(&ZERO)
-}
-
 /// The four 4x4 blocks at coefficient offset `off`, where the callee reads a
 /// quadrant.
 #[inline(always)]
@@ -540,8 +530,8 @@ pub fn copy_block_to_cursor<const W: usize, const H: usize>(
     dst: &mut PlaneCursorMut<'_>,
 ) {
     match (W, H) {
-        (16, 16) => kernels::copy::copy_16x16_slice(dst, src),
-        (8, 8) => kernels::copy::copy_8x8_slice(dst, src),
+        (16, 16) => crate::common::copy_mb::copy_slice::<16, 16>(src, dst),
+        (8, 8) => crate::common::copy_mb::copy_slice::<8, 8>(src, dst),
         _ => {
             let mut d = dst.span_mut::<W, H>(0, 0);
             for y in 0..H {
@@ -559,7 +549,7 @@ pub fn copy_block_to_cursor<const W: usize, const H: usize>(
 /// different function, never unify.)
 #[inline]
 pub fn WelsCopy8x8_c(pDst: &mut PlaneCursorMut<'_>, pSrc: &PlaneCursor<'_>) {
-    crate::common::mc::copy_rows::<8, _>(pSrc, pDst, 8);
+    crate::common::copy_mb::copy_8x8(pSrc, pDst);
 }
 
 /// Copies a 16x16 block of samples from `pSrc` to `pDst`.
@@ -567,7 +557,7 @@ pub fn WelsCopy8x8_c(pDst: &mut PlaneCursorMut<'_>, pSrc: &PlaneCursor<'_>) {
 /// (Same name-collision note as [`WelsCopy8x8_c`].)
 #[inline]
 pub fn WelsCopy16x16_c(pDst: &mut PlaneCursorMut<'_>, pSrc: &PlaneCursor<'_>) {
-    crate::common::mc::copy_rows::<16, _>(pSrc, pDst, 16);
+    crate::common::copy_mb::copy_16x16(pSrc, pDst);
 }
 
 // ============================================================================
@@ -601,9 +591,6 @@ pub extern "C" fn WelsInitEncodingFuncs(pFuncList: &mut SWelsFuncPtrList, uiCpuF
     f.pfQuantizationFour4x4Max = quant_four_4x4_max;
 
     if (uiCpuFlag & WELS_CPU_SSE2) != 0 {
-        f.pfCopy16x16Aligned = kernels::copy::copy_16x16;
-        f.pfCopy8x8Aligned = kernels::copy::copy_8x8;
-
         f.pfCalculateSingleCtr4x4 = kernels::score::calculate_single_ctr_4x4;
 
         // `pfScan4x4` and `pfScan4x4Ac` stay scalar: `scan_4x4_dc_ac` compiles to a

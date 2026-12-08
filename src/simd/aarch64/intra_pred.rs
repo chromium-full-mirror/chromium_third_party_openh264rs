@@ -29,42 +29,12 @@ use core::arch::aarch64::*;
 
 use super::lanes::{ld8, ld8_i16, ld16, low4, st16, to8, to16};
 use super::neon_token;
+use crate::common::intra_pred_common::{
+    Packed, PredOut, chroma_dc_quads_from_sums, fill_chroma_dc_rows, fill_rows, hdm4_u8x4_scaled4,
+    pred_h, pred_h_in_place, pred_v, pred_v_in_place, put4,
+};
 use crate::safe::plane::{BlockRows, PlaneCursor, PlaneCursorMut, RefSamples};
 use crate::simd::{simd_entry, tokens::NeonToken};
-
-// ============================================================================
-// The enc/dec seam
-// ============================================================================
-
-/// Where a predictor's rows go: the encoder's packed candidate buffer, or the
-/// decoder's picture through the cursor it read its neighbours from.
-trait PredOut {
-    fn put<const N: usize>(&mut self, dy: usize, row: &[u8; N]);
-}
-
-/// The encoder's packed candidate buffer, `W` bytes per row.
-struct Packed<'a, const W: usize>(&'a mut [u8]);
-
-impl<const W: usize> PredOut for Packed<'_, W> {
-    #[inline(always)]
-    fn put<const N: usize>(&mut self, dy: usize, row: &[u8; N]) {
-        self.0[dy * W..][..N].copy_from_slice(row);
-    }
-}
-
-impl PredOut for PlaneCursorMut<'_> {
-    #[inline(always)]
-    fn put<const N: usize>(&mut self, dy: usize, row: &[u8; N]) {
-        self.row_mut(dy as isize, 0, N).copy_from_slice(row);
-    }
-}
-
-#[inline(always)]
-fn fill_rows<const N: usize, O: PredOut>(out: &mut O, rows: usize, row: &[u8; N]) {
-    for dy in 0..rows {
-        out.put(dy, row);
-    }
-}
 
 /// The asm's constant pools.
 static INTRA_1_TO_8: [i16; 8] = [5, 10, 15, 20, 25, 30, 35, 40];
@@ -447,15 +417,6 @@ fn i4x4_ddr<S: RefSamples>(src: &S, _t: NeonToken) -> [u8; 16] {
 }
 }
 
-/// Four packed rows into a `PredOut`.
-#[inline(always)]
-fn put4<O: PredOut>(out: &mut O, rows: &[u8; 16]) {
-    for dy in 0..4 {
-        let row: &[u8; 4] = rows[dy * 4..][..4].try_into().expect("row");
-        out.put(dy, row);
-    }
-}
-
 // ============================================================================
 // The entry points, named as the slots they fill
 // ============================================================================
@@ -463,33 +424,25 @@ fn put4<O: PredOut>(out: &mut O, rows: &[u8; 16]) {
 /// `WelsI16x16LumaPredV_AArch64_neon`.
 #[inline]
 pub fn enc_i16x16_luma_pred_v(pred: &mut [u8; 256], rec: &PlaneCursor<'_>) {
-    let top = rec.row_n::<16>(-1, 0);
-    fill_rows(&mut Packed::<16>(pred), 16, &top)
+    pred_v::<16, _, _>(rec, &mut Packed::<16>(pred), 16)
 }
 
 /// `WelsDecoderI16x16LumaPredV_AArch64_neon`.
 #[inline]
 pub fn dec_i16x16_luma_pred_v(pred: &mut PlaneCursorMut<'_>) {
-    let top = pred.row_n::<16>(-1, 0);
-    fill_rows(pred, 16, &top)
+    pred_v_in_place::<16>(pred)
 }
 
 /// `WelsI16x16LumaPredH_AArch64_neon`.
 #[inline]
 pub fn enc_i16x16_luma_pred_h(pred: &mut [u8; 256], rec: &PlaneCursor<'_>) {
-    let out = &mut Packed::<16>(pred);
-    for dy in 0..16 {
-        out.put(dy, &[rec.at(-1, dy as isize); 16]);
-    }
+    pred_h::<16, _, _>(rec, &mut Packed::<16>(pred), 16)
 }
 
 /// `WelsDecoderI16x16LumaPredH_AArch64_neon`.
 #[inline]
 pub fn dec_i16x16_luma_pred_h(pred: &mut PlaneCursorMut<'_>) {
-    for dy in 0..16 {
-        let l = pred.at(-1, dy as isize);
-        pred.put(dy, &[l; 16]);
-    }
+    pred_h_in_place::<16>(pred)
 }
 
 /// `WelsI16x16LumaPredDc_AArch64_neon`.
@@ -545,58 +498,39 @@ pub fn dec_i16x16_luma_pred_plane(pred: &mut PlaneCursorMut<'_>) {
 /// `WelsIChromaPredV_AArch64_neon`.
 #[inline]
 pub fn enc_chroma_pred_v(pred: &mut [u8; 64], rec: &PlaneCursor<'_>) {
-    let top = rec.row_n::<8>(-1, 0);
-    fill_rows(&mut Packed::<8>(pred), 8, &top)
+    pred_v::<8, _, _>(rec, &mut Packed::<8>(pred), 8)
 }
 
 /// `WelsDecoderIChromaPredV_AArch64_neon`.
 #[inline]
 pub fn dec_chroma_pred_v(pred: &mut PlaneCursorMut<'_>) {
-    let top = pred.row_n::<8>(-1, 0);
-    fill_rows(pred, 8, &top)
+    pred_v_in_place::<8>(pred)
 }
 
 /// `WelsIChromaPredH_AArch64_neon`.
 #[inline]
 pub fn enc_chroma_pred_h(pred: &mut [u8; 64], rec: &PlaneCursor<'_>) {
-    let out = &mut Packed::<8>(pred);
-    for dy in 0..8 {
-        out.put(dy, &[rec.at(-1, dy as isize); 8]);
-    }
+    pred_h::<8, _, _>(rec, &mut Packed::<8>(pred), 8)
 }
 
 /// `WelsDecoderIChromaPredH_AArch64_neon`.
 #[inline]
 pub fn dec_chroma_pred_h(pred: &mut PlaneCursorMut<'_>) {
-    for dy in 0..8 {
-        let l = pred.at(-1, dy as isize);
-        pred.put(dy, &[l; 8]);
-    }
+    pred_h_in_place::<8>(pred)
 }
 
 /// `WelsIChromaPredDc_AArch64_neon`.
 #[inline]
 pub fn enc_chroma_pred_dc(pred: &mut [u8; 64], rec: &PlaneCursor<'_>) {
     let (top, bot) = chroma_dc_rows(rec, neon_token());
-    let out = &mut Packed::<8>(pred);
-    for dy in 0..4 {
-        out.put(dy, &top);
-    }
-    for dy in 4..8 {
-        out.put(dy, &bot);
-    }
+    fill_chroma_dc_rows(&mut Packed::<8>(pred), &top, &bot);
 }
 
 /// `WelsDecoderIChromaPredDc_AArch64_neon`.
 #[inline]
 pub fn dec_chroma_pred_dc(pred: &mut PlaneCursorMut<'_>) {
     let (top, bot) = chroma_dc_rows(pred, neon_token());
-    for dy in 0..4 {
-        pred.put(dy, &top);
-    }
-    for dy in 4..8 {
-        pred.put(dy, &bot);
-    }
+    fill_chroma_dc_rows(pred, &top, &bot);
 }
 
 /// `WelsDecoderIChromaPredDcTop_AArch64_neon`.
@@ -625,33 +559,25 @@ pub fn dec_chroma_pred_plane(pred: &mut PlaneCursorMut<'_>) {
 /// The 4x4 vertical fill, which upstream keeps in C.
 #[inline]
 pub fn enc_i4x4_luma_pred_v(pred: &mut [u8; 16], rec: &PlaneCursor<'_>) {
-    let top = rec.row_n::<4>(-1, 0);
-    put4(&mut Packed::<4>(pred), &pack4(top, top, top, top))
+    pred_v::<4, _, _>(rec, &mut Packed::<4>(pred), 4)
 }
 
 /// The 4x4 vertical fill, in place.
 #[inline]
 pub fn dec_i4x4_luma_pred_v(pred: &mut PlaneCursorMut<'_>) {
-    let top = pred.row_n::<4>(-1, 0);
-    fill_rows(pred, 4, &top)
+    pred_v_in_place::<4>(pred)
 }
 
 /// `WelsI4x4LumaPredH_AArch64_neon`.
 #[inline]
 pub fn enc_i4x4_luma_pred_h(pred: &mut [u8; 16], rec: &PlaneCursor<'_>) {
-    let out = &mut Packed::<4>(pred);
-    for dy in 0..4 {
-        out.put(dy, &[rec.at(-1, dy as isize); 4]);
-    }
+    pred_h::<4, _, _>(rec, &mut Packed::<4>(pred), 4)
 }
 
 /// `WelsDecoderI4x4LumaPredH_AArch64_neon`.
 #[inline]
 pub fn dec_i4x4_luma_pred_h(pred: &mut PlaneCursorMut<'_>) {
-    for dy in 0..4 {
-        let l = pred.at(-1, dy as isize);
-        pred.put(dy, &[l; 4]);
-    }
+    pred_h_in_place::<4>(pred)
 }
 
 /// `WelsI4x4LumaPredDc_AArch64_neon`.
@@ -835,38 +761,6 @@ fn intra_16x16_combined3_sad_neon(
 }
 
 type EncSpan<'a> = <PlaneCursor<'a> as RefSamples>::Span<'a>;
-
-#[inline(always)]
-fn hdm4_u8x4_scaled4(x: [u8; 4]) -> (i32, [i16; 4]) {
-    let (x0, x1, x2, x3) = (x[0] as i32, x[1] as i32, x[2] as i32, x[3] as i32);
-    let p0 = x0 + x1;
-    let p1 = x2 + x3;
-    let m0 = x0 - x1;
-    let m1 = x2 - x3;
-    let sum = p0 + p1;
-    (
-        sum,
-        [
-            (sum << 2) as i16,
-            ((p0 - p1) << 2) as i16,
-            ((m0 + m1) << 2) as i16,
-            ((m0 - m1) << 2) as i16,
-        ],
-    )
-}
-
-#[inline(always)]
-fn chroma_dc_quads_from_sums(t0: i32, t1: i32, l0: i32, l1: i32) -> ([u8; 4], [u8; 8], [u8; 8]) {
-    let m0 = ((t0 + l0 + 4) >> 3) as u8;
-    let m1 = ((t1 + 2) >> 2) as u8;
-    let m2 = ((l1 + 2) >> 2) as u8;
-    let m3 = ((t1 + l1 + 4) >> 3) as u8;
-    (
-        [m0, m1, m2, m3],
-        [m0, m0, m0, m0, m1, m1, m1, m1],
-        [m2, m2, m2, m2, m3, m3, m3, m3],
-    )
-}
 
 #[target_feature(enable = "neon")]
 #[inline]
@@ -1681,18 +1575,12 @@ mod tests {
                 WelsI4x4LumaPredDc_c(&mut pred_dc, &rec);
                 WelsI4x4LumaPredH_c(&mut pred_h, &rec);
                 WelsI4x4LumaPredV_c(&mut pred_v, &rec);
-                let cdc = crate::encoder::sample::satd_4x4(
-                    &PlaneCursor::new(&pred_dc, 0, 4),
-                    &enc,
-                ) + ldc;
-                let ch = crate::encoder::sample::satd_4x4(
-                    &PlaneCursor::new(&pred_h, 0, 4),
-                    &enc,
-                ) + lh;
-                let cv = crate::encoder::sample::satd_4x4(
-                    &PlaneCursor::new(&pred_v, 0, 4),
-                    &enc,
-                ) + lv;
+                let cdc =
+                    crate::encoder::sample::satd_4x4(&PlaneCursor::new(&pred_dc, 0, 4), &enc) + ldc;
+                let ch =
+                    crate::encoder::sample::satd_4x4(&PlaneCursor::new(&pred_h, 0, 4), &enc) + lh;
+                let cv =
+                    crate::encoder::sample::satd_4x4(&PlaneCursor::new(&pred_v, 0, 4), &enc) + lv;
                 let (want_m, want_c, want_p) = if cdc <= ch && cdc <= cv {
                     (2i8, cdc, pred_dc)
                 } else if ch <= cv {
@@ -1715,18 +1603,12 @@ mod tests {
                 WelsI16x16LumaPredH_c(&mut ph, &rec);
                 WelsI16x16LumaPredDc_c(&mut pdc, &rec);
 
-                let cv = crate::encoder::sample::satd_16x16(
-                    &PlaneCursor::new(&pv, 0, 16),
-                    &enc,
-                ) + lambda;
-                let ch = crate::encoder::sample::satd_16x16(
-                    &PlaneCursor::new(&ph, 0, 16),
-                    &enc,
-                ) + lambda * 3;
-                let cdc = crate::encoder::sample::satd_16x16(
-                    &PlaneCursor::new(&pdc, 0, 16),
-                    &enc,
-                ) + lambda * 3;
+                let cv = crate::encoder::sample::satd_16x16(&PlaneCursor::new(&pv, 0, 16), &enc)
+                    + lambda;
+                let ch = crate::encoder::sample::satd_16x16(&PlaneCursor::new(&ph, 0, 16), &enc)
+                    + lambda * 3;
+                let cdc = crate::encoder::sample::satd_16x16(&PlaneCursor::new(&pdc, 0, 16), &enc)
+                    + lambda * 3;
                 let (wm, wc, wp) = if cdc < ch && cdc < cv {
                     (2u8, cdc, pdc)
                 } else if ch < cv {

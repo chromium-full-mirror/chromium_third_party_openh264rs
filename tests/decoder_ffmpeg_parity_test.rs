@@ -19,7 +19,7 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use openh264rs::api::codec_api::DECODING_STATE;
+use common::{FeedMode, assert_stream_in_mode};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -29,13 +29,6 @@ const SRC_WIDTH: usize = 640;
 const SRC_HEIGHT: usize = 360;
 const SRC_FRAMES: usize = 20;
 const BASE_X264_PARAMS: &str = "threads=1:keyint=10:min-keyint=10:scenecut=0";
-
-#[derive(Copy, Clone, Debug)]
-enum FeedMode {
-    PerNal,
-    PerAu,
-    NoDelay,
-}
 
 struct StreamRecipe {
     name: &'static str,
@@ -229,38 +222,6 @@ fn decode_reference_sha1(ffmpeg: &OsStr, bitstream_path: &Path, recipe: &StreamR
     let mut hasher = common::Sha1Hasher::new();
     hasher.update(&output.stdout);
     hasher.digest()
-}
-
-fn assert_stream_in_mode(file: &str, frames: usize, sha1: &str, data: &[u8], mode: FeedMode) {
-    let aus = common::split_access_units(data);
-    assert_eq!(
-        aus.len(),
-        frames,
-        "{file}: access-unit splitter produced {} units, expected {frames} frames",
-        aus.len()
-    );
-
-    let run = match mode {
-        FeedMode::PerNal => common::decode_bytes_per_nal(data, file, false),
-        FeedMode::PerAu => common::decode_access_units(&aus, file, false),
-        FeedMode::NoDelay => common::decode_access_units_no_delay(&aus, file, false),
-    };
-
-    assert_eq!(
-        run.state_union,
-        DECODING_STATE::dsErrorFree,
-        "{file} ({mode:?}): expected dsErrorFree on every call, got {:?}",
-        run.state_union
-    );
-    assert_eq!(
-        run.frames, frames,
-        "{file} ({mode:?}): decoded frame count mismatch"
-    );
-    assert_eq!(
-        run.sha1, sha1,
-        "{file} ({mode:?}): SHA-1 mismatch ({} frames decoded)",
-        run.frames
-    );
 }
 
 fn run_x264_recipe(recipe: &StreamRecipe) {

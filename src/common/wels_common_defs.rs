@@ -211,21 +211,39 @@ pub enum EWelsSliceType {
     UNKNOWN_SLICE = 5,
 }
 
-/// `g_kuiGolombUELength` — `codec/common/src/common_tables.cpp:886`. The number of
-/// bits `ue(v)` needs for each value 0..255.
-pub const g_kuiGolombUELength: [u32; 256] = [
-    1, 3, 3, 5, 5, 5, 5, 7, 7, 7, 7, 7, 7, 7, 7, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
-    11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11,
-    11, 11, 11, 11, 11, 11, 11, 11, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13,
-    13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13,
-    13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13,
-    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
-    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
-    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
-    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
-    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
-    15, 15, 15, 15, 15, 15, 15, 15, 17,
-];
+// ============================================================================
+// Macroblock Type Bitflags — `codec/common/inc/wels_common_defs.h`
+// ============================================================================
+
+pub const MB_TYPE_INTRA4x4: u32 = 0x0000_0001;
+pub const MB_TYPE_INTRA16x16: u32 = 0x0000_0002;
+pub const MB_TYPE_INTRA8x8: u32 = 0x0000_0004;
+pub const MB_TYPE_16x16: u32 = 0x0000_0008;
+pub const MB_TYPE_16x8: u32 = 0x0000_0010;
+pub const MB_TYPE_8x16: u32 = 0x0000_0020;
+pub const MB_TYPE_8x8: u32 = 0x0000_0040;
+pub const MB_TYPE_8x8_REF0: u32 = 0x0000_0080;
+pub const MB_TYPE_SKIP: u32 = 0x0000_0100;
+pub const MB_TYPE_INTRA_PCM: u32 = 0x0000_0200;
+pub const MB_TYPE_INTRA_BL: u32 = 0x0000_0400;
+pub const MB_TYPE_DIRECT: u32 = 0x0000_0800;
+pub const MB_TYPE_P0L0: u32 = 0x0000_1000;
+pub const MB_TYPE_P1L0: u32 = 0x0000_2000;
+pub const MB_TYPE_P0L1: u32 = 0x0000_4000;
+pub const MB_TYPE_P1L1: u32 = 0x0000_8000;
+pub const MB_TYPE_BACKGROUND: u32 = 0x0001_0000;
+
+pub const MB_TYPE_L0: u32 = MB_TYPE_P0L0 | MB_TYPE_P1L0;
+pub const MB_TYPE_L1: u32 = MB_TYPE_P0L1 | MB_TYPE_P1L1;
+pub const MB_TYPE_INTRA: u32 =
+    MB_TYPE_INTRA4x4 | MB_TYPE_INTRA16x16 | MB_TYPE_INTRA8x8 | MB_TYPE_INTRA_PCM;
+pub const MB_TYPE_INTER: u32 = MB_TYPE_16x16
+    | MB_TYPE_16x8
+    | MB_TYPE_8x16
+    | MB_TYPE_8x8
+    | MB_TYPE_8x8_REF0
+    | MB_TYPE_SKIP
+    | MB_TYPE_DIRECT;
 
 // ============================================================================
 // PSNR — `codec/common/src/utils.cpp:74-125`

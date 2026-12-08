@@ -48,13 +48,10 @@ use crate::safe::bits::{BsWriter, LocalBsWriter};
 // Macroblock Type & Sub-MB Type Constants
 // ============================================================================
 
-pub const MB_TYPE_INTRA4x4: u32 = 0x00000001;
-pub const MB_TYPE_INTRA16x16: u32 = 0x00000002;
-pub const MB_TYPE_16x16: u32 = 0x00000008;
-pub const MB_TYPE_16x8: u32 = 0x00000010;
-pub const MB_TYPE_8x16: u32 = 0x00000020;
-pub const MB_TYPE_8x8: u32 = 0x00000040;
-pub const MB_TYPE_SKIP: u32 = 0x00000100;
+pub use crate::common::wels_common_defs::{
+    MB_TYPE_8x8, MB_TYPE_8x16, MB_TYPE_16x8, MB_TYPE_16x16, MB_TYPE_INTRA4x4, MB_TYPE_INTRA16x16,
+    MB_TYPE_SKIP,
+};
 
 pub const SUB_MB_TYPE_8x8: u32 = 0x00000001;
 
@@ -68,8 +65,9 @@ pub const CHROMA_DC_NC_OFFSET: i8 = 17;
 pub const MAX_MACROBLOCK_SIZE_IN_BYTE: usize = 400;
 pub const MAX_MACROBLOCK_SIZE_IN_BYTE_x2: usize = MAX_MACROBLOCK_SIZE_IN_BYTE << 1; // 800
 
-pub const ENC_RETURN_SUCCESS: i32 = 0;
-pub const ENC_RETURN_VLCOVERFLOWFOUND: i32 = 0x40;
+pub use crate::encoder::error_code::{
+    ENC_RETURN_SUCCESS, ENC_RETURN_UNEXPECTED, ENC_RETURN_VLCOVERFLOWFOUND,
+};
 
 #[inline(always)]
 pub fn IS_SKIP(mb_type: u32) -> bool {
@@ -660,7 +658,7 @@ pub fn WelsSpatialWriteMbSyn(
     pCtxOutBs: &mut Option<&mut BsWriter>,
 ) -> i32 {
     let Some(pPps) = layer_pps_ref(pEncCtx, current_layer_expect(pEncCtx)) else {
-        return crate::encoder::wels_encoder_ext::ENC_RETURN_UNEXPECTED;
+        return ENC_RETURN_UNEXPECTED;
     };
     let kuiChromaQpIndexOffset = pPps.uiChromaQpIndexOffset;
 
@@ -927,12 +925,14 @@ pub fn StashPopMBStatusCavlc(pBs: &mut BsWriter, pDss: &mut SDynamicSlicingStack
 
 /// `StashMBStatusCabac` — set_mb_syn_cavlc.cpp:250.
 ///
-/// Saves the whole arithmetic-coder state and copies out the bytes already emitted,
-/// because CABAC renormalisation can rewrite them via `PropagateCarry`; the CAVLC twin
-/// only has to remember three bitstream cursor fields.
+/// Saves the arithmetic-coder state and the byte immediately before `m_iBufCur` in O(1).
+/// Between a stash and a single-MB rollback, `PropagateCarry` can propagate at most one
+/// `+1` carry across `m_iBufCur` into `buf[m_iBufStart..m_iBufCur]`, so saving that
+/// single byte is sufficient for [`StashPopMBStatusCabac`] to detect and invert any
+/// carry without copying the emitted slice bytes.
 pub fn StashMBStatusCabac(
     buf: &mut [u8],
-    pDss: &mut SDynamicSlicingStack<'_>,
+    pDss: &mut SDynamicSlicingStack,
     pCabacCtx: &mut crate::encoder::set_mb_syn_cabac::SCabacCtx,
     kuiLastMbQp: u8,
     iMbSkipRun: i32,
@@ -941,40 +941,28 @@ pub fn StashMBStatusCabac(
     // `SCabacCtx` is `Copy` and holds no pointers, so the whole snapshot is one
     // assignment.
     pDss.sStoredCabac = *pCtx;
-    if let Some(pRestore) = pDss.pRestoreBuffer.as_deref_mut() {
-        let iPosBitOffset = GetBsPosCabac(pCtx) - pDss.iStartPos;
-        let iLen = (iPosBitOffset >> 3) + if (iPosBitOffset & 0x07) != 0 { 1 } else { 0 };
-        let start = pCtx.m_iBufStart;
-        let end = (start + iLen.max(0) as usize).min(buf.len());
-        if start <= end {
-            let copy_len = (end - start).min(pRestore.len());
-            pRestore[..copy_len].copy_from_slice(&buf[start..start + copy_len]);
-        }
-    }
+    let cur = pCtx.m_iBufCur;
+    pDss.stashed_cabac_last_byte =
+        (cur > pCtx.m_iBufStart && cur <= buf.len()).then(|| buf[cur - 1]);
     pDss.uiLastMbQp = kuiLastMbQp;
     pDss.iMbSkipRunStack = iMbSkipRun;
 }
 
 /// `StashPopMBStatusCabac` — set_mb_syn_cavlc.cpp:261.
 ///
-/// Note the offset is recomputed from the *restored* context, so
-/// `GetBsPosCabac` is called after `sStoredCabac` has been copied back.
+/// Restores the arithmetic-coder state and inverts any `+1` carry that propagated across
+/// the stashed `m_iBufCur` while coding the rolled-back macroblock.
 pub fn StashPopMBStatusCabac(
     buf: &mut [u8],
-    pDss: &mut SDynamicSlicingStack<'_>,
+    pDss: &mut SDynamicSlicingStack,
     pCabacCtx: &mut crate::encoder::set_mb_syn_cabac::SCabacCtx,
 ) -> i32 {
     let pCtx = pCabacCtx;
     *pCtx = pDss.sStoredCabac;
-    // The one write that is not at the cursor.
-    if let Some(pRestore) = pDss.pRestoreBuffer.as_deref() {
-        let iPosBitOffset = GetBsPosCabac(pCtx) - pDss.iStartPos;
-        let iLen = (iPosBitOffset >> 3) + if (iPosBitOffset & 0x07) != 0 { 1 } else { 0 };
-        let start = pCtx.m_iBufStart;
-        let end = (start + iLen.max(0) as usize).min(buf.len());
-        if start <= end {
-            let copy_len = (end - start).min(pRestore.len());
-            buf[start..start + copy_len].copy_from_slice(&pRestore[..copy_len]);
+    if let Some(saved) = pDss.stashed_cabac_last_byte {
+        let cur = pCtx.m_iBufCur;
+        if cur > pCtx.m_iBufStart && cur <= buf.len() && buf[cur - 1] != saved {
+            crate::encoder::set_mb_syn_cabac::UnpropagateCarry(buf, cur, pCtx.m_iBufStart);
         }
     }
     pDss.iMbSkipRunStack
@@ -1029,6 +1017,44 @@ mod tests {
         assert_eq!(CLIP3_QP_0_51(-5), 0);
         assert_eq!(CLIP3_QP_0_51(26), 26);
         assert_eq!(CLIP3_QP_0_51(60), 51);
+    }
+
+    #[test]
+    fn test_cabac_stash_pop_inverts_carry() {
+        use crate::encoder::set_mb_syn_cabac::{PropagateCarry, SCabacCtx};
+
+        for (start, cur, init) in [
+            (
+                2usize,
+                6usize,
+                vec![0xAA, 0xBB, 0x12, 0x34, 0xFF, 0xFF, 0x00, 0x00],
+            ),
+            (2, 6, vec![0xAA, 0xBB, 0x12, 0x34, 0x56, 0x78, 0x00, 0x00]),
+            (2, 6, vec![0xAA, 0xBB, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00]),
+            (2, 2, vec![0xAA, 0xBB, 0x00, 0x00]),
+        ] {
+            let mut buf = init.clone();
+            let mut ctx = SCabacCtx {
+                m_iBufStart: start,
+                m_iBufCur: cur,
+                m_iBufEnd: buf.len(),
+                ..SCabacCtx::default()
+            };
+            let mut dss = SDynamicSlicingStack::default();
+            StashMBStatusCabac(&mut buf, &mut dss, &mut ctx, 28, 3);
+
+            // Simulate a carry propagating across `cur` plus forward bytes written past `cur`.
+            PropagateCarry(&mut buf, cur, start);
+            for b in &mut buf[cur..] {
+                *b = 0x5A;
+            }
+            ctx.m_iBufCur = buf.len();
+
+            let skip = StashPopMBStatusCabac(&mut buf, &mut dss, &mut ctx);
+            assert_eq!(skip, 3);
+            assert_eq!(ctx.m_iBufCur, cur);
+            assert_eq!(&buf[..cur], &init[..cur]);
+        }
     }
 
     #[test]

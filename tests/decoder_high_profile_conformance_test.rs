@@ -25,6 +25,7 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use common::{FeedMode, assert_stream_in_mode};
 use openh264rs::api::codec_api::DECODING_STATE;
 use std::path::{Path, PathBuf};
 
@@ -33,13 +34,6 @@ struct VectorRow {
     file: &'static str,
     frames: usize,
     sha1: &'static str,
-}
-
-#[derive(Copy, Clone, Debug)]
-enum FeedMode {
-    PerNal,
-    PerAu,
-    NoDelay,
 }
 
 /// Small first-party Chromium-generated High Profile (`profile_idc == 100`) bitstreams
@@ -256,38 +250,6 @@ const FULL_LENGTH_VECTORS: [VectorRow; 21] = [
         sha1: "1016e8222ff717a3f59f8e3647e200a676878ab7",
     },
 ];
-
-fn assert_stream_in_mode(file: &str, frames: usize, sha1: &str, data: &[u8], mode: FeedMode) {
-    let aus = common::split_access_units(data);
-    assert_eq!(
-        aus.len(),
-        frames,
-        "{file}: access-unit splitter produced {} units, expected {frames} frames",
-        aus.len()
-    );
-
-    let run = match mode {
-        FeedMode::PerNal => common::decode_bytes_per_nal(data, file, false),
-        FeedMode::PerAu => common::decode_access_units(&aus, file, false),
-        FeedMode::NoDelay => common::decode_access_units_no_delay(&aus, file, false),
-    };
-
-    assert_eq!(
-        run.state_union,
-        DECODING_STATE::dsErrorFree,
-        "{file} ({mode:?}): expected dsErrorFree on every call, got {:?}",
-        run.state_union
-    );
-    assert_eq!(
-        run.frames, frames,
-        "{file} ({mode:?}): decoded frame count mismatch"
-    );
-    assert_eq!(
-        run.sha1, sha1,
-        "{file} ({mode:?}): SHA-1 mismatch ({} frames decoded)",
-        run.frames
-    );
-}
 
 fn assert_row_in_mode(row: &VectorRow, data: &[u8], mode: FeedMode) {
     assert_stream_in_mode(row.file, row.frames, row.sha1, data, mode);

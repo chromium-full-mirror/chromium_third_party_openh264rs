@@ -192,18 +192,6 @@ fn new_rust_decoder() -> Decoder {
 // The decode loop
 // ---------------------------------------------------------------------------
 
-fn hash_frame(hasher: &mut Sha1Hasher, dec: &Decoder, info: &SBufferInfo) {
-    for row in info.y_rows(dec) {
-        hasher.update(row);
-    }
-    for row in info.u_rows(dec) {
-        hasher.update(row);
-    }
-    for row in info.v_rows(dec) {
-        hasher.update(row);
-    }
-}
-
 struct PassResult {
     frames: usize,
     hash: Option<String>,
@@ -221,7 +209,7 @@ fn run_pass(dec: &mut Decoder, units: &[&[u8]], verify: bool) -> PassResult {
         if state == DECODING_STATE::dsErrorFree && info.iBufferStatus == 1 {
             frames += 1;
             if verify {
-                hash_frame(&mut hasher, dec, info);
+                common::update_hash_from_frame(&mut hasher, dec, info);
             }
         }
     };

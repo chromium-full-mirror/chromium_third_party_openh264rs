@@ -203,6 +203,25 @@ pub fn PropagateCarry(buf: &mut [u8], mut iBufCur: usize, iBufStart: usize) {
     }
 }
 
+/// Inverse of [`PropagateCarry`]: subtracts 1 with borrow walking backwards from
+/// `iBufCur - 1` towards `iBufStart`, restoring any carried `0x00` bytes back to `0xFF`
+/// and decrementing the first non-zero byte.
+#[inline]
+pub fn UnpropagateCarry(buf: &mut [u8], mut iBufCur: usize, iBufStart: usize) {
+    if iBufStart >= buf.len() {
+        return;
+    }
+    iBufCur = iBufCur.min(buf.len());
+    while iBufCur > iBufStart {
+        iBufCur -= 1;
+        let prev = buf[iBufCur];
+        buf[iBufCur] = prev.wrapping_sub(1);
+        if prev != 0 {
+            break;
+        }
+    }
+}
+
 const fn build_enc_cabac_contexts()
 -> [[[SStateCtx; WELS_CONTEXT_COUNT]; (WELS_QP_MAX + 1) as usize]; 4] {
     let mut contexts = [[[SStateCtx::new(0); WELS_CONTEXT_COUNT]; (WELS_QP_MAX + 1) as usize]; 4];

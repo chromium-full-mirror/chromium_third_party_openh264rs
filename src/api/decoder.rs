@@ -299,6 +299,13 @@ impl Decoder {
         self.ctx.is_some()
     }
 
+    #[cfg(feature = "cxx-api")]
+    pub(crate) fn is_parse_only(&self) -> bool {
+        self.ctx
+            .as_deref()
+            .is_some_and(|p_ctx| p_ctx.pParam.bParseOnly)
+    }
+
     /// Returns feedback on whether the current access unit contains VCL NAL units (`DECODER_OPTION_VCL_NAL`),
     /// or `None` if the decoder is uninitialized.
     pub fn feedback_vcl_nal(&self) -> Option<i32> {
@@ -527,10 +534,9 @@ impl Decoder {
             // The two reset arms, which differ only in the code they report.
             // `ResetDecoder` saves the parameter block and rebuilds the context
             // over it; the rebuilt buffers are already at their constructor defaults.
-            let reset_code = if p_ctx.iErrorCode & crate::decoder::decoder_core::dsOutOfMemory != 0
-            {
+            let reset_code = if p_ctx.iErrorCode & DECODING_STATE::dsOutOfMemory.0 != 0 {
                 Some(DECODING_STATE::dsOutOfMemory)
-            } else if p_ctx.iErrorCode & crate::decoder::decoder_core::dsRefListNullPtrs != 0 {
+            } else if p_ctx.iErrorCode & DECODING_STATE::dsRefListNullPtrs.0 != 0 {
                 Some(DECODING_STATE::dsRefListNullPtrs)
             } else {
                 None
@@ -754,7 +760,7 @@ impl Decoder {
 
         // `:1231-1236` — out of memory rebuilds the decoder over the saved parameter
         // block, the rebuild being the recovery.
-        if p_ctx.iErrorCode & crate::decoder::decoder_core::dsOutOfMemory != 0 {
+        if p_ctx.iErrorCode & DECODING_STATE::dsOutOfMemory.0 != 0 {
             let sPrevParam = p_ctx.pParam;
             let _ = self.initialize(&sPrevParam);
             return DECODING_STATE::dsOutOfMemory;
@@ -823,9 +829,8 @@ impl Decoder {
         ppDst[0] = ptr::null_mut();
         ppDst[1] = ptr::null_mut();
         ppDst[2] = ptr::null_mut();
-        let uiInBsTimeStamp = pDstInfo.uiInBsTimeStamp;
+        // Upstream `CWelsDecoder::FlushFrame` treats `pDstInfo` as a pure out-parameter.
         *pDstInfo = SBufferInfo::default();
-        pDstInfo.uiInBsTimeStamp = uiInBsTimeStamp;
         self.last_output = None;
         // With no context there is no reordering state to drain: the buffers are the
         // context's own fields.
