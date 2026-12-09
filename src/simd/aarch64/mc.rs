@@ -928,6 +928,7 @@ fn chroma_block<
 
 /// The NEON leaf set — `McLeaves` over the const-shape blocks above, for the shape
 /// dispatch and the quarter-pel composites in `common/mc.rs`.
+#[derive(Copy, Clone)]
 pub struct NeonLeaves;
 
 impl McLeaves for NeonLeaves {
@@ -943,6 +944,7 @@ impl McLeaves for NeonLeaves {
         const H: usize,
         const AVG: usize,
     >(
+        self,
         src: &S,
         dst: &mut PlaneCursorMut<'_>,
     ) {
@@ -956,6 +958,7 @@ impl McLeaves for NeonLeaves {
         const SH: usize,
         const AVG: usize,
     >(
+        self,
         src: &S,
         dst: &mut PlaneCursorMut<'_>,
     ) {
@@ -969,6 +972,7 @@ impl McLeaves for NeonLeaves {
         const H: usize,
         const SH: usize,
     >(
+        self,
         src: &S,
         dst: &mut PlaneCursorMut<'_>,
     ) {
@@ -976,6 +980,7 @@ impl McLeaves for NeonLeaves {
     }
     #[inline(always)]
     fn avg<A: RefSamples, B: RefSamples, const W: usize, const H: usize>(
+        self,
         dst: &mut PlaneCursorMut<'_>,
         a: &A,
         b: &B,
@@ -990,6 +995,7 @@ impl McLeaves for NeonLeaves {
         const H: usize,
         const SH: usize,
     >(
+        self,
         src: &S,
         dst: &mut PlaneCursorMut<'_>,
         w: &[u8; 4],
@@ -1007,7 +1013,7 @@ pub fn pixel_avg<A: RefSamples, B: RefSamples>(
     width: usize,
     height: usize,
 ) {
-    avg_shaped::<NeonLeaves, A, B>(dst, a, b, width, height)
+    avg_shaped(NeonLeaves, dst, a, b, width, height)
 }
 
 /// `McChroma_AArch64_neon`: the copy path on a whole-sample vector, else the
@@ -1043,7 +1049,7 @@ fn mc_chroma_frac<S: RefSamples + Copy>(
         return;
     }
     let w = &g_kuiABCD[(mv_y & 0x07) as usize][(mv_x & 0x07) as usize];
-    chroma_shaped::<NeonLeaves, S>(src, dst, w, width, height)
+    chroma_shaped(NeonLeaves, src, dst, w, width, height)
 }
 
 /// `McHorVer20_AArch64_neon` and `McHorVer20Width5Or9Or17_AArch64_neon`.
@@ -1054,7 +1060,7 @@ pub fn mc_hor_ver20<S: RefSamples + Copy>(
     width: usize,
     height: usize,
 ) {
-    hor_shaped::<NeonLeaves, S, 0>(src, dst, width, height)
+    hor_shaped::<NeonLeaves, S, 0>(NeonLeaves, src, dst, width, height)
 }
 
 /// `McHorVer02_AArch64_neon` and `McHorVer02Height5Or9Or17_AArch64_neon`.
@@ -1065,7 +1071,7 @@ pub fn mc_hor_ver02<S: RefSamples + Copy>(
     width: usize,
     height: usize,
 ) {
-    ver_shaped::<NeonLeaves, S, 0>(src, dst, width, height)
+    ver_shaped::<NeonLeaves, S, 0>(NeonLeaves, src, dst, width, height)
 }
 
 /// `McHorVer22_AArch64_neon` and `McHorVer22Width5Or9Or17Height5Or9Or17_AArch64_neon`.
@@ -1076,7 +1082,7 @@ pub fn mc_hor_ver22<S: RefSamples + Copy>(
     width: usize,
     height: usize,
 ) {
-    cen_shaped::<NeonLeaves, S>(src, dst, width, height)
+    cen_shaped(NeonLeaves, src, dst, width, height)
 }
 
 /// `McLuma_AArch64_neon`: the four fused quarter-pel kernels where upstream has them
@@ -1091,7 +1097,7 @@ pub fn mc_luma<S: RefSamples + Copy>(
     width: usize,
     height: usize,
 ) {
-    crate::common::mc::mc_luma_with::<NeonLeaves, S>(src, dst, mv_x, mv_y, width, height)
+    crate::common::mc::mc_luma_with(NeonLeaves, src, dst, mv_x, mv_y, width, height)
 }
 
 // ============================================================================

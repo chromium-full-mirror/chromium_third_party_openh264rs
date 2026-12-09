@@ -2354,6 +2354,7 @@ mod tests {
 
     #[test]
     fn test_wels_md_i16x16_cost() {
+        crate::simd::detect_cpu_features();
         // The function-pointer tables are populated the way the real caller does
         // it: WelsInitIntraPredFuncs installs pfGetLumaI16x16Pred and
         // WelsInitSampleSadFunc installs pfSampleSad, which SetFastCodingFunc then

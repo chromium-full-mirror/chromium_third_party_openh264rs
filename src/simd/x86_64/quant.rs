@@ -6,10 +6,10 @@
 //! Hadamard Transforms, Non-Zero Coefficient Counting, and CAVLC Parameter Calculation.
 #![deny(unsafe_code)]
 
-use core::arch::x86_64::*;
+use super::arch::*;
 
 use super::lanes::{ld4_i16, ld8, ld8_i16, ld8_u16, ld16_i16, st4_i16, st8_i16, st16_i16};
-use super::{sse2_token, ssse3_token};
+use super::sse2_token;
 use crate::simd::{
     simd_entry,
     tokens::{Avx2Token, Sse2Token, Ssse3Token},
@@ -536,56 +536,16 @@ simd_entry! {
     }
 }
 
-#[cold]
-#[inline(never)]
-fn quant_4x4_fallback(dct: &mut [i16; 16], ff: &[i16; 8], mf: &[i16; 8]) {
-    if let Some(t) = Avx2Token::try_new_enabled() {
-        return quant_4x4_avx2(dct, ff, mf, t);
-    }
-    quant_4x4_sse2(dct, ff, mf, sse2_token());
-}
-
-#[cold]
-#[inline(never)]
-fn quant_4x4_dc_fallback(dct: &mut [i16; 16], ff: i16, mf: i16) {
-    if let Some(t) = Avx2Token::try_new_enabled() {
-        return quant_4x4_dc_avx2(dct, ff, mf, t);
-    }
-    quant_4x4_dc_sse2(dct, ff, mf, sse2_token());
-}
-
-#[cold]
-#[inline(never)]
-fn quant_four_4x4_fallback(dct: &mut [i16; 64], ff: &[i16; 8], mf: &[i16; 8]) {
-    if let Some(t) = Avx2Token::try_new_enabled() {
-        return quant_four_4x4_avx2(dct, ff, mf, t);
-    }
-    quant_four_4x4_sse2(dct, ff, mf, sse2_token());
-}
-
-#[cold]
-#[inline(never)]
-fn quant_four_4x4_max_fallback(
-    dct: &mut [i16; 64],
-    ff: &[i16; 8],
-    mf: &[i16; 8],
-    max: &mut [i16; 4],
-) {
-    if let Some(t) = Avx2Token::try_new_enabled() {
-        return quant_four_4x4_max_avx2(dct, ff, mf, max, t);
-    }
-    quant_four_4x4_max_sse2(dct, ff, mf, max, sse2_token());
-}
-
 /// In-place dead-zone forward quantization of a 4x4 block using AVX2 or SSE2.
 ///
 /// C++: `WelsQuant4x4_avx2` / `WelsQuant4x4_sse2`, `codec/encoder/core/x86/quant.asm`.
 #[inline(always)]
 pub fn quant_4x4(dct: &mut [i16; 16], ff: &[i16; 8], mf: &[i16; 8]) {
     if let Some(t) = Avx2Token::try_fast_enabled() {
-        return quant_4x4_avx2(dct, ff, mf, t);
+        quant_4x4_avx2(dct, ff, mf, t);
+    } else {
+        quant_4x4_sse2(dct, ff, mf, sse2_token());
     }
-    quant_4x4_fallback(dct, ff, mf);
 }
 
 /// In-place quantization of 16 Hadamard-transformed luma DC coefficients using AVX2 or SSE2.
@@ -594,9 +554,10 @@ pub fn quant_4x4(dct: &mut [i16; 16], ff: &[i16; 8], mf: &[i16; 8]) {
 #[inline(always)]
 pub fn quant_4x4_dc(dct: &mut [i16; 16], ff: i16, mf: i16) {
     if let Some(t) = Avx2Token::try_fast_enabled() {
-        return quant_4x4_dc_avx2(dct, ff, mf, t);
+        quant_4x4_dc_avx2(dct, ff, mf, t);
+    } else {
+        quant_4x4_dc_sse2(dct, ff, mf, sse2_token());
     }
-    quant_4x4_dc_fallback(dct, ff, mf);
 }
 
 /// In-place dead-zone quantization of four consecutive 4x4 blocks using AVX2 or SSE2.
@@ -605,9 +566,10 @@ pub fn quant_4x4_dc(dct: &mut [i16; 16], ff: i16, mf: i16) {
 #[inline(always)]
 pub fn quant_four_4x4(dct: &mut [i16; 64], ff: &[i16; 8], mf: &[i16; 8]) {
     if let Some(t) = Avx2Token::try_fast_enabled() {
-        return quant_four_4x4_avx2(dct, ff, mf, t);
+        quant_four_4x4_avx2(dct, ff, mf, t);
+    } else {
+        quant_four_4x4_sse2(dct, ff, mf, sse2_token());
     }
-    quant_four_4x4_fallback(dct, ff, mf);
 }
 
 /// In-place dead-zone quantization of four 4x4 blocks with early-termination max levels
@@ -617,9 +579,10 @@ pub fn quant_four_4x4(dct: &mut [i16; 64], ff: &[i16; 8], mf: &[i16; 8]) {
 #[inline(always)]
 pub fn quant_four_4x4_max(dct: &mut [i16; 64], ff: &[i16; 8], mf: &[i16; 8], max: &mut [i16; 4]) {
     if let Some(t) = Avx2Token::try_fast_enabled() {
-        return quant_four_4x4_max_avx2(dct, ff, mf, max, t);
+        quant_four_4x4_max_avx2(dct, ff, mf, max, t);
+    } else {
+        quant_four_4x4_max_sse2(dct, ff, mf, max, sse2_token());
     }
-    quant_four_4x4_max_fallback(dct, ff, mf, max);
 }
 
 // ============================================================================
@@ -675,7 +638,8 @@ pub fn dequant_ihadamard_4x4(res: &mut [i16; 16], mf: u16) {
 }
 
 /// Calculates non-zero count, level, run, and total zero statistics for CAVLC transform blocks
-/// using SSSE3 4-bit nibble `pshufb` compaction and 4-byte packed run-LUT accumulation.
+/// using SSSE3 4-bit nibble `pshufb` compaction and 4-byte packed run-LUT accumulation when
+/// SSSE3 is available, falling back to `CavlcParamCal_c` otherwise.
 ///
 /// Only the first `*pTotalCoeff` entries of `pLevel` and `pRun` are populated: when
 /// non-zero coefficients are present, `pRun` is zero-initialized (or overwritten in
@@ -691,14 +655,17 @@ pub fn cavlc_param_cal(
     pTotalCoeff: &mut i32,
     iEndIdx: i32,
 ) -> i32 {
-    cavlc_param_cal_ssse3(
-        pCoffLevel,
-        pRun,
-        pLevel,
-        pTotalCoeff,
-        iEndIdx,
-        ssse3_token(),
-    )
+    if let Some(token) = Ssse3Token::try_fast_enabled() {
+        cavlc_param_cal_ssse3(pCoffLevel, pRun, pLevel, pTotalCoeff, iEndIdx, token)
+    } else {
+        crate::encoder::svc_set_mb_syn_cavlc::CavlcParamCal_c(
+            pCoffLevel,
+            pRun,
+            pLevel,
+            pTotalCoeff,
+            iEndIdx,
+        )
+    }
 }
 
 // ============================================================================
@@ -728,6 +695,7 @@ mod tests {
 
     #[test]
     fn test_quant_4x4_parity() {
+        crate::simd::detect_cpu_features();
         let mut seed = 42u64;
         let ff = g_kiQuantInterFF[16];
         let mf = g_kiQuantMF[16];
@@ -748,6 +716,7 @@ mod tests {
 
     #[test]
     fn test_quant_4x4_dc_parity() {
+        crate::simd::detect_cpu_features();
         let mut seed = 123u64;
         let ff = 17i16;
         let mf = 26i16;
@@ -768,6 +737,7 @@ mod tests {
 
     #[test]
     fn test_quant_four_4x4_parity() {
+        crate::simd::detect_cpu_features();
         let mut seed = 999u64;
         let ff = g_kiQuantInterFF[22];
         let mf = g_kiQuantMF[22];
@@ -788,6 +758,7 @@ mod tests {
 
     #[test]
     fn test_quant_four_4x4_max_parity() {
+        crate::simd::detect_cpu_features();
         let mut seed = 7777u64;
         let ff = g_kiQuantInterFF[28];
         let mf = g_kiQuantMF[28];
@@ -974,6 +945,7 @@ mod tests {
     #[test]
     fn cavlc_param_cal_all_65536_masks_and_end_indices() {
         use crate::encoder::svc_set_mb_syn_cavlc::CavlcParamCal_c;
+        crate::simd::detect_cpu_features();
 
         // Distinct non-zero values at each index (including multiples of 256 and extremes)
         // so any shuffle/order or narrow-truncation bug is caught on every mask.
@@ -997,6 +969,7 @@ mod tests {
         ];
 
         // 1. All 2^16 non-zero bitmask patterns for iEndIdx = 15.
+        let ssse3 = Ssse3Token::try_new();
         for mask in 0u32..=0xFFFF {
             let block: [i16; 16] =
                 core::array::from_fn(|i| if (mask >> i) & 1 != 0 { VALS[i] } else { 0 });
@@ -1013,6 +986,26 @@ mod tests {
             let n = tc_c as usize;
             assert_eq!(&lvl_s[..n], &lvl_c[..n], "lvl mismatch mask={mask:#06x}");
             assert_eq!(&run_s[..n], &run_c[..n], "run mismatch mask={mask:#06x}");
+
+            if let Some(tok) = ssse3 {
+                let mut run_k = [0x55u8; 16];
+                let mut lvl_k = [-0x4321i16; 16];
+                let mut tc_k = -2i32;
+                let tz_k =
+                    cavlc_param_cal_ssse3(&block, &mut run_k, &mut lvl_k, &mut tc_k, 15, tok);
+                assert_eq!(tz_k, tz_c, "ssse3 tz mismatch mask={mask:#06x}");
+                assert_eq!(tc_k, tc_c, "ssse3 tc mismatch mask={mask:#06x}");
+                assert_eq!(
+                    &lvl_k[..n],
+                    &lvl_c[..n],
+                    "ssse3 lvl mismatch mask={mask:#06x}"
+                );
+                assert_eq!(
+                    &run_k[..n],
+                    &run_c[..n],
+                    "ssse3 run mismatch mask={mask:#06x}"
+                );
+            }
         }
 
         // 2. Intra16x16 AC (`iEndIdx = 14`) across all 2^15 masks with non-zero garbage at [15].
@@ -1070,6 +1063,7 @@ mod tests {
 
     #[test]
     fn avx2_and_sse2_quant_full_i16_range_and_all_qps() {
+        crate::simd::detect_cpu_features();
         let avx2 = Avx2Token::try_new();
         if avx2.is_none() {
             eprintln!("NOTE: host CPU lacks AVX2; testing SSE2 and public quant entry points only");

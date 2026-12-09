@@ -7,7 +7,8 @@
 
 #![deny(unsafe_code)]
 
-use super::lanes::{ld8, ld8_u16, ld16, st8_u16};
+use super::arch::*;
+use super::lanes::{ld8, ld8_u16, ld16, lo64, st8_u16};
 use super::sse2_token;
 use crate::encoder::svc_motion_estimate;
 use crate::safe::plane::{BlockRows, PlaneCursor, RefSamples};
@@ -15,13 +16,12 @@ use crate::simd::{
     simd_entry,
     tokens::{Avx2Token, Sse2Token},
 };
-use core::arch::x86_64::*;
 
 #[inline]
 #[target_feature(enable = "sse2")]
 fn to8_u16(v: __m128i) -> [u16; 8] {
-    let lo = (_mm_cvtsi128_si64(v) as u64).to_ne_bytes();
-    let hi = (_mm_cvtsi128_si64(_mm_srli_si128::<8>(v)) as u64).to_ne_bytes();
+    let lo = (lo64(v) as u64).to_ne_bytes();
+    let hi = (lo64(_mm_srli_si128::<8>(v)) as u64).to_ne_bytes();
     [
         u16::from_ne_bytes([lo[0], lo[1]]),
         u16::from_ne_bytes([lo[2], lo[3]]),
@@ -770,79 +770,6 @@ simd_entry! {
     }
 }
 
-#[cold]
-#[inline(never)]
-fn sum_of_16x16_single_block_fallback(cRef: &PlaneCursor<'_>) -> i32 {
-    if let Some(avx2) = Avx2Token::try_new_enabled() {
-        return sum_16x16_single_avx2(cRef, avx2);
-    }
-    sum_16x16_single(cRef, sse2_token())
-}
-
-#[cold]
-#[inline(never)]
-fn sum_of_8x8_block_of_frame_fallback(
-    kpRefPicture: &[u8],
-    kiWidth: i32,
-    kiHeight: i32,
-    kiRefStride: i32,
-    pFeatureOfBlock: &mut [u16],
-    pTimesOfFeatureValue: &mut [u32],
-) {
-    if let Some(avx2) = Avx2Token::try_new_enabled() {
-        return sum_8x8_frame_avx2(
-            kpRefPicture,
-            kiWidth,
-            kiHeight,
-            kiRefStride,
-            pFeatureOfBlock,
-            pTimesOfFeatureValue,
-            avx2,
-        );
-    }
-    sum_8x8_frame(
-        kpRefPicture,
-        kiWidth,
-        kiHeight,
-        kiRefStride,
-        pFeatureOfBlock,
-        pTimesOfFeatureValue,
-        sse2_token(),
-    )
-}
-
-#[cold]
-#[inline(never)]
-fn sum_of_16x16_block_of_frame_fallback(
-    kpRefPicture: &[u8],
-    kiWidth: i32,
-    kiHeight: i32,
-    kiRefStride: i32,
-    pFeatureOfBlock: &mut [u16],
-    pTimesOfFeatureValue: &mut [u32],
-) {
-    if let Some(avx2) = Avx2Token::try_new_enabled() {
-        return sum_16x16_frame_avx2(
-            kpRefPicture,
-            kiWidth,
-            kiHeight,
-            kiRefStride,
-            pFeatureOfBlock,
-            pTimesOfFeatureValue,
-            avx2,
-        );
-    }
-    sum_16x16_frame(
-        kpRefPicture,
-        kiWidth,
-        kiHeight,
-        kiRefStride,
-        pFeatureOfBlock,
-        pTimesOfFeatureValue,
-        sse2_token(),
-    )
-}
-
 #[inline]
 pub fn sum_of_8x8_single_block(cRef: &PlaneCursor<'_>) -> i32 {
     sum_8x8_single(cRef, sse2_token())
@@ -851,9 +778,10 @@ pub fn sum_of_8x8_single_block(cRef: &PlaneCursor<'_>) -> i32 {
 #[inline]
 pub fn sum_of_16x16_single_block(cRef: &PlaneCursor<'_>) -> i32 {
     if let Some(avx2) = Avx2Token::try_fast_enabled() {
-        return sum_16x16_single_avx2(cRef, avx2);
+        sum_16x16_single_avx2(cRef, avx2)
+    } else {
+        sum_16x16_single(cRef, sse2_token())
     }
-    sum_of_16x16_single_block_fallback(cRef)
 }
 
 #[inline]
@@ -866,7 +794,7 @@ pub fn sum_of_8x8_block_of_frame(
     pTimesOfFeatureValue: &mut [u32],
 ) {
     if let Some(avx2) = Avx2Token::try_fast_enabled() {
-        return sum_8x8_frame_avx2(
+        sum_8x8_frame_avx2(
             kpRefPicture,
             kiWidth,
             kiHeight,
@@ -874,16 +802,18 @@ pub fn sum_of_8x8_block_of_frame(
             pFeatureOfBlock,
             pTimesOfFeatureValue,
             avx2,
-        );
+        )
+    } else {
+        sum_8x8_frame(
+            kpRefPicture,
+            kiWidth,
+            kiHeight,
+            kiRefStride,
+            pFeatureOfBlock,
+            pTimesOfFeatureValue,
+            sse2_token(),
+        )
     }
-    sum_of_8x8_block_of_frame_fallback(
-        kpRefPicture,
-        kiWidth,
-        kiHeight,
-        kiRefStride,
-        pFeatureOfBlock,
-        pTimesOfFeatureValue,
-    )
 }
 
 #[inline]
@@ -896,7 +826,7 @@ pub fn sum_of_16x16_block_of_frame(
     pTimesOfFeatureValue: &mut [u32],
 ) {
     if let Some(avx2) = Avx2Token::try_fast_enabled() {
-        return sum_16x16_frame_avx2(
+        sum_16x16_frame_avx2(
             kpRefPicture,
             kiWidth,
             kiHeight,
@@ -904,16 +834,18 @@ pub fn sum_of_16x16_block_of_frame(
             pFeatureOfBlock,
             pTimesOfFeatureValue,
             avx2,
-        );
+        )
+    } else {
+        sum_16x16_frame(
+            kpRefPicture,
+            kiWidth,
+            kiHeight,
+            kiRefStride,
+            pFeatureOfBlock,
+            pTimesOfFeatureValue,
+            sse2_token(),
+        )
     }
-    sum_of_16x16_block_of_frame_fallback(
-        kpRefPicture,
-        kiWidth,
-        kiHeight,
-        kiRefStride,
-        pFeatureOfBlock,
-        pTimesOfFeatureValue,
-    )
 }
 
 // Successive-elimination kernels (`svc_motion_estimate::sea_line_search`).
@@ -1121,6 +1053,7 @@ mod tests {
 
     #[test]
     fn sse2_me_kernels_match_scalar_over_tight_spans_and_extreme_values() {
+        crate::simd::detect_cpu_features();
         for width in 1..=45i32 {
             for height in [1i32, 2, 5] {
                 let stride8 = width + 7;

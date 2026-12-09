@@ -40,13 +40,13 @@
 //! each plane; the last macroblock's window is `15 * stride + 16` bytes.
 #![deny(unsafe_code)]
 
+use super::arch::*;
 use super::lanes::ld16;
 use super::sse2_token;
 use crate::simd::{
     simd_entry,
     tokens::{Avx2Token, Sse2Token},
 };
-use core::arch::x86_64::*;
 
 // ============================================================================
 // What one macroblock yields
@@ -528,32 +528,6 @@ simd_entry! {
     }
 }
 
-#[cold]
-#[inline(never)]
-fn walk_fallback<const VAR: bool, const SQDIFF: bool, const BGD: bool>(
-    cur: &[u8],
-    refp: &[u8],
-    pic_width: i32,
-    pic_height: i32,
-    pic_stride: i32,
-    out: &mut Outputs<'_>,
-) -> i32 {
-    if let Some(token) = Avx2Token::try_new_enabled() {
-        return walk_avx2::<VAR, SQDIFF, BGD>(
-            cur, refp, pic_width, pic_height, pic_stride, out, token,
-        );
-    }
-    walk_sse2::<VAR, SQDIFF, BGD>(
-        cur,
-        refp,
-        pic_width,
-        pic_height,
-        pic_stride,
-        out,
-        sse2_token(),
-    )
-}
-
 /// The picture walk, macroblock by macroblock, returning the frame's total SAD.
 #[inline(always)]
 fn walk<const VAR: bool, const SQDIFF: bool, const BGD: bool>(
@@ -576,11 +550,18 @@ fn walk<const VAR: bool, const SQDIFF: bool, const BGD: bool>(
         return walk_narrow::<VAR, SQDIFF, BGD>(cur, refp, pic_width, pic_height, pic_stride, out);
     }
     if let Some(token) = Avx2Token::try_fast_enabled() {
-        return walk_avx2::<VAR, SQDIFF, BGD>(
-            cur, refp, pic_width, pic_height, pic_stride, out, token,
-        );
+        walk_avx2::<VAR, SQDIFF, BGD>(cur, refp, pic_width, pic_height, pic_stride, out, token)
+    } else {
+        walk_sse2::<VAR, SQDIFF, BGD>(
+            cur,
+            refp,
+            pic_width,
+            pic_height,
+            pic_stride,
+            out,
+            sse2_token(),
+        )
     }
-    walk_fallback::<VAR, SQDIFF, BGD>(cur, refp, pic_width, pic_height, pic_stride, out)
 }
 
 // ============================================================================
@@ -742,6 +723,7 @@ mod tests {
     /// array and every return value.
     #[track_caller]
     fn check(cur: &[u8], refp: &[u8], w: i32, h: i32, stride: i32, what: &str) {
+        crate::simd::detect_cpu_features();
         let mbs = ((w >> 4) * (h >> 4)).max(0) as usize;
         let z4 = || vec![[0i32; 4]; mbs];
         let zm = || vec![[0u8; 4]; mbs];
@@ -955,6 +937,7 @@ mod tests {
 
     #[test]
     fn frame_sad_wraps_on_4k_max_difference() {
+        crate::simd::detect_cpu_features();
         let (w, h, stride) = (4096i32, 2304i32, 4096i32);
         let n = (w as usize) * (h as usize);
         let cur = vec![255u8; n];

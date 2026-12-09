@@ -296,23 +296,24 @@ pub(crate) fn runtime_shapes_during(f: impl FnOnce()) -> usize {
 /// 2 for quarter-pel `(1, 0)` and 3 for `(3, 0)`.
 #[inline(always)]
 pub(crate) fn hor_shaped<L: McLeaves, S: RefSamples + Copy, const AVG: usize>(
+    leaves: L,
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
     width: usize,
     height: usize,
 ) {
     match (width, height) {
-        (16, 16) => L::hor::<S, 16, 21, 16, AVG>(src, dst),
-        (16, 8) => L::hor::<S, 16, 21, 8, AVG>(src, dst),
-        (8, 16) => L::hor::<S, 8, 13, 16, AVG>(src, dst),
-        (8, 8) => L::hor::<S, 8, 13, 8, AVG>(src, dst),
-        (8, 4) => L::hor::<S, 8, 13, 4, AVG>(src, dst),
-        (4, 8) => L::hor::<S, 4, 9, 8, AVG>(src, dst),
-        (4, 4) => L::hor::<S, 4, 9, 4, AVG>(src, dst),
-        (17, 16) => L::hor::<S, 17, 22, 16, AVG>(src, dst),
-        (17, 8) => L::hor::<S, 17, 22, 8, AVG>(src, dst),
-        (9, 16) => L::hor::<S, 9, 14, 16, AVG>(src, dst),
-        (9, 8) => L::hor::<S, 9, 14, 8, AVG>(src, dst),
+        (16, 16) => leaves.hor::<S, 16, 21, 16, AVG>(src, dst),
+        (16, 8) => leaves.hor::<S, 16, 21, 8, AVG>(src, dst),
+        (8, 16) => leaves.hor::<S, 8, 13, 16, AVG>(src, dst),
+        (8, 8) => leaves.hor::<S, 8, 13, 8, AVG>(src, dst),
+        (8, 4) => leaves.hor::<S, 8, 13, 4, AVG>(src, dst),
+        (4, 8) => leaves.hor::<S, 4, 9, 8, AVG>(src, dst),
+        (4, 4) => leaves.hor::<S, 4, 9, 4, AVG>(src, dst),
+        (17, 16) => leaves.hor::<S, 17, 22, 16, AVG>(src, dst),
+        (17, 8) => leaves.hor::<S, 17, 22, 8, AVG>(src, dst),
+        (9, 16) => leaves.hor::<S, 9, 14, 16, AVG>(src, dst),
+        (9, 8) => leaves.hor::<S, 9, 14, 8, AVG>(src, dst),
         _ => {
             note_runtime_shape();
             hor_any_c::<S, AVG>(src, dst, width, height)
@@ -324,23 +325,24 @@ pub(crate) fn hor_shaped<L: McLeaves, S: RefSamples + Copy, const AVG: usize>(
 /// quarter-pel `(0, 1)` and `(0, 3)`.
 #[inline(always)]
 pub(crate) fn ver_shaped<L: McLeaves, S: RefSamples + Copy, const AVG: usize>(
+    leaves: L,
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
     width: usize,
     height: usize,
 ) {
     match (width, height) {
-        (16, 16) => L::ver::<S, 16, 16, 21, AVG>(src, dst),
-        (16, 8) => L::ver::<S, 16, 8, 13, AVG>(src, dst),
-        (8, 16) => L::ver::<S, 8, 16, 21, AVG>(src, dst),
-        (8, 8) => L::ver::<S, 8, 8, 13, AVG>(src, dst),
-        (8, 4) => L::ver::<S, 8, 4, 9, AVG>(src, dst),
-        (4, 8) => L::ver::<S, 4, 8, 13, AVG>(src, dst),
-        (4, 4) => L::ver::<S, 4, 4, 9, AVG>(src, dst),
-        (16, 17) => L::ver::<S, 16, 17, 22, AVG>(src, dst),
-        (16, 9) => L::ver::<S, 16, 9, 14, AVG>(src, dst),
-        (8, 17) => L::ver::<S, 8, 17, 22, AVG>(src, dst),
-        (8, 9) => L::ver::<S, 8, 9, 14, AVG>(src, dst),
+        (16, 16) => leaves.ver::<S, 16, 16, 21, AVG>(src, dst),
+        (16, 8) => leaves.ver::<S, 16, 8, 13, AVG>(src, dst),
+        (8, 16) => leaves.ver::<S, 8, 16, 21, AVG>(src, dst),
+        (8, 8) => leaves.ver::<S, 8, 8, 13, AVG>(src, dst),
+        (8, 4) => leaves.ver::<S, 8, 4, 9, AVG>(src, dst),
+        (4, 8) => leaves.ver::<S, 4, 8, 13, AVG>(src, dst),
+        (4, 4) => leaves.ver::<S, 4, 4, 9, AVG>(src, dst),
+        (16, 17) => leaves.ver::<S, 16, 17, 22, AVG>(src, dst),
+        (16, 9) => leaves.ver::<S, 16, 9, 14, AVG>(src, dst),
+        (8, 17) => leaves.ver::<S, 8, 17, 22, AVG>(src, dst),
+        (8, 9) => leaves.ver::<S, 8, 9, 14, AVG>(src, dst),
         _ => {
             note_runtime_shape();
             ver_any_c::<S, AVG>(src, dst, width, height)
@@ -351,23 +353,24 @@ pub(crate) fn ver_shaped<L: McLeaves, S: RefSamples + Copy, const AVG: usize>(
 /// `McHorVer22`, dispatched onto a const shape.
 #[inline(always)]
 pub(crate) fn cen_shaped<L: McLeaves, S: RefSamples + Copy>(
+    leaves: L,
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
     width: usize,
     height: usize,
 ) {
     match (width, height) {
-        (16, 16) => L::cen::<S, 16, 21, 16, 21>(src, dst),
-        (16, 8) => L::cen::<S, 16, 21, 8, 13>(src, dst),
-        (8, 16) => L::cen::<S, 8, 13, 16, 21>(src, dst),
-        (8, 8) => L::cen::<S, 8, 13, 8, 13>(src, dst),
-        (8, 4) => L::cen::<S, 8, 13, 4, 9>(src, dst),
-        (4, 8) => L::cen::<S, 4, 9, 8, 13>(src, dst),
-        (4, 4) => L::cen::<S, 4, 9, 4, 9>(src, dst),
-        (17, 17) => L::cen::<S, 17, 22, 17, 22>(src, dst),
-        (17, 9) => L::cen::<S, 17, 22, 9, 14>(src, dst),
-        (9, 17) => L::cen::<S, 9, 14, 17, 22>(src, dst),
-        (9, 9) => L::cen::<S, 9, 14, 9, 14>(src, dst),
+        (16, 16) => leaves.cen::<S, 16, 21, 16, 21>(src, dst),
+        (16, 8) => leaves.cen::<S, 16, 21, 8, 13>(src, dst),
+        (8, 16) => leaves.cen::<S, 8, 13, 16, 21>(src, dst),
+        (8, 8) => leaves.cen::<S, 8, 13, 8, 13>(src, dst),
+        (8, 4) => leaves.cen::<S, 8, 13, 4, 9>(src, dst),
+        (4, 8) => leaves.cen::<S, 4, 9, 8, 13>(src, dst),
+        (4, 4) => leaves.cen::<S, 4, 9, 4, 9>(src, dst),
+        (17, 17) => leaves.cen::<S, 17, 22, 17, 22>(src, dst),
+        (17, 9) => leaves.cen::<S, 17, 22, 9, 14>(src, dst),
+        (9, 17) => leaves.cen::<S, 9, 14, 17, 22>(src, dst),
+        (9, 9) => leaves.cen::<S, 9, 14, 9, 14>(src, dst),
         _ => {
             note_runtime_shape();
             cen_any_c::<S>(src, dst, width, height)
@@ -379,6 +382,7 @@ pub(crate) fn cen_shaped<L: McLeaves, S: RefSamples + Copy>(
 /// sizes it searches; the composites average the luma partitions.
 #[inline(always)]
 pub(crate) fn avg_shaped<L: McLeaves, A: RefSamples, B: RefSamples>(
+    leaves: L,
     dst: &mut PlaneCursorMut<'_>,
     a: &A,
     b: &B,
@@ -386,13 +390,13 @@ pub(crate) fn avg_shaped<L: McLeaves, A: RefSamples, B: RefSamples>(
     height: usize,
 ) {
     match (width, height) {
-        (16, 16) => L::avg::<A, B, 16, 16>(dst, a, b),
-        (16, 8) => L::avg::<A, B, 16, 8>(dst, a, b),
-        (8, 16) => L::avg::<A, B, 8, 16>(dst, a, b),
-        (8, 8) => L::avg::<A, B, 8, 8>(dst, a, b),
-        (8, 4) => L::avg::<A, B, 8, 4>(dst, a, b),
-        (4, 8) => L::avg::<A, B, 4, 8>(dst, a, b),
-        (4, 4) => L::avg::<A, B, 4, 4>(dst, a, b),
+        (16, 16) => leaves.avg::<A, B, 16, 16>(dst, a, b),
+        (16, 8) => leaves.avg::<A, B, 16, 8>(dst, a, b),
+        (8, 16) => leaves.avg::<A, B, 8, 16>(dst, a, b),
+        (8, 8) => leaves.avg::<A, B, 8, 8>(dst, a, b),
+        (8, 4) => leaves.avg::<A, B, 8, 4>(dst, a, b),
+        (4, 8) => leaves.avg::<A, B, 4, 8>(dst, a, b),
+        (4, 4) => leaves.avg::<A, B, 4, 4>(dst, a, b),
         _ => {
             note_runtime_shape();
             avg_any_c::<A, B>(dst, a, b, width, height)
@@ -404,6 +408,7 @@ pub(crate) fn avg_shaped<L: McLeaves, A: RefSamples, B: RefSamples>(
 /// one extra column and one extra row, so the spans are `W + 1` by `H + 1`.
 #[inline(always)]
 pub(crate) fn chroma_shaped<L: McLeaves, S: RefSamples + Copy>(
+    leaves: L,
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
     w: &[u8; 4],
@@ -411,13 +416,13 @@ pub(crate) fn chroma_shaped<L: McLeaves, S: RefSamples + Copy>(
     height: usize,
 ) {
     match (width, height) {
-        (8, 8) => L::chroma::<S, 8, 9, 8, 9>(src, dst, w),
-        (8, 4) => L::chroma::<S, 8, 9, 4, 5>(src, dst, w),
-        (4, 8) => L::chroma::<S, 4, 5, 8, 9>(src, dst, w),
-        (4, 4) => L::chroma::<S, 4, 5, 4, 5>(src, dst, w),
-        (4, 2) => L::chroma::<S, 4, 5, 2, 3>(src, dst, w),
-        (2, 4) => L::chroma::<S, 2, 3, 4, 5>(src, dst, w),
-        (2, 2) => L::chroma::<S, 2, 3, 2, 3>(src, dst, w),
+        (8, 8) => leaves.chroma::<S, 8, 9, 8, 9>(src, dst, w),
+        (8, 4) => leaves.chroma::<S, 8, 9, 4, 5>(src, dst, w),
+        (4, 8) => leaves.chroma::<S, 4, 5, 8, 9>(src, dst, w),
+        (4, 4) => leaves.chroma::<S, 4, 5, 4, 5>(src, dst, w),
+        (4, 2) => leaves.chroma::<S, 4, 5, 2, 3>(src, dst, w),
+        (2, 4) => leaves.chroma::<S, 2, 3, 4, 5>(src, dst, w),
+        (2, 2) => leaves.chroma::<S, 2, 3, 2, 3>(src, dst, w),
         _ => {
             note_runtime_shape();
             chroma_any_c::<S>(src, dst, w, width, height)
@@ -441,7 +446,7 @@ pub fn pixel_avg_c<A: RefSamples, B: RefSamples>(
     width: usize,
     height: usize,
 ) {
-    avg_shaped::<ScalarLeaves, A, B>(dst, a, b, width, height)
+    avg_shaped(ScalarLeaves, dst, a, b, width, height)
 }
 
 /// Rounded average of two surfaces, dispatching to SSE2 if available.
@@ -467,7 +472,7 @@ pub fn mc_hor_ver20_c<S: RefSamples + Copy>(
     width: usize,
     height: usize,
 ) {
-    hor_shaped::<ScalarLeaves, S, 0>(src, dst, width, height)
+    hor_shaped::<ScalarLeaves, S, 0>(ScalarLeaves, src, dst, width, height)
 }
 
 /// Horizontal half-pel filter, dispatching to SSE2 if available.
@@ -492,7 +497,7 @@ pub fn mc_hor_ver02_c<S: RefSamples + Copy>(
     width: usize,
     height: usize,
 ) {
-    ver_shaped::<ScalarLeaves, S, 0>(src, dst, width, height)
+    ver_shaped::<ScalarLeaves, S, 0>(ScalarLeaves, src, dst, width, height)
 }
 
 /// Vertical half-pel filter, dispatching to SSE2 if available.
@@ -518,7 +523,7 @@ pub fn mc_hor_ver22_c<S: RefSamples + Copy>(
     width: usize,
     height: usize,
 ) {
-    cen_shaped::<ScalarLeaves, S>(src, dst, width, height)
+    cen_shaped(ScalarLeaves, src, dst, width, height)
 }
 
 /// Center half-pel filter, dispatching to SSE2 if available.
@@ -565,7 +570,7 @@ fn scratch() -> [u8; 256] {
 /// Any non-standard runtime shape falls through to the shared cold scalar `*_any_c`
 /// helpers in this module, so a shape the tables above do not carry is slow rather
 /// than a panic.
-pub trait McLeaves {
+pub trait McLeaves: Copy {
     /// Whether this set fuses the `_AVERAGE_WITH_` quarter-pel kernels into the two
     /// direct filters: `McHorVer10/30/01/03` are the horizontal or vertical filter
     /// with a rounded average against one of its own taps, and the fused form is
@@ -581,6 +586,7 @@ pub trait McLeaves {
         const H: usize,
         const AVG: usize,
     >(
+        self,
         src: &S,
         dst: &mut PlaneCursorMut<'_>,
     );
@@ -592,16 +598,19 @@ pub trait McLeaves {
         const SH: usize,
         const AVG: usize,
     >(
+        self,
         src: &S,
         dst: &mut PlaneCursorMut<'_>,
     );
     /// `McHorVer22` — the centre filter, vertical into 16-bit then horizontal.
     fn cen<S: RefSamples + Copy, const W: usize, const SW: usize, const H: usize, const SH: usize>(
+        self,
         src: &S,
         dst: &mut PlaneCursorMut<'_>,
     );
     /// `McSampleAvg` — the rounded two-source average.
     fn avg<A: RefSamples, B: RefSamples, const W: usize, const H: usize>(
+        self,
         dst: &mut PlaneCursorMut<'_>,
         a: &A,
         b: &B,
@@ -615,6 +624,7 @@ pub trait McLeaves {
         const H: usize,
         const SH: usize,
     >(
+        self,
         src: &S,
         dst: &mut PlaneCursorMut<'_>,
         w: &[u8; 4],
@@ -634,6 +644,7 @@ pub trait McLeaves {
         const SH: usize,
         const MODE: usize,
     >(
+        self,
         src: &S,
         dst: &mut PlaneCursorMut<'_>,
     ) where
@@ -651,10 +662,10 @@ pub trait McLeaves {
             );
         };
         match MODE {
-            1 => mc_hor_ver12_with::<Self, S, W, SW, H, SH>(src, dst),
-            2 => mc_hor_ver21_with::<Self, S, W, SW, H, SH>(src, dst),
-            3 => mc_hor_ver32_with::<Self, S, W, SW, H, SH>(src, dst),
-            _ => mc_hor_ver23_with::<Self, S, W, SW, H, SH>(src, dst),
+            1 => mc_hor_ver12_with::<Self, S, W, SW, H, SH>(self, src, dst),
+            2 => mc_hor_ver21_with::<Self, S, W, SW, H, SH>(self, src, dst),
+            3 => mc_hor_ver32_with::<Self, S, W, SW, H, SH>(self, src, dst),
+            _ => mc_hor_ver23_with::<Self, S, W, SW, H, SH>(self, src, dst),
         }
     }
     /// `McHorVer11/13/31/33` — the horizontal filter at `dy = HY` averaged with the
@@ -672,6 +683,7 @@ pub trait McLeaves {
         const VX: isize,
         const HY: isize,
     >(
+        self,
         src: &S,
         dst: &mut PlaneCursorMut<'_>,
     ) where
@@ -689,10 +701,10 @@ pub trait McLeaves {
             );
         };
         match (VX, HY) {
-            (0, 0) => mc_hor_ver11_with::<Self, S, W, SW, H, SH>(src, dst),
-            (0, 1) => mc_hor_ver13_with::<Self, S, W, SW, H, SH>(src, dst),
-            (1, 0) => mc_hor_ver31_with::<Self, S, W, SW, H, SH>(src, dst),
-            _ => mc_hor_ver33_with::<Self, S, W, SW, H, SH>(src, dst),
+            (0, 0) => mc_hor_ver11_with::<Self, S, W, SW, H, SH>(self, src, dst),
+            (0, 1) => mc_hor_ver13_with::<Self, S, W, SW, H, SH>(self, src, dst),
+            (1, 0) => mc_hor_ver31_with::<Self, S, W, SW, H, SH>(self, src, dst),
+            _ => mc_hor_ver33_with::<Self, S, W, SW, H, SH>(self, src, dst),
         }
     }
 }
@@ -734,7 +746,7 @@ fn hor_block_c<
 /// The run-time-shape twin, sample by sample through [`RefSamples::at`]; cold.
 #[cold]
 #[inline(never)]
-fn hor_any_c<S: RefSamples + Copy, const AVG: usize>(
+pub(crate) fn hor_any_c<S: RefSamples + Copy, const AVG: usize>(
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
     width: usize,
@@ -853,7 +865,7 @@ fn cen_block_c<
 /// The run-time-shape twin; see [`hor_any_c`]. The `width <= 17` contract sizes `iTmp`.
 #[cold]
 #[inline(never)]
-fn cen_any_c<S: RefSamples + Copy>(
+pub(crate) fn cen_any_c<S: RefSamples + Copy>(
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
     width: usize,
@@ -951,7 +963,7 @@ fn chroma_block_c<
 /// The run-time-shape twin; see [`hor_any_c`].
 #[cold]
 #[inline(never)]
-fn chroma_any_c<S: RefSamples + Copy>(
+pub(crate) fn chroma_any_c<S: RefSamples + Copy>(
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
     w: &[u8; 4],
@@ -976,6 +988,7 @@ fn chroma_any_c<S: RefSamples + Copy>(
 /// The scalar leaf set. Every method is a `_c` kernel, so a composite instantiated
 /// here never routes into SIMD.
 #[allow(dead_code)]
+#[derive(Copy, Clone)]
 pub struct ScalarLeaves;
 
 impl McLeaves for ScalarLeaves {
@@ -987,6 +1000,7 @@ impl McLeaves for ScalarLeaves {
         const H: usize,
         const AVG: usize,
     >(
+        self,
         src: &S,
         dst: &mut PlaneCursorMut<'_>,
     ) {
@@ -1000,6 +1014,7 @@ impl McLeaves for ScalarLeaves {
         const SH: usize,
         const AVG: usize,
     >(
+        self,
         src: &S,
         dst: &mut PlaneCursorMut<'_>,
     ) {
@@ -1013,6 +1028,7 @@ impl McLeaves for ScalarLeaves {
         const H: usize,
         const SH: usize,
     >(
+        self,
         src: &S,
         dst: &mut PlaneCursorMut<'_>,
     ) {
@@ -1020,6 +1036,7 @@ impl McLeaves for ScalarLeaves {
     }
     #[inline(always)]
     fn avg<A: RefSamples, B: RefSamples, const W: usize, const H: usize>(
+        self,
         dst: &mut PlaneCursorMut<'_>,
         a: &A,
         b: &B,
@@ -1034,6 +1051,7 @@ impl McLeaves for ScalarLeaves {
         const H: usize,
         const SH: usize,
     >(
+        self,
         src: &S,
         dst: &mut PlaneCursorMut<'_>,
         w: &[u8; 4],
@@ -1061,12 +1079,13 @@ fn mc_hor_ver01_with<
     const H: usize,
     const SH: usize,
 >(
+    leaves: L,
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
 ) {
     let mut tmp = scratch();
-    L::ver::<_, W, H, SH, 0>(src, &mut PlaneCursorMut::new(&mut tmp, 0, 16));
-    L::avg::<_, _, W, H>(dst, src, &PlaneCursor::new(&tmp, 0, 16));
+    leaves.ver::<_, W, H, SH, 0>(src, &mut PlaneCursorMut::new(&mut tmp, 0, 16));
+    leaves.avg::<_, _, W, H>(dst, src, &PlaneCursor::new(&tmp, 0, 16));
 }
 
 /// C++: `McHorVer03_c` — the composite, over `L`'s leaves.
@@ -1079,12 +1098,13 @@ fn mc_hor_ver03_with<
     const H: usize,
     const SH: usize,
 >(
+    leaves: L,
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
 ) {
     let mut tmp = scratch();
-    L::ver::<_, W, H, SH, 0>(src, &mut PlaneCursorMut::new(&mut tmp, 0, 16));
-    L::avg::<_, _, W, H>(dst, &src.advance(0, 1), &PlaneCursor::new(&tmp, 0, 16));
+    leaves.ver::<_, W, H, SH, 0>(src, &mut PlaneCursorMut::new(&mut tmp, 0, 16));
+    leaves.avg::<_, _, W, H>(dst, &src.advance(0, 1), &PlaneCursor::new(&tmp, 0, 16));
 }
 
 /// C++: `McHorVer10_c` — the composite, over `L`'s leaves.
@@ -1097,12 +1117,13 @@ fn mc_hor_ver10_with<
     const H: usize,
     const SH: usize,
 >(
+    leaves: L,
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
 ) {
     let mut tmp = scratch();
-    L::hor::<_, W, SW, H, 0>(src, &mut PlaneCursorMut::new(&mut tmp, 0, 16));
-    L::avg::<_, _, W, H>(dst, src, &PlaneCursor::new(&tmp, 0, 16));
+    leaves.hor::<_, W, SW, H, 0>(src, &mut PlaneCursorMut::new(&mut tmp, 0, 16));
+    leaves.avg::<_, _, W, H>(dst, src, &PlaneCursor::new(&tmp, 0, 16));
 }
 
 /// C++: `McHorVer11_c` — the composite, over `L`'s leaves.
@@ -1115,14 +1136,15 @@ fn mc_hor_ver11_with<
     const H: usize,
     const SH: usize,
 >(
+    leaves: L,
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
 ) {
     let mut hor = scratch();
     let mut ver = scratch();
-    L::hor::<_, W, SW, H, 0>(src, &mut PlaneCursorMut::new(&mut hor, 0, 16));
-    L::ver::<_, W, H, SH, 0>(src, &mut PlaneCursorMut::new(&mut ver, 0, 16));
-    L::avg::<_, _, W, H>(
+    leaves.hor::<_, W, SW, H, 0>(src, &mut PlaneCursorMut::new(&mut hor, 0, 16));
+    leaves.ver::<_, W, H, SH, 0>(src, &mut PlaneCursorMut::new(&mut ver, 0, 16));
+    leaves.avg::<_, _, W, H>(
         dst,
         &PlaneCursor::new(&hor, 0, 16),
         &PlaneCursor::new(&ver, 0, 16),
@@ -1139,14 +1161,15 @@ fn mc_hor_ver12_with<
     const H: usize,
     const SH: usize,
 >(
+    leaves: L,
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
 ) {
     let mut ver = scratch();
     let mut ctr = scratch();
-    L::ver::<_, W, H, SH, 0>(src, &mut PlaneCursorMut::new(&mut ver, 0, 16));
-    L::cen::<_, W, SW, H, SH>(src, &mut PlaneCursorMut::new(&mut ctr, 0, 16));
-    L::avg::<_, _, W, H>(
+    leaves.ver::<_, W, H, SH, 0>(src, &mut PlaneCursorMut::new(&mut ver, 0, 16));
+    leaves.cen::<_, W, SW, H, SH>(src, &mut PlaneCursorMut::new(&mut ctr, 0, 16));
+    leaves.avg::<_, _, W, H>(
         dst,
         &PlaneCursor::new(&ver, 0, 16),
         &PlaneCursor::new(&ctr, 0, 16),
@@ -1163,17 +1186,18 @@ fn mc_hor_ver13_with<
     const H: usize,
     const SH: usize,
 >(
+    leaves: L,
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
 ) {
     let mut hor = scratch();
     let mut ver = scratch();
-    L::hor::<_, W, SW, H, 0>(
+    leaves.hor::<_, W, SW, H, 0>(
         &src.advance(0, 1),
         &mut PlaneCursorMut::new(&mut hor, 0, 16),
     );
-    L::ver::<_, W, H, SH, 0>(src, &mut PlaneCursorMut::new(&mut ver, 0, 16));
-    L::avg::<_, _, W, H>(
+    leaves.ver::<_, W, H, SH, 0>(src, &mut PlaneCursorMut::new(&mut ver, 0, 16));
+    leaves.avg::<_, _, W, H>(
         dst,
         &PlaneCursor::new(&hor, 0, 16),
         &PlaneCursor::new(&ver, 0, 16),
@@ -1190,14 +1214,15 @@ fn mc_hor_ver21_with<
     const H: usize,
     const SH: usize,
 >(
+    leaves: L,
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
 ) {
     let mut hor = scratch();
     let mut ctr = scratch();
-    L::hor::<_, W, SW, H, 0>(src, &mut PlaneCursorMut::new(&mut hor, 0, 16));
-    L::cen::<_, W, SW, H, SH>(src, &mut PlaneCursorMut::new(&mut ctr, 0, 16));
-    L::avg::<_, _, W, H>(
+    leaves.hor::<_, W, SW, H, 0>(src, &mut PlaneCursorMut::new(&mut hor, 0, 16));
+    leaves.cen::<_, W, SW, H, SH>(src, &mut PlaneCursorMut::new(&mut ctr, 0, 16));
+    leaves.avg::<_, _, W, H>(
         dst,
         &PlaneCursor::new(&hor, 0, 16),
         &PlaneCursor::new(&ctr, 0, 16),
@@ -1214,17 +1239,18 @@ fn mc_hor_ver23_with<
     const H: usize,
     const SH: usize,
 >(
+    leaves: L,
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
 ) {
     let mut hor = scratch();
     let mut ctr = scratch();
-    L::hor::<_, W, SW, H, 0>(
+    leaves.hor::<_, W, SW, H, 0>(
         &src.advance(0, 1),
         &mut PlaneCursorMut::new(&mut hor, 0, 16),
     );
-    L::cen::<_, W, SW, H, SH>(src, &mut PlaneCursorMut::new(&mut ctr, 0, 16));
-    L::avg::<_, _, W, H>(
+    leaves.cen::<_, W, SW, H, SH>(src, &mut PlaneCursorMut::new(&mut ctr, 0, 16));
+    leaves.avg::<_, _, W, H>(
         dst,
         &PlaneCursor::new(&hor, 0, 16),
         &PlaneCursor::new(&ctr, 0, 16),
@@ -1241,12 +1267,13 @@ fn mc_hor_ver30_with<
     const H: usize,
     const SH: usize,
 >(
+    leaves: L,
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
 ) {
     let mut hor = scratch();
-    L::hor::<_, W, SW, H, 0>(src, &mut PlaneCursorMut::new(&mut hor, 0, 16));
-    L::avg::<_, _, W, H>(dst, &src.advance(1, 0), &PlaneCursor::new(&hor, 0, 16));
+    leaves.hor::<_, W, SW, H, 0>(src, &mut PlaneCursorMut::new(&mut hor, 0, 16));
+    leaves.avg::<_, _, W, H>(dst, &src.advance(1, 0), &PlaneCursor::new(&hor, 0, 16));
 }
 
 /// C++: `McHorVer31_c` — the composite, over `L`'s leaves.
@@ -1259,17 +1286,18 @@ fn mc_hor_ver31_with<
     const H: usize,
     const SH: usize,
 >(
+    leaves: L,
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
 ) {
     let mut hor = scratch();
     let mut ver = scratch();
-    L::hor::<_, W, SW, H, 0>(src, &mut PlaneCursorMut::new(&mut hor, 0, 16));
-    L::ver::<_, W, H, SH, 0>(
+    leaves.hor::<_, W, SW, H, 0>(src, &mut PlaneCursorMut::new(&mut hor, 0, 16));
+    leaves.ver::<_, W, H, SH, 0>(
         &src.advance(1, 0),
         &mut PlaneCursorMut::new(&mut ver, 0, 16),
     );
-    L::avg::<_, _, W, H>(
+    leaves.avg::<_, _, W, H>(
         dst,
         &PlaneCursor::new(&hor, 0, 16),
         &PlaneCursor::new(&ver, 0, 16),
@@ -1286,17 +1314,18 @@ fn mc_hor_ver32_with<
     const H: usize,
     const SH: usize,
 >(
+    leaves: L,
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
 ) {
     let mut ver = scratch();
     let mut ctr = scratch();
-    L::ver::<_, W, H, SH, 0>(
+    leaves.ver::<_, W, H, SH, 0>(
         &src.advance(1, 0),
         &mut PlaneCursorMut::new(&mut ver, 0, 16),
     );
-    L::cen::<_, W, SW, H, SH>(src, &mut PlaneCursorMut::new(&mut ctr, 0, 16));
-    L::avg::<_, _, W, H>(
+    leaves.cen::<_, W, SW, H, SH>(src, &mut PlaneCursorMut::new(&mut ctr, 0, 16));
+    leaves.avg::<_, _, W, H>(
         dst,
         &PlaneCursor::new(&ver, 0, 16),
         &PlaneCursor::new(&ctr, 0, 16),
@@ -1313,20 +1342,21 @@ fn mc_hor_ver33_with<
     const H: usize,
     const SH: usize,
 >(
+    leaves: L,
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
 ) {
     let mut hor = scratch();
     let mut ver = scratch();
-    L::hor::<_, W, SW, H, 0>(
+    leaves.hor::<_, W, SW, H, 0>(
         &src.advance(0, 1),
         &mut PlaneCursorMut::new(&mut hor, 0, 16),
     );
-    L::ver::<_, W, H, SH, 0>(
+    leaves.ver::<_, W, H, SH, 0>(
         &src.advance(1, 0),
         &mut PlaneCursorMut::new(&mut ver, 0, 16),
     );
-    L::avg::<_, _, W, H>(
+    leaves.avg::<_, _, W, H>(
         dst,
         &PlaneCursor::new(&hor, 0, 16),
         &PlaneCursor::new(&ver, 0, 16),
@@ -1343,6 +1373,7 @@ fn luma_shaped<
     const H: usize,
     const SH: usize,
 >(
+    leaves: L,
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
     mv_x: i16,
@@ -1351,25 +1382,25 @@ fn luma_shaped<
     match ((mv_x & 0x03) as u8, (mv_y & 0x03) as u8) {
         (0, 0) => copy_block::<W, H, S>(src, dst),
         // The four `_AVERAGE_WITH_` positions, fused where the set has them.
-        (0, 1) if L::FUSED_QPEL => L::ver::<_, W, H, SH, 2>(src, dst),
-        (0, 3) if L::FUSED_QPEL => L::ver::<_, W, H, SH, 3>(src, dst),
-        (1, 0) if L::FUSED_QPEL => L::hor::<_, W, SW, H, 2>(src, dst),
-        (3, 0) if L::FUSED_QPEL => L::hor::<_, W, SW, H, 3>(src, dst),
-        (0, 1) => mc_hor_ver01_with::<L, S, W, SW, H, SH>(src, dst),
-        (0, 2) => L::ver::<_, W, H, SH, 0>(src, dst),
-        (0, 3) => mc_hor_ver03_with::<L, S, W, SW, H, SH>(src, dst),
-        (1, 0) => mc_hor_ver10_with::<L, S, W, SW, H, SH>(src, dst),
-        (1, 1) => L::diag_qpel::<S, W, SW, H, SH, 0, 0>(src, dst),
-        (1, 2) => L::cen_qpel::<S, W, SW, H, SH, 1>(src, dst),
-        (1, 3) => L::diag_qpel::<S, W, SW, H, SH, 0, 1>(src, dst),
-        (2, 0) => L::hor::<_, W, SW, H, 0>(src, dst),
-        (2, 1) => L::cen_qpel::<S, W, SW, H, SH, 2>(src, dst),
-        (2, 2) => L::cen::<_, W, SW, H, SH>(src, dst),
-        (2, 3) => L::cen_qpel::<S, W, SW, H, SH, 4>(src, dst),
-        (3, 0) => mc_hor_ver30_with::<L, S, W, SW, H, SH>(src, dst),
-        (3, 1) => L::diag_qpel::<S, W, SW, H, SH, 1, 0>(src, dst),
-        (3, 2) => L::cen_qpel::<S, W, SW, H, SH, 3>(src, dst),
-        _ => L::diag_qpel::<S, W, SW, H, SH, 1, 1>(src, dst),
+        (0, 1) if L::FUSED_QPEL => leaves.ver::<_, W, H, SH, 2>(src, dst),
+        (0, 3) if L::FUSED_QPEL => leaves.ver::<_, W, H, SH, 3>(src, dst),
+        (1, 0) if L::FUSED_QPEL => leaves.hor::<_, W, SW, H, 2>(src, dst),
+        (3, 0) if L::FUSED_QPEL => leaves.hor::<_, W, SW, H, 3>(src, dst),
+        (0, 1) => mc_hor_ver01_with::<L, S, W, SW, H, SH>(leaves, src, dst),
+        (0, 2) => leaves.ver::<_, W, H, SH, 0>(src, dst),
+        (0, 3) => mc_hor_ver03_with::<L, S, W, SW, H, SH>(leaves, src, dst),
+        (1, 0) => mc_hor_ver10_with::<L, S, W, SW, H, SH>(leaves, src, dst),
+        (1, 1) => leaves.diag_qpel::<S, W, SW, H, SH, 0, 0>(src, dst),
+        (1, 2) => leaves.cen_qpel::<S, W, SW, H, SH, 1>(src, dst),
+        (1, 3) => leaves.diag_qpel::<S, W, SW, H, SH, 0, 1>(src, dst),
+        (2, 0) => leaves.hor::<_, W, SW, H, 0>(src, dst),
+        (2, 1) => leaves.cen_qpel::<S, W, SW, H, SH, 2>(src, dst),
+        (2, 2) => leaves.cen::<_, W, SW, H, SH>(src, dst),
+        (2, 3) => leaves.cen_qpel::<S, W, SW, H, SH, 4>(src, dst),
+        (3, 0) => mc_hor_ver30_with::<L, S, W, SW, H, SH>(leaves, src, dst),
+        (3, 1) => leaves.diag_qpel::<S, W, SW, H, SH, 1, 0>(src, dst),
+        (3, 2) => leaves.cen_qpel::<S, W, SW, H, SH, 3>(src, dst),
+        _ => leaves.diag_qpel::<S, W, SW, H, SH, 1, 1>(src, dst),
     }
 }
 
@@ -1377,7 +1408,7 @@ fn luma_shaped<
 /// scalar `*_any_c` helpers and the same 16-stride scratch.
 #[cold]
 #[inline(never)]
-fn luma_any<S: RefSamples + Copy>(
+pub(crate) fn luma_any<S: RefSamples + Copy>(
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
     mv_x: i16,
@@ -1466,6 +1497,7 @@ fn luma_any<S: RefSamples + Copy>(
 /// partition, which is also what bounds the composites' 16-stride scratch.
 #[inline(always)]
 pub fn mc_luma_with<L: McLeaves, S: RefSamples + Copy>(
+    leaves: L,
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
     mv_x: i16,
@@ -1474,13 +1506,13 @@ pub fn mc_luma_with<L: McLeaves, S: RefSamples + Copy>(
     height: usize,
 ) {
     match (width, height) {
-        (16, 16) => luma_shaped::<L, S, 16, 21, 16, 21>(src, dst, mv_x, mv_y),
-        (16, 8) => luma_shaped::<L, S, 16, 21, 8, 13>(src, dst, mv_x, mv_y),
-        (8, 16) => luma_shaped::<L, S, 8, 13, 16, 21>(src, dst, mv_x, mv_y),
-        (8, 8) => luma_shaped::<L, S, 8, 13, 8, 13>(src, dst, mv_x, mv_y),
-        (8, 4) => luma_shaped::<L, S, 8, 13, 4, 9>(src, dst, mv_x, mv_y),
-        (4, 8) => luma_shaped::<L, S, 4, 9, 8, 13>(src, dst, mv_x, mv_y),
-        (4, 4) => luma_shaped::<L, S, 4, 9, 4, 9>(src, dst, mv_x, mv_y),
+        (16, 16) => luma_shaped::<L, S, 16, 21, 16, 21>(leaves, src, dst, mv_x, mv_y),
+        (16, 8) => luma_shaped::<L, S, 16, 21, 8, 13>(leaves, src, dst, mv_x, mv_y),
+        (8, 16) => luma_shaped::<L, S, 8, 13, 16, 21>(leaves, src, dst, mv_x, mv_y),
+        (8, 8) => luma_shaped::<L, S, 8, 13, 8, 13>(leaves, src, dst, mv_x, mv_y),
+        (8, 4) => luma_shaped::<L, S, 8, 13, 4, 9>(leaves, src, dst, mv_x, mv_y),
+        (4, 8) => luma_shaped::<L, S, 4, 9, 8, 13>(leaves, src, dst, mv_x, mv_y),
+        (4, 4) => luma_shaped::<L, S, 4, 9, 4, 9>(leaves, src, dst, mv_x, mv_y),
         _ => {
             note_runtime_shape();
             luma_any::<S>(src, dst, mv_x, mv_y, width, height)
@@ -1501,7 +1533,7 @@ pub fn mc_luma_c<S: RefSamples + Copy>(
     width: usize,
     height: usize,
 ) {
-    mc_luma_with::<ScalarLeaves, S>(src, dst, mv_x, mv_y, width, height)
+    mc_luma_with(ScalarLeaves, src, dst, mv_x, mv_y, width, height)
 }
 
 #[inline(always)]
@@ -1533,7 +1565,7 @@ pub fn mc_chroma_with_frag_mv<S: RefSamples + Copy>(
         return;
     }
     let pABCD = &g_kuiABCD[(mv_y & 0x07) as usize][(mv_x & 0x07) as usize];
-    chroma_shaped::<ScalarLeaves, S>(src, dst, pABCD, width, height)
+    chroma_shaped(ScalarLeaves, src, dst, pABCD, width, height)
 }
 
 /// C++: `McChroma_c` — the copy path when the eighth-pel fraction is zero.
@@ -1865,6 +1897,7 @@ mod tests {
     /// buffer and the whole buffer — not just the block — required to match.
     #[test]
     fn same_picture_luma_matches_the_two_cursor_kernels_when_the_windows_are_disjoint() {
+        crate::simd::detect_cpu_features();
         let base = filled_plane();
         // Source at (8, 8), destination at (8, 40): the filter reaches y in 5..27 and
         // the block writes y in 40..56, so nothing overlaps.
@@ -1905,6 +1938,7 @@ mod tests {
     /// [`same_copy`].
     #[test]
     fn same_picture_chroma_matches_the_two_cursor_kernel_when_the_windows_are_disjoint() {
+        crate::simd::detect_cpu_features();
         let base = filled_plane();
         let (src_c, dst_c) = (8 * STRIDE + 8, 40 * STRIDE + 8);
         for (width, height) in [
@@ -2017,6 +2051,7 @@ mod tests {
     /// entry of the shape tables at the head of this module.
     #[test]
     fn mc_shapes_all_reach_a_const_arm() {
+        crate::simd::detect_cpu_features();
         let base = filled_plane();
         let mut dst = vec![0u8; STRIDE * ROWS];
         let (src_c, dst_c) = (10 * STRIDE + 10, 20 * STRIDE + 10);
@@ -2065,9 +2100,11 @@ mod tests {
         );
 
         // 5x4 is a shape no table carries, so it must reach the fallback.
+        // Uses `mc_hor_ver02` (pure SSE2) so this still exercises `ver_shaped` on
+        // non-SSSE3 x86, where `mc_hor_ver20` bypasses `hor_shaped` directly.
         let odd = runtime_shapes_during(|| {
             let src = PlaneCursor::new(&base, src_c, STRIDE);
-            kernels::mc::mc_hor_ver20(
+            kernels::mc::mc_hor_ver02(
                 &src,
                 &mut PlaneCursorMut::new(&mut dst, dst_c, STRIDE),
                 5,
@@ -2103,10 +2140,10 @@ mod tests {
             {
                 let mut d = PlaneCursorMut::new(&mut got, dst_c, STRIDE);
                 match (qx, qy) {
-                    (1, 0) => ScalarLeaves::hor::<_, 16, 21, 16, 2>(&src, &mut d),
-                    (3, 0) => ScalarLeaves::hor::<_, 16, 21, 16, 3>(&src, &mut d),
-                    (_, 1) => ScalarLeaves::ver::<_, 16, 16, 21, 2>(&src, &mut d),
-                    _ => ScalarLeaves::ver::<_, 16, 16, 21, 3>(&src, &mut d),
+                    (1, 0) => ScalarLeaves.hor::<_, 16, 21, 16, 2>(&src, &mut d),
+                    (3, 0) => ScalarLeaves.hor::<_, 16, 21, 16, 3>(&src, &mut d),
+                    (_, 1) => ScalarLeaves.ver::<_, 16, 16, 21, 2>(&src, &mut d),
+                    _ => ScalarLeaves.ver::<_, 16, 16, 21, 3>(&src, &mut d),
                 }
             }
             assert_eq!(

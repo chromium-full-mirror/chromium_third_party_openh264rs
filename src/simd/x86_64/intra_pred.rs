@@ -16,10 +16,10 @@
 
 #![deny(unsafe_code)]
 
-use core::arch::x86_64::*;
+use super::arch::*;
 
 use super::lanes::{ld8, ld16, st16, st32, to8, to16};
-use super::{sse2_token, ssse3_token};
+use super::sse2_token;
 use crate::common::intra_pred_common::{
     Packed, PredOut, chroma_dc_quads_from_sums, chroma_dc_rows, chroma_plane_coeffs,
     fill_chroma_dc_rows, fill_rows, hdm4_u8x4_scaled4, i4x4_dc_mean, i4x4_ddl_from_top, i4x4_ddr,
@@ -29,7 +29,7 @@ use crate::common::intra_pred_common::{
 use crate::safe::plane::{BlockRows, PlaneCursor, PlaneCursorMut, RefSamples};
 use crate::simd::{
     simd_entry,
-    tokens::{Avx2Token, Sse2Token, Ssse3Token},
+    tokens::{Avx2Token, Sse2Token},
 };
 
 // ============================================================================
@@ -681,20 +681,6 @@ simd_entry! {
     }
 }
 
-#[cold]
-#[inline(never)]
-fn intra_16x16_combined3_sad_fallback(
-    pred: &mut [u8; 256],
-    rec: &PlaneCursor<'_>,
-    enc: &PlaneCursor<'_>,
-    lambda: i32,
-) -> (u8, i32) {
-    if let Some(token) = Avx2Token::try_new_enabled() {
-        return intra_16x16_combined3_sad_avx2(pred, rec, enc, lambda, token);
-    }
-    intra_16x16_combined3_sad_sse2(pred, rec, enc, lambda, sse2_token())
-}
-
 /// Combined 3-mode (Vertical, Horizontal, DC) 16x16 Intra Prediction and SAD evaluation.
 ///
 /// Evaluates modes 0 (V), 1 (H), and 2 (DC) simultaneously in a single streaming pass
@@ -710,9 +696,10 @@ pub fn intra_16x16_combined3_sad(
     lambda: i32,
 ) -> (u8, i32) {
     if let Some(token) = Avx2Token::try_fast_enabled() {
-        return intra_16x16_combined3_sad_avx2(pred, rec, enc, lambda, token);
+        intra_16x16_combined3_sad_avx2(pred, rec, enc, lambda, token)
+    } else {
+        intra_16x16_combined3_sad_sse2(pred, rec, enc, lambda, sse2_token())
     }
-    intra_16x16_combined3_sad_fallback(pred, rec, enc, lambda)
 }
 
 type EncSpan<'a> = <PlaneCursor<'a> as RefSamples>::Span<'a>;
@@ -809,9 +796,16 @@ fn top_v_subs_sse2(top8: __m128i) -> (__m128i, __m128i, __m128i, __m128i) {
     hdm4_sse2(c0, c1, c2, c3)
 }
 
-#[target_feature(enable = "ssse3")]
+#[target_feature(enable = "sse2")]
 #[inline]
-fn satd_strip_8x4_ssse3(
+fn abs_epi16_sse2(v: __m128i, zero: __m128i) -> __m128i {
+    // Exact for |v| <= 32767; 4x4 Hadamard differences of u8 samples are bounded by +/- 4080.
+    _mm_max_epi16(v, _mm_sub_epi16(zero, v))
+}
+
+#[target_feature(enable = "sse2")]
+#[inline]
+fn satd_strip_8x4_sse2(
     e0: &[u8],
     e1: &[u8],
     e2: &[u8],
@@ -830,18 +824,18 @@ fn satd_strip_8x4_ssse3(
     let (c0, c1, c2, c3) = transpose_4x4x2_sse2(v0, v1, v2, v3);
     let (f0, f1, f2, f3) = hdm4_sse2(c0, c1, c2, c3);
 
-    let dv0 = _mm_abs_epi16(_mm_sub_epi16(f0, v_subs.0));
-    let dv1 = _mm_abs_epi16(_mm_sub_epi16(f1, v_subs.1));
-    let dv2 = _mm_abs_epi16(_mm_sub_epi16(f2, v_subs.2));
-    let dv3 = _mm_abs_epi16(_mm_sub_epi16(f3, v_subs.3));
+    let dv0 = abs_epi16_sse2(_mm_sub_epi16(f0, v_subs.0), zero);
+    let dv1 = abs_epi16_sse2(_mm_sub_epi16(f1, v_subs.1), zero);
+    let dv2 = abs_epi16_sse2(_mm_sub_epi16(f2, v_subs.2), zero);
+    let dv3 = abs_epi16_sse2(_mm_sub_epi16(f3, v_subs.3), zero);
     let strip_v = _mm_add_epi16(_mm_add_epi16(dv0, dv1), _mm_add_epi16(dv2, dv3));
 
     let abs123 = _mm_add_epi16(
-        _mm_abs_epi16(f1),
-        _mm_add_epi16(_mm_abs_epi16(f2), _mm_abs_epi16(f3)),
+        abs_epi16_sse2(f1, zero),
+        _mm_add_epi16(abs_epi16_sse2(f2, zero), abs_epi16_sse2(f3, zero)),
     );
-    let strip_h = _mm_add_epi16(_mm_abs_epi16(_mm_sub_epi16(f0, h_vec)), abs123);
-    let strip_dc = _mm_add_epi16(_mm_abs_epi16(_mm_sub_epi16(f0, dc_vec)), abs123);
+    let strip_h = _mm_add_epi16(abs_epi16_sse2(_mm_sub_epi16(f0, h_vec), zero), abs123);
+    let strip_dc = _mm_add_epi16(abs_epi16_sse2(_mm_sub_epi16(f0, dc_vec), zero), abs123);
 
     (strip_v, strip_h, strip_dc)
 }
@@ -1024,15 +1018,15 @@ fn write_chroma_pred_avx2(
 }
 
 simd_entry! {
-    #[target_feature(enable = "ssse3")]
-    fn intra_4x4_combined3_satd_ssse3(
+    #[target_feature(enable = "sse2")]
+    fn intra_4x4_combined3_satd_sse2(
         pred: &mut [u8; 16],
         rec: &PlaneCursor<'_>,
         enc: &PlaneCursor<'_>,
         lambda_dc: i32,
         lambda_h: i32,
         lambda_v: i32,
-        _token: Ssse3Token,
+        _token: Sse2Token,
     ) -> (i8, i32) {
         let top = rec.row_n::<4>(-1, 0);
         let left = read_col1::<4, _>(rec, 0, -1);
@@ -1074,13 +1068,13 @@ simd_entry! {
         let h_sub_02 = _mm_setr_epi16(hl[0], hl[1], hl[2], hl[3], 0, 0, 0, 0);
         let dc_sub_02 = _mm_cvtsi32_si128((dc_val as i32) << 4);
 
-        let abs_f13 = _mm_abs_epi16(f13);
+        let abs_f13 = abs_epi16_sse2(f13, zero);
         let vec_v = _mm_add_epi16(
-            _mm_abs_epi16(_mm_sub_epi16(f02, v_sub_02)),
-            _mm_abs_epi16(_mm_sub_epi16(f13, v_sub_13)),
+            abs_epi16_sse2(_mm_sub_epi16(f02, v_sub_02), zero),
+            abs_epi16_sse2(_mm_sub_epi16(f13, v_sub_13), zero),
         );
-        let vec_h = _mm_add_epi16(_mm_abs_epi16(_mm_sub_epi16(f02, h_sub_02)), abs_f13);
-        let vec_dc = _mm_add_epi16(_mm_abs_epi16(_mm_sub_epi16(f02, dc_sub_02)), abs_f13);
+        let vec_h = _mm_add_epi16(abs_epi16_sse2(_mm_sub_epi16(f02, h_sub_02), zero), abs_f13);
+        let vec_dc = _mm_add_epi16(abs_epi16_sse2(_mm_sub_epi16(f02, dc_sub_02), zero), abs_f13);
 
         let satd_v = sum_pos_i16_8(vec_v) >> 1;
         let satd_h = sum_pos_i16_8(vec_h) >> 1;
@@ -1198,13 +1192,13 @@ simd_entry! {
         (best_mode, best_cost)
     }
 
-    #[target_feature(enable = "ssse3")]
-    fn intra_16x16_combined3_satd_ssse3(
+    #[target_feature(enable = "sse2")]
+    fn intra_16x16_combined3_satd_sse2(
         pred: &mut [u8; 256],
         rec: &PlaneCursor<'_>,
         enc: &PlaneCursor<'_>,
         lambda: i32,
-        _token: Ssse3Token,
+        _token: Sse2Token,
     ) -> (u8, i32) {
         let top = rec.row_n::<16>(-1, 0);
         let left = read_col1::<16, _>(rec, 0, -1);
@@ -1242,9 +1236,9 @@ simd_entry! {
             let (e0, e1, e2, e3) = EncSpan::read_quad::<16>(q, st);
             let h_vec = _mm_set1_epi64x(h_quads[s]);
             let (sv0, sh0, sdc0) =
-                satd_strip_8x4_ssse3(&e0[..8], &e1[..8], &e2[..8], &e3[..8], v_subs_lo, h_vec, dc_vec);
+                satd_strip_8x4_sse2(&e0[..8], &e1[..8], &e2[..8], &e3[..8], v_subs_lo, h_vec, dc_vec);
             let (sv1, sh1, sdc1) =
-                satd_strip_8x4_ssse3(&e0[8..], &e1[8..], &e2[8..], &e3[8..], v_subs_hi, h_vec, dc_vec);
+                satd_strip_8x4_sse2(&e0[8..], &e1[8..], &e2[8..], &e3[8..], v_subs_hi, h_vec, dc_vec);
             acc_v = _mm_add_epi16(acc_v, _mm_add_epi16(sv0, sv1));
             acc_h = _mm_add_epi16(acc_h, _mm_add_epi16(sh0, sh1));
             acc_dc = _mm_add_epi16(acc_dc, _mm_add_epi16(sdc0, sdc1));
@@ -1689,15 +1683,15 @@ simd_entry! {
         (best_mode, best_cost)
     }
 
-    #[target_feature(enable = "ssse3")]
-    fn intra_chroma_8x8_combined3_satd_ssse3(
+    #[target_feature(enable = "sse2")]
+    fn intra_chroma_8x8_combined3_satd_sse2(
         pred_cb_cr: &mut [u8; 128],
         rec_cb: &PlaneCursor<'_>,
         enc_cb: &PlaneCursor<'_>,
         rec_cr: &PlaneCursor<'_>,
         enc_cr: &PlaneCursor<'_>,
         lambda: i32,
-        _token: Ssse3Token,
+        _token: Sse2Token,
     ) -> (u8, i32) {
         let top_cb = rec_cb.row_n::<8>(-1, 0);
         let top_cr = rec_cr.row_n::<8>(-1, 0);
@@ -1725,7 +1719,7 @@ simd_entry! {
 
         let (cb0, cb1, cb2, cb3) = EncSpan::read_quad::<8>(qb0, stb);
         let (cb4, cb5, cb6, cb7) = EncSpan::read_quad::<8>(qb1, stb);
-        let (sv_b0, sh_b0, sdc_b0) = satd_strip_8x4_ssse3(
+        let (sv_b0, sh_b0, sdc_b0) = satd_strip_8x4_sse2(
             &cb0,
             &cb1,
             &cb2,
@@ -1737,7 +1731,7 @@ simd_entry! {
                 pack_i16x4([(dc_cb[0] as i16) << 4, 0, 0, 0]),
             ),
         );
-        let (sv_b1, sh_b1, sdc_b1) = satd_strip_8x4_ssse3(
+        let (sv_b1, sh_b1, sdc_b1) = satd_strip_8x4_sse2(
             &cb4,
             &cb5,
             &cb6,
@@ -1752,7 +1746,7 @@ simd_entry! {
 
         let (cr0, cr1, cr2, cr3) = EncSpan::read_quad::<8>(qr0, str_);
         let (cr4, cr5, cr6, cr7) = EncSpan::read_quad::<8>(qr1, str_);
-        let (sv_r0, sh_r0, sdc_r0) = satd_strip_8x4_ssse3(
+        let (sv_r0, sh_r0, sdc_r0) = satd_strip_8x4_sse2(
             &cr0,
             &cr1,
             &cr2,
@@ -1764,7 +1758,7 @@ simd_entry! {
                 pack_i16x4([(dc_cr[0] as i16) << 4, 0, 0, 0]),
             ),
         );
-        let (sv_r1, sh_r1, sdc_r1) = satd_strip_8x4_ssse3(
+        let (sv_r1, sh_r1, sdc_r1) = satd_strip_8x4_sse2(
             &cr4,
             &cr5,
             &cr6,
@@ -1822,74 +1816,8 @@ simd_entry! {
     }
 }
 
-#[cold]
-#[inline(never)]
-fn intra_16x16_combined3_satd_fallback(
-    pred: &mut [u8; 256],
-    rec: &PlaneCursor<'_>,
-    enc: &PlaneCursor<'_>,
-    lambda: i32,
-) -> (u8, i32) {
-    if let Some(token) = Avx2Token::try_new_enabled() {
-        return intra_16x16_combined3_satd_avx2(pred, rec, enc, lambda, token);
-    }
-    intra_16x16_combined3_satd_ssse3(pred, rec, enc, lambda, ssse3_token())
-}
-
-#[cold]
-#[inline(never)]
-fn intra_chroma_8x8_combined3_sad_fallback(
-    pred_cb_cr: &mut [u8; 128],
-    rec_cb: &PlaneCursor<'_>,
-    enc_cb: &PlaneCursor<'_>,
-    rec_cr: &PlaneCursor<'_>,
-    enc_cr: &PlaneCursor<'_>,
-    lambda: i32,
-) -> (u8, i32) {
-    if let Some(token) = Avx2Token::try_new_enabled() {
-        return intra_chroma_8x8_combined3_sad_avx2(
-            pred_cb_cr, rec_cb, enc_cb, rec_cr, enc_cr, lambda, token,
-        );
-    }
-    intra_chroma_8x8_combined3_sad_sse2(
-        pred_cb_cr,
-        rec_cb,
-        enc_cb,
-        rec_cr,
-        enc_cr,
-        lambda,
-        sse2_token(),
-    )
-}
-
-#[cold]
-#[inline(never)]
-fn intra_chroma_8x8_combined3_satd_fallback(
-    pred_cb_cr: &mut [u8; 128],
-    rec_cb: &PlaneCursor<'_>,
-    enc_cb: &PlaneCursor<'_>,
-    rec_cr: &PlaneCursor<'_>,
-    enc_cr: &PlaneCursor<'_>,
-    lambda: i32,
-) -> (u8, i32) {
-    if let Some(token) = Avx2Token::try_new_enabled() {
-        return intra_chroma_8x8_combined3_satd_avx2(
-            pred_cb_cr, rec_cb, enc_cb, rec_cr, enc_cr, lambda, token,
-        );
-    }
-    intra_chroma_8x8_combined3_satd_ssse3(
-        pred_cb_cr,
-        rec_cb,
-        enc_cb,
-        rec_cr,
-        enc_cr,
-        lambda,
-        ssse3_token(),
-    )
-}
-
 /// Combined 3-mode (DC, Horizontal, Vertical) 4x4 Intra Prediction and SATD evaluation
-/// using SSSE3 (`_mm_abs_epi16`).
+/// using SSE2.
 ///
 /// Replaces upstream's `WelsSampleSatdThree4x4_sse2` (`codec/common/x86/satd_sad.asm`).
 #[inline(always)]
@@ -1901,7 +1829,7 @@ pub fn intra_4x4_combined3_satd(
     lambda_h: i32,
     lambda_v: i32,
 ) -> (i8, i32) {
-    intra_4x4_combined3_satd_ssse3(pred, rec, enc, lambda_dc, lambda_h, lambda_v, ssse3_token())
+    intra_4x4_combined3_satd_sse2(pred, rec, enc, lambda_dc, lambda_h, lambda_v, sse2_token())
 }
 
 /// Combined 3-mode (Vertical, Horizontal, DC) 16x16 Intra Prediction and SATD evaluation.
@@ -1915,9 +1843,10 @@ pub fn intra_16x16_combined3_satd(
     lambda: i32,
 ) -> (u8, i32) {
     if let Some(token) = Avx2Token::try_fast_enabled() {
-        return intra_16x16_combined3_satd_avx2(pred, rec, enc, lambda, token);
+        intra_16x16_combined3_satd_avx2(pred, rec, enc, lambda, token)
+    } else {
+        intra_16x16_combined3_satd_sse2(pred, rec, enc, lambda, sse2_token())
     }
-    intra_16x16_combined3_satd_fallback(pred, rec, enc, lambda)
 }
 
 /// Combined 3-mode (Vertical, Horizontal, DC) 8x8 Chroma Cb+Cr Intra Prediction and SAD evaluation.
@@ -1931,11 +1860,20 @@ pub fn intra_chroma_8x8_combined3_sad(
     lambda: i32,
 ) -> (u8, i32) {
     if let Some(token) = Avx2Token::try_fast_enabled() {
-        return intra_chroma_8x8_combined3_sad_avx2(
+        intra_chroma_8x8_combined3_sad_avx2(
             pred_cb_cr, rec_cb, enc_cb, rec_cr, enc_cr, lambda, token,
-        );
+        )
+    } else {
+        intra_chroma_8x8_combined3_sad_sse2(
+            pred_cb_cr,
+            rec_cb,
+            enc_cb,
+            rec_cr,
+            enc_cr,
+            lambda,
+            sse2_token(),
+        )
     }
-    intra_chroma_8x8_combined3_sad_fallback(pred_cb_cr, rec_cb, enc_cb, rec_cr, enc_cr, lambda)
 }
 
 /// Combined 3-mode (Vertical, Horizontal, DC) 8x8 Chroma Cb+Cr Intra Prediction and SATD evaluation.
@@ -1951,11 +1889,20 @@ pub fn intra_chroma_8x8_combined3_satd(
     lambda: i32,
 ) -> (u8, i32) {
     if let Some(token) = Avx2Token::try_fast_enabled() {
-        return intra_chroma_8x8_combined3_satd_avx2(
+        intra_chroma_8x8_combined3_satd_avx2(
             pred_cb_cr, rec_cb, enc_cb, rec_cr, enc_cr, lambda, token,
-        );
+        )
+    } else {
+        intra_chroma_8x8_combined3_satd_sse2(
+            pred_cb_cr,
+            rec_cb,
+            enc_cb,
+            rec_cr,
+            enc_cr,
+            lambda,
+            sse2_token(),
+        )
     }
-    intra_chroma_8x8_combined3_satd_fallback(pred_cb_cr, rec_cb, enc_cb, rec_cr, enc_cr, lambda)
 }
 
 // ============================================================================
@@ -2016,6 +1963,7 @@ mod tests {
 
     #[test]
     fn test_intra_16x16_combined3_sad_parity() {
+        crate::simd::detect_cpu_features();
         for seed in [13u8, 42, 107, 233] {
             let p_rec = test_plane(32, 32, 16, 64);
             let mut p_enc = test_plane(32, 32, 16, 64);
@@ -2300,19 +2248,16 @@ mod tests {
                     let mut pred_ref = [0u8; 256];
                     let want = reference_16x16_combined3_satd(&mut pred_ref, &rec, &enc, lambda);
 
-                    let mut pred_ssse3 = [0u8; 256];
-                    let got_ssse3 = intra_16x16_combined3_satd_ssse3(
-                        &mut pred_ssse3,
+                    let mut pred_sse2 = [0u8; 256];
+                    let got_sse2 = intra_16x16_combined3_satd_sse2(
+                        &mut pred_sse2,
                         &rec,
                         &enc,
                         lambda,
-                        ssse3_token(),
+                        sse2_token(),
                     );
-                    assert_eq!(
-                        got_ssse3, want,
-                        "16x16 ssse3 case={case_idx} lambda={lambda}"
-                    );
-                    assert_eq!(pred_ssse3, pred_ref, "16x16 ssse3 pred case={case_idx}");
+                    assert_eq!(got_sse2, want, "16x16 sse2 case={case_idx} lambda={lambda}");
+                    assert_eq!(pred_sse2, pred_ref, "16x16 sse2 pred case={case_idx}");
 
                     if let Some(tok) = Avx2Token::try_new() {
                         let mut pred_avx2 = [0u8; 256];
@@ -2435,24 +2380,21 @@ mod tests {
                         true,
                     );
 
-                    let mut ssse3_satd = [0u8; 128];
-                    let got_ssse3_satd = intra_chroma_8x8_combined3_satd_ssse3(
-                        &mut ssse3_satd,
+                    let mut sse2_satd = [0u8; 128];
+                    let got_sse2_satd = intra_chroma_8x8_combined3_satd_sse2(
+                        &mut sse2_satd,
                         &c_rcb,
                         &c_ecb,
                         &c_rcr,
                         &c_ecr,
                         lambda,
-                        ssse3_token(),
+                        sse2_token(),
                     );
                     assert_eq!(
-                        got_ssse3_satd, want_satd,
-                        "chroma satd ssse3 case={case_idx} l={lambda}"
+                        got_sse2_satd, want_satd,
+                        "chroma satd sse2 case={case_idx} l={lambda}"
                     );
-                    assert_eq!(
-                        ssse3_satd, ref_satd,
-                        "chroma satd ssse3 pred case={case_idx}"
-                    );
+                    assert_eq!(sse2_satd, ref_satd, "chroma satd sse2 pred case={case_idx}");
 
                     if let Some(tok) = Avx2Token::try_new() {
                         let mut avx2_satd = [0u8; 128];

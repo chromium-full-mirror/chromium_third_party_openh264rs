@@ -9,10 +9,10 @@
 
 #![deny(unsafe_code)]
 
-use core::arch::x86_64::*;
+use super::arch::*;
 
-use super::lanes::{ld8_i16, ld16, st16, to8};
-use super::{sse2_token, ssse3_token};
+use super::lanes::{ld8, ld8_i16, ld16, st16, to8};
+use super::sse2_token;
 use crate::common::deblocking_common::{
     deblock_chroma_eq4_scalar, deblock_chroma_eq42_scalar, deblock_chroma_lt4_scalar,
     deblock_chroma_lt42_scalar, deblock_luma_eq4_scalar, deblock_luma_lt4_scalar,
@@ -1105,10 +1105,10 @@ simd_entry! {
         let r0 = h.next().expect("row 0");
         let r1 = h.next().expect("row 1");
         let r2 = h.next().expect("row 2");
-        let p1 = _mm_cvtsi64_si128(i64::from_ne_bytes(*r0));
-        let mut p0 = _mm_cvtsi64_si128(i64::from_ne_bytes(*r1));
-        let mut q0 = _mm_cvtsi64_si128(i64::from_ne_bytes(*r2));
-        let q1 = _mm_cvtsi64_si128(i64::from_ne_bytes(*r3));
+        let p1 = ld8(r0);
+        let mut p0 = ld8(r1);
+        let mut q0 = ld8(r2);
+        let q1 = ld8(r3);
         if deblock_chroma_lt4_vec::<false>(p1, &mut p0, &mut q0, q1, alpha, beta, tc).0 {
             *r1 = to8(p0);
             *r2 = to8(q0);
@@ -1148,10 +1148,10 @@ simd_entry! {
         let r0 = h.next().expect("row 0");
         let r1 = h.next().expect("row 1");
         let r2 = h.next().expect("row 2");
-        let p1 = _mm_cvtsi64_si128(i64::from_ne_bytes(*r0));
-        let mut p0 = _mm_cvtsi64_si128(i64::from_ne_bytes(*r1));
-        let mut q0 = _mm_cvtsi64_si128(i64::from_ne_bytes(*r2));
-        let q1 = _mm_cvtsi64_si128(i64::from_ne_bytes(*r3));
+        let p1 = ld8(r0);
+        let mut p0 = ld8(r1);
+        let mut q0 = ld8(r2);
+        let q1 = ld8(r3);
         if deblock_chroma_eq4_vec::<false>(p1, &mut p0, &mut q0, q1, alpha, beta).0 {
             *r1 = to8(p0);
             *r2 = to8(q0);
@@ -1533,8 +1533,8 @@ simd_entry! {
 
 /// The boundary strengths of one macroblock.
 ///
-/// Accelerated implementation using SSE2/SSSE3 intrinsics; see
-/// [`bs_calc_scalar`](crate::encoder::deblocking::bs_calc_scalar) for the contract.
+/// Uses SSE2/SSSE3 intrinsics when SSSE3 is available, falling back to
+/// [`bs_calc_scalar`](crate::encoder::deblocking::bs_calc_scalar) otherwise.
 #[inline]
 pub fn bs_calc(
     cur_nzc: &[i8; 24],
@@ -1544,7 +1544,11 @@ pub fn bs_calc(
     inside: u8,
     bs: &mut [[[u8; 4]; 4]; 2],
 ) {
-    bs_calc_ssse3(cur_nzc, cur_mv, left, top, inside, bs, ssse3_token());
+    if let Some(token) = Ssse3Token::try_fast_enabled() {
+        bs_calc_ssse3(cur_nzc, cur_mv, left, top, inside, bs, token);
+    } else {
+        crate::encoder::deblocking::bs_calc_scalar(cur_nzc, cur_mv, left, top, inside, bs);
+    }
 }
 
 // ============================================================================
@@ -2083,6 +2087,7 @@ mod tests {
     #[test]
     fn test_bs_calc_parity() {
         use crate::encoder::deblocking::bs_calc_scalar;
+        crate::simd::detect_cpu_features();
 
         let mut seed = 0x123456789abcdef0u64;
         let mut rng = move || {
@@ -2157,6 +2162,12 @@ mod tests {
             bs_calc(&cur_nzc, &cur_mv, left, top, inside, &mut bs_actual);
 
             assert_eq!(bs_actual, bs_expected, "bs_calc mismatch");
+
+            if let Some(tok) = Ssse3Token::try_new() {
+                let mut bs_ssse3 = [[[0u8; 4]; 4]; 2];
+                bs_calc_ssse3(&cur_nzc, &cur_mv, left, top, inside, &mut bs_ssse3, tok);
+                assert_eq!(bs_ssse3, bs_expected, "bs_calc_ssse3 mismatch");
+            }
         }
     }
 

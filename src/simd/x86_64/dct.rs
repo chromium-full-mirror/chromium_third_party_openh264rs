@@ -5,11 +5,11 @@
 //! SSE2 implementations of Forward 4x4 DCT and Inverse DCT (IDCT) with Prediction Addition.
 #![deny(unsafe_code)]
 
-use super::lanes::{ld8_i16, ld16, st8_i16, st16};
+use super::arch::*;
+use super::lanes::{ld8, ld8_i16, ld16, st8_i16, st16, to8};
 use super::sse2_token;
 use crate::safe::plane::{BlockRows, PlaneCursor, PlaneCursorMut, RefSamples, SampleCursor};
 use crate::simd::{simd_entry, tokens::Sse2Token};
-use core::arch::x86_64::*;
 
 // ============================================================================
 // Forward 4x4 Integer DCT
@@ -106,29 +106,29 @@ macro_rules! dct_two_4x4_from_span {
         let r1_0 = s1.row::<8>(y0, 0);
         let r2_0 = s2.row::<8>(y0, 0);
         let diff0 = _mm_sub_epi16(
-            _mm_unpacklo_epi8(_mm_cvtsi64_si128(i64::from_ne_bytes(r1_0)), zero),
-            _mm_unpacklo_epi8(_mm_cvtsi64_si128(i64::from_ne_bytes(r2_0)), zero),
+            _mm_unpacklo_epi8(ld8(&r1_0), zero),
+            _mm_unpacklo_epi8(ld8(&r2_0), zero),
         );
 
         let r1_1 = s1.row::<8>(y0 + 1, 0);
         let r2_1 = s2.row::<8>(y0 + 1, 0);
         let diff1 = _mm_sub_epi16(
-            _mm_unpacklo_epi8(_mm_cvtsi64_si128(i64::from_ne_bytes(r1_1)), zero),
-            _mm_unpacklo_epi8(_mm_cvtsi64_si128(i64::from_ne_bytes(r2_1)), zero),
+            _mm_unpacklo_epi8(ld8(&r1_1), zero),
+            _mm_unpacklo_epi8(ld8(&r2_1), zero),
         );
 
         let r1_2 = s1.row::<8>(y0 + 2, 0);
         let r2_2 = s2.row::<8>(y0 + 2, 0);
         let diff2 = _mm_sub_epi16(
-            _mm_unpacklo_epi8(_mm_cvtsi64_si128(i64::from_ne_bytes(r1_2)), zero),
-            _mm_unpacklo_epi8(_mm_cvtsi64_si128(i64::from_ne_bytes(r2_2)), zero),
+            _mm_unpacklo_epi8(ld8(&r1_2), zero),
+            _mm_unpacklo_epi8(ld8(&r2_2), zero),
         );
 
         let r1_3 = s1.row::<8>(y0 + 3, 0);
         let r2_3 = s2.row::<8>(y0 + 3, 0);
         let diff3 = _mm_sub_epi16(
-            _mm_unpacklo_epi8(_mm_cvtsi64_si128(i64::from_ne_bytes(r1_3)), zero),
-            _mm_unpacklo_epi8(_mm_cvtsi64_si128(i64::from_ne_bytes(r2_3)), zero),
+            _mm_unpacklo_epi8(ld8(&r1_3), zero),
+            _mm_unpacklo_epi8(ld8(&r2_3), zero),
         );
 
         let (v0, v1, v2, v3) = dct_pass(diff0, diff1, diff2, diff3);
@@ -165,11 +165,11 @@ fn add_res_and_clip(pred_4bytes: [u8; 4], res: __m128i) -> [u8; 4] {
 #[target_feature(enable = "sse2")]
 #[inline]
 fn add_res_and_clip8(pred_8bytes: [u8; 8], res: __m128i) -> [u8; 8] {
-    let p_vec = _mm_cvtsi64_si128(i64::from_ne_bytes(pred_8bytes));
+    let p_vec = ld8(&pred_8bytes);
     let p_unp = _mm_unpacklo_epi8(p_vec, _mm_setzero_si128());
     let sum = _mm_add_epi16(p_unp, res);
     let packed = _mm_packus_epi16(sum, sum);
-    _mm_cvtsi128_si64(packed).to_ne_bytes()
+    to8(packed)
 }
 
 #[target_feature(enable = "sse2")]

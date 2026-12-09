@@ -18,7 +18,7 @@
 
 #![deny(unsafe_code)]
 
-use core::arch::x86_64::*;
+use super::arch::*;
 
 use super::lanes::ld8_i16;
 use super::sse2_token;

@@ -9,6 +9,7 @@
 //! rather than two checks per row. See `RefSamples::span`.
 #![deny(unsafe_code)]
 
+use super::arch::*;
 use super::lanes::{ld4, ld16, ld32_i8};
 use super::sse2_token;
 use crate::safe::plane::{BlockRows, RefSamples};
@@ -16,7 +17,6 @@ use crate::simd::{
     simd_entry,
     tokens::{Avx2Token, Sse2Token},
 };
-use core::arch::x86_64::*;
 
 #[target_feature(enable = "sse2")]
 #[inline]
@@ -492,70 +492,38 @@ pub fn satd_4x8<A: RefSamples + Copy, B: RefSamples + Copy>(c1: &A, c2: &B) -> i
 
 #[inline(always)]
 pub fn satd_8x8<A: RefSamples + Copy, B: RefSamples + Copy>(c1: &A, c2: &B) -> i32 {
-    #[cold]
-    #[inline(never)]
-    fn fallback<A: RefSamples + Copy, B: RefSamples + Copy>(c1: &A, c2: &B) -> i32 {
-        if let Some(token) = Avx2Token::try_new_enabled() {
-            satd_8x8_avx2_impl(c1, c2, token)
-        } else {
-            satd_8x8_sse2_impl(c1, c2, sse2_token())
-        }
-    }
     if let Some(token) = Avx2Token::try_fast_enabled() {
-        return satd_8x8_avx2_impl(c1, c2, token);
+        satd_8x8_avx2_impl(c1, c2, token)
+    } else {
+        satd_8x8_sse2_impl(c1, c2, sse2_token())
     }
-    fallback(c1, c2)
 }
 
 #[inline(always)]
 pub fn satd_16x8<A: RefSamples + Copy, B: RefSamples + Copy>(c1: &A, c2: &B) -> i32 {
-    #[cold]
-    #[inline(never)]
-    fn fallback<A: RefSamples + Copy, B: RefSamples + Copy>(c1: &A, c2: &B) -> i32 {
-        if let Some(token) = Avx2Token::try_new_enabled() {
-            satd_16x8_avx2_impl(c1, c2, token)
-        } else {
-            satd_16x8_sse2_impl(c1, c2, sse2_token())
-        }
-    }
     if let Some(token) = Avx2Token::try_fast_enabled() {
-        return satd_16x8_avx2_impl(c1, c2, token);
+        satd_16x8_avx2_impl(c1, c2, token)
+    } else {
+        satd_16x8_sse2_impl(c1, c2, sse2_token())
     }
-    fallback(c1, c2)
 }
 
 #[inline(always)]
 pub fn satd_8x16<A: RefSamples + Copy, B: RefSamples + Copy>(c1: &A, c2: &B) -> i32 {
-    #[cold]
-    #[inline(never)]
-    fn fallback<A: RefSamples + Copy, B: RefSamples + Copy>(c1: &A, c2: &B) -> i32 {
-        if let Some(token) = Avx2Token::try_new_enabled() {
-            satd_8x16_avx2_impl(c1, c2, token)
-        } else {
-            satd_8x16_sse2_impl(c1, c2, sse2_token())
-        }
-    }
     if let Some(token) = Avx2Token::try_fast_enabled() {
-        return satd_8x16_avx2_impl(c1, c2, token);
+        satd_8x16_avx2_impl(c1, c2, token)
+    } else {
+        satd_8x16_sse2_impl(c1, c2, sse2_token())
     }
-    fallback(c1, c2)
 }
 
 #[inline(always)]
 pub fn satd_16x16<A: RefSamples + Copy, B: RefSamples + Copy>(c1: &A, c2: &B) -> i32 {
-    #[cold]
-    #[inline(never)]
-    fn fallback<A: RefSamples + Copy, B: RefSamples + Copy>(c1: &A, c2: &B) -> i32 {
-        if let Some(token) = Avx2Token::try_new_enabled() {
-            satd_16x16_avx2_impl(c1, c2, token)
-        } else {
-            satd_16x16_sse2_impl(c1, c2, sse2_token())
-        }
-    }
     if let Some(token) = Avx2Token::try_fast_enabled() {
-        return satd_16x16_avx2_impl(c1, c2, token);
+        satd_16x16_avx2_impl(c1, c2, token)
+    } else {
+        satd_16x16_sse2_impl(c1, c2, sse2_token())
     }
-    fallback(c1, c2)
 }
 
 // ============================================================================
@@ -582,6 +550,7 @@ mod tests {
 
     #[test]
     fn test_satd_parity_identical() {
+        crate::simd::detect_cpu_features();
         let buf = [42u8; 64];
         let c = PlaneCursor::new(&buf, 0, 8);
         assert_eq!(satd_4x4(&c, &c), 0);
@@ -591,6 +560,7 @@ mod tests {
 
     #[test]
     fn test_satd_parity_all_shapes() {
+        crate::simd::detect_cpu_features();
         let (p1, p2) = make_test_planes(64, 64);
         let c1 = PlaneCursor::new(&p1, 64 * 8 + 8, 64);
         let c2 = PlaneCursor::new(&p2, 64 * 8 + 8, 64);

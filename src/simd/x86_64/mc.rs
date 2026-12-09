@@ -11,20 +11,20 @@
 //! - Luma quarter-pel motion compensation (`mc_luma`)
 #![deny(unsafe_code)]
 
+use super::arch::*;
 use super::lanes::{ld4, ld8, ld16, st4, st8, st8_i16, st16};
-use super::{sse2_token, ssse3_token};
+use super::sse2_token;
 use crate::common::copy_mb::copy_block;
-use crate::common::mc::mc_luma_with;
 use crate::common::mc::{
-    McLeaves, WelsClip1, avg_shaped, cen_shaped, chroma_shaped, filter_input_8bit, g_kuiABCD,
-    hor_filter_input_16bit, hor_shaped, mc_copy, ver_shaped,
+    McLeaves, ScalarLeaves, WelsClip1, avg_shaped, cen_any_c, cen_shaped, chroma_any_c,
+    chroma_shaped, filter_input_8bit, g_kuiABCD, hor_any_c, hor_filter_input_16bit, hor_shaped,
+    luma_any, mc_copy, mc_luma_with, ver_shaped,
 };
 use crate::safe::plane::{BlockRows, PlaneCursorMut, RefSamples, RowSampleView};
 use crate::simd::{
     simd_entry,
     tokens::{Avx2Token, Sse2Token, Ssse3Token},
 };
-use core::arch::x86_64::*;
 
 // ============================================================================
 // Block shapes and lane moves
@@ -119,7 +119,7 @@ pub fn pixel_avg<A: RefSamples, B: RefSamples>(
     width: usize,
     height: usize,
 ) {
-    avg_shaped::<Sse2Leaves, A, B>(dst, a, b, width, height)
+    avg_shaped(Sse2Leaves, dst, a, b, width, height)
 }
 
 // ============================================================================
@@ -346,7 +346,11 @@ fn mc_chroma_frac<S: RefSamples + Copy>(
         return;
     }
     let w = &g_kuiABCD[(mv_y & 0x07) as usize][(mv_x & 0x07) as usize];
-    chroma_shaped::<Sse2Leaves, S>(src, dst, w, width, height)
+    if let Some(tok) = Ssse3Token::try_fast_enabled() {
+        chroma_shaped(Ssse3Leaves(tok), src, dst, w, width, height)
+    } else {
+        chroma_any_c(src, dst, w, width, height)
+    }
 }
 
 // ============================================================================
@@ -564,14 +568,18 @@ simd_entry! {
     }
 }
 
-/// Public safe entry point for SSE2 horizontal half-pel filter.
+/// Public safe entry point for horizontal half-pel filter (SSSE3 with scalar fallback).
 pub fn mc_hor_ver20<S: RefSamples + Copy>(
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
     width: usize,
     height: usize,
 ) {
-    hor_shaped::<Sse2Leaves, S, 0>(src, dst, width, height)
+    if let Some(tok) = Ssse3Token::try_fast_enabled() {
+        hor_shaped::<Ssse3Leaves, S, 0>(Ssse3Leaves(tok), src, dst, width, height)
+    } else {
+        hor_any_c::<S, 0>(src, dst, width, height)
+    }
 }
 
 // ============================================================================
@@ -880,27 +888,6 @@ simd_entry! {
     }
 }
 
-#[cold]
-#[inline(never)]
-fn ver_block_fallback<
-    S: RefSamples + Copy,
-    const W: usize,
-    const H: usize,
-    const SH: usize,
-    const AVG: usize,
->(
-    src: &S,
-    dst: &mut PlaneCursorMut<'_>,
-) {
-    if W == 16
-        && let Some(token) = Avx2Token::try_new_enabled()
-    {
-        ver_lanes_avx2_16x::<S, H, SH, AVG>(src, dst, token)
-    } else {
-        ver_block_sse2::<S, W, H, SH, AVG>(src, dst, sse2_token())
-    }
-}
-
 /// `McHorVer02` over one const-shape block: the width picks the path, and the
 /// `match` folds because `W` is a constant.
 #[inline(always)]
@@ -914,12 +901,10 @@ fn ver_block<
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
 ) {
-    if W == 16 {
-        if let Some(token) = Avx2Token::try_fast_enabled() {
-            ver_lanes_avx2_16x::<S, H, SH, AVG>(src, dst, token)
-        } else {
-            ver_block_fallback::<S, W, H, SH, AVG>(src, dst)
-        }
+    if W == 16
+        && let Some(token) = Avx2Token::try_fast_enabled()
+    {
+        ver_lanes_avx2_16x::<S, H, SH, AVG>(src, dst, token)
     } else {
         ver_block_sse2::<S, W, H, SH, AVG>(src, dst, sse2_token())
     }
@@ -932,7 +917,7 @@ pub fn mc_hor_ver02<S: RefSamples + Copy>(
     width: usize,
     height: usize,
 ) {
-    ver_shaped::<Sse2Leaves, S, 0>(src, dst, width, height)
+    ver_shaped::<Sse2Leaves, S, 0>(Sse2Leaves, src, dst, width, height)
 }
 
 // ============================================================================
@@ -1422,27 +1407,30 @@ simd_entry! {
     }
 }
 
-/// Public safe entry point for SSE2 center half-pel filter.
+/// Public safe entry point for center half-pel filter (SSSE3 with scalar fallback).
 pub fn mc_hor_ver22<S: RefSamples + Copy>(
     src: &S,
     dst: &mut PlaneCursorMut<'_>,
     width: usize,
     height: usize,
 ) {
-    cen_shaped::<Sse2Leaves, S>(src, dst, width, height)
+    if let Some(tok) = Ssse3Token::try_fast_enabled() {
+        cen_shaped(Ssse3Leaves(tok), src, dst, width, height)
+    } else {
+        cen_any_c(src, dst, width, height)
+    }
 }
 
 // ============================================================================
 // Luma Quarter-Pel MC (SSE2 / SSSE3)
 // ============================================================================
 
-/// The x86_64 SIMD leaf set (SSSE3 baseline with runtime AVX2 dispatch for `ver_block`) —
-/// `McLeaves` with the four kernels in this file. The twelve quarter-pel composites live
-/// once, in [`crate::common::mc::McLeaves`].
-pub struct Sse2Leaves;
+/// Pure-SSE2 leaf set (with runtime AVX2 dispatch for `ver_block`) used by [`pixel_avg`]
+/// and [`mc_hor_ver02`], which never require SSSE3.
+#[derive(Copy, Clone)]
+struct Sse2Leaves;
 
 impl McLeaves for Sse2Leaves {
-    const FUSED_QPEL: bool = true;
     #[inline(always)]
     fn hor<
         S: RefSamples + Copy,
@@ -1451,10 +1439,11 @@ impl McLeaves for Sse2Leaves {
         const H: usize,
         const AVG: usize,
     >(
+        self,
         src: &S,
         dst: &mut PlaneCursorMut<'_>,
     ) {
-        hor_block::<S, W, SW, H, AVG>(src, dst, ssse3_token())
+        ScalarLeaves.hor::<S, W, SW, H, AVG>(src, dst)
     }
     #[inline(always)]
     fn ver<
@@ -1464,6 +1453,7 @@ impl McLeaves for Sse2Leaves {
         const SH: usize,
         const AVG: usize,
     >(
+        self,
         src: &S,
         dst: &mut PlaneCursorMut<'_>,
     ) {
@@ -1477,42 +1467,15 @@ impl McLeaves for Sse2Leaves {
         const H: usize,
         const SH: usize,
     >(
+        self,
         src: &S,
         dst: &mut PlaneCursorMut<'_>,
     ) {
-        cen_block::<S, W, SW, H, SH, 0>(src, dst, ssse3_token())
-    }
-    #[inline(always)]
-    fn cen_qpel<
-        S: RefSamples + Copy,
-        const W: usize,
-        const SW: usize,
-        const H: usize,
-        const SH: usize,
-        const MODE: usize,
-    >(
-        src: &S,
-        dst: &mut PlaneCursorMut<'_>,
-    ) {
-        cen_block::<S, W, SW, H, SH, MODE>(src, dst, ssse3_token())
-    }
-    #[inline(always)]
-    fn diag_qpel<
-        S: RefSamples + Copy,
-        const W: usize,
-        const SW: usize,
-        const H: usize,
-        const SH: usize,
-        const VX: isize,
-        const HY: isize,
-    >(
-        src: &S,
-        dst: &mut PlaneCursorMut<'_>,
-    ) {
-        diag_block::<S, W, SW, H, SH, VX, HY>(src, dst, ssse3_token())
+        ScalarLeaves.cen::<S, W, SW, H, SH>(src, dst)
     }
     #[inline(always)]
     fn avg<A: RefSamples, B: RefSamples, const W: usize, const H: usize>(
+        self,
         dst: &mut PlaneCursorMut<'_>,
         a: &A,
         b: &B,
@@ -1527,15 +1490,123 @@ impl McLeaves for Sse2Leaves {
         const H: usize,
         const SH: usize,
     >(
+        self,
         src: &S,
         dst: &mut PlaneCursorMut<'_>,
         w: &[u8; 4],
     ) {
-        chroma_block::<S, W, SW, H, SH>(src, dst, w, ssse3_token())
+        ScalarLeaves.chroma::<S, W, SW, H, SH>(src, dst, w)
     }
 }
 
-/// Public safe entry point for SSE2 luma quarter-pel MC.
+/// The x86 SIMD leaf set carrying a witnessed [`Ssse3Token`] (with runtime AVX2 dispatch
+/// for `ver_block`) — `McLeaves` with the four kernels in this file. The twelve
+/// quarter-pel composites live once, in [`crate::common::mc::McLeaves`].
+#[derive(Copy, Clone)]
+struct Ssse3Leaves(Ssse3Token);
+
+impl McLeaves for Ssse3Leaves {
+    const FUSED_QPEL: bool = true;
+    #[inline(always)]
+    fn hor<
+        S: RefSamples + Copy,
+        const W: usize,
+        const SW: usize,
+        const H: usize,
+        const AVG: usize,
+    >(
+        self,
+        src: &S,
+        dst: &mut PlaneCursorMut<'_>,
+    ) {
+        hor_block::<S, W, SW, H, AVG>(src, dst, self.0)
+    }
+    #[inline(always)]
+    fn ver<
+        S: RefSamples + Copy,
+        const W: usize,
+        const H: usize,
+        const SH: usize,
+        const AVG: usize,
+    >(
+        self,
+        src: &S,
+        dst: &mut PlaneCursorMut<'_>,
+    ) {
+        ver_block::<S, W, H, SH, AVG>(src, dst)
+    }
+    #[inline(always)]
+    fn cen<
+        S: RefSamples + Copy,
+        const W: usize,
+        const SW: usize,
+        const H: usize,
+        const SH: usize,
+    >(
+        self,
+        src: &S,
+        dst: &mut PlaneCursorMut<'_>,
+    ) {
+        cen_block::<S, W, SW, H, SH, 0>(src, dst, self.0)
+    }
+    #[inline(always)]
+    fn cen_qpel<
+        S: RefSamples + Copy,
+        const W: usize,
+        const SW: usize,
+        const H: usize,
+        const SH: usize,
+        const MODE: usize,
+    >(
+        self,
+        src: &S,
+        dst: &mut PlaneCursorMut<'_>,
+    ) {
+        cen_block::<S, W, SW, H, SH, MODE>(src, dst, self.0)
+    }
+    #[inline(always)]
+    fn diag_qpel<
+        S: RefSamples + Copy,
+        const W: usize,
+        const SW: usize,
+        const H: usize,
+        const SH: usize,
+        const VX: isize,
+        const HY: isize,
+    >(
+        self,
+        src: &S,
+        dst: &mut PlaneCursorMut<'_>,
+    ) {
+        diag_block::<S, W, SW, H, SH, VX, HY>(src, dst, self.0)
+    }
+    #[inline(always)]
+    fn avg<A: RefSamples, B: RefSamples, const W: usize, const H: usize>(
+        self,
+        dst: &mut PlaneCursorMut<'_>,
+        a: &A,
+        b: &B,
+    ) {
+        avg_block::<A, B, W, H>(dst, a, b);
+    }
+    #[inline(always)]
+    fn chroma<
+        S: RefSamples + Copy,
+        const W: usize,
+        const SW: usize,
+        const H: usize,
+        const SH: usize,
+    >(
+        self,
+        src: &S,
+        dst: &mut PlaneCursorMut<'_>,
+        w: &[u8; 4],
+    ) {
+        chroma_block::<S, W, SW, H, SH>(src, dst, w, self.0)
+    }
+}
+
+/// Public safe entry point for luma quarter-pel MC (SSSE3 with scalar fallback).
 #[inline(always)]
 pub fn mc_luma<S: RefSamples + Copy>(
     src: &S,
@@ -1570,7 +1641,11 @@ fn mc_luma_frac<S: RefSamples + Copy>(
     width: usize,
     height: usize,
 ) {
-    mc_luma_with::<Sse2Leaves, S>(src, dst, mv_x, mv_y, width, height)
+    if let Some(tok) = Ssse3Token::try_fast_enabled() {
+        mc_luma_with(Ssse3Leaves(tok), src, dst, mv_x, mv_y, width, height)
+    } else {
+        luma_any(src, dst, mv_x, mv_y, width, height)
+    }
 }
 
 // ============================================================================
@@ -1594,6 +1669,7 @@ mod tests {
     const ROWS: usize = 64;
 
     fn filled_plane() -> Vec<u8> {
+        crate::simd::detect_cpu_features();
         let mut v = vec![0u8; STRIDE * ROWS];
         let mut s: u32 = 0xdead_beef;
         for b in v.iter_mut() {
@@ -1954,10 +2030,20 @@ mod tests {
             {
                 let mut d = PlaneCursorMut::new(&mut got, dst_c, STRIDE);
                 match avg {
-                    2 if qy == 0 => Sse2Leaves::hor::<_, 16, 21, 16, 2>(&src, &mut d),
-                    3 if qy == 0 => Sse2Leaves::hor::<_, 16, 21, 16, 3>(&src, &mut d),
-                    2 => Sse2Leaves::ver::<_, 16, 16, 21, 2>(&src, &mut d),
-                    _ => Sse2Leaves::ver::<_, 16, 16, 21, 3>(&src, &mut d),
+                    2 if qy == 0 => {
+                        let Some(tok) = Ssse3Token::try_new() else {
+                            continue;
+                        };
+                        Ssse3Leaves(tok).hor::<_, 16, 21, 16, 2>(&src, &mut d);
+                    }
+                    3 if qy == 0 => {
+                        let Some(tok) = Ssse3Token::try_new() else {
+                            continue;
+                        };
+                        Ssse3Leaves(tok).hor::<_, 16, 21, 16, 3>(&src, &mut d);
+                    }
+                    2 => Sse2Leaves.ver::<_, 16, 16, 21, 2>(&src, &mut d),
+                    _ => Sse2Leaves.ver::<_, 16, 16, 21, 3>(&src, &mut d),
                 }
             }
             assert_eq!(
@@ -2007,10 +2093,12 @@ mod tests {
     /// fallback arms when the source cursor stride is narrower than `SW`.
     #[test]
     fn test_cen_and_diag_narrow_parity() {
+        let Some(tok) = Ssse3Token::try_new() else {
+            return;
+        };
         let base = filled_plane();
         let src_c = 10 * STRIDE + 10;
         let dst_c = 20 * STRIDE + 10;
-        let tok = ssse3_token();
 
         macro_rules! check_cen0 {
             ($W:literal, $SW:literal, $H:literal, $SH:literal) => {{
@@ -2160,6 +2248,157 @@ mod tests {
                     want, got,
                     "narrow-stride mc_hor_ver22 mismatch at {w}x{h} stride={src_stride}"
                 );
+            }
+        }
+    }
+
+    /// Exercises both the SSSE3 leaf set directly (even under `--features scalar`) and
+    /// the non-SSSE3 scalar fallback helpers (`hor_any_c`, `cen_any_c`, `chroma_any_c`,
+    /// `luma_any`) for exact parity against the reference scalar kernels.
+    #[test]
+    fn test_ssse3_leaves_and_scalar_fallback_parity() {
+        let base = filled_plane();
+        let src_c = 10 * STRIDE + 10;
+        let dst_c = 20 * STRIDE + 10;
+        let src = PlaneCursor::new(&base, src_c, STRIDE);
+        let ssse3 = Ssse3Token::try_new();
+
+        for &(w, h) in &[(16, 16), (8, 8), (4, 4), (17, 16), (9, 8)] {
+            let mut want = vec![0u8; STRIDE * ROWS];
+            let mut got_fb = vec![0u8; STRIDE * ROWS];
+            scalar_hor_ver20(
+                &src,
+                &mut PlaneCursorMut::new(&mut want, dst_c, STRIDE),
+                w,
+                h,
+            );
+            hor_any_c::<_, 0>(
+                &src,
+                &mut PlaneCursorMut::new(&mut got_fb, dst_c, STRIDE),
+                w,
+                h,
+            );
+            assert_eq!(want, got_fb, "hor_any_c fallback mismatch at {w}x{h}");
+            if let Some(tok) = ssse3 {
+                let mut got_ssse3 = vec![0u8; STRIDE * ROWS];
+                hor_shaped::<Ssse3Leaves, _, 0>(
+                    Ssse3Leaves(tok),
+                    &src,
+                    &mut PlaneCursorMut::new(&mut got_ssse3, dst_c, STRIDE),
+                    w,
+                    h,
+                );
+                assert_eq!(want, got_ssse3, "Ssse3Leaves hor mismatch at {w}x{h}");
+            }
+        }
+
+        for &(w, h) in &[(16, 16), (8, 8), (4, 4), (17, 17), (9, 9)] {
+            let mut want = vec![0u8; STRIDE * ROWS];
+            let mut got_fb = vec![0u8; STRIDE * ROWS];
+            scalar_hor_ver22(
+                &src,
+                &mut PlaneCursorMut::new(&mut want, dst_c, STRIDE),
+                w,
+                h,
+            );
+            cen_any_c(
+                &src,
+                &mut PlaneCursorMut::new(&mut got_fb, dst_c, STRIDE),
+                w,
+                h,
+            );
+            assert_eq!(want, got_fb, "cen_any_c fallback mismatch at {w}x{h}");
+            if let Some(tok) = ssse3 {
+                let mut got_ssse3 = vec![0u8; STRIDE * ROWS];
+                cen_shaped(
+                    Ssse3Leaves(tok),
+                    &src,
+                    &mut PlaneCursorMut::new(&mut got_ssse3, dst_c, STRIDE),
+                    w,
+                    h,
+                );
+                assert_eq!(want, got_ssse3, "Ssse3Leaves cen mismatch at {w}x{h}");
+            }
+        }
+
+        for &(w, h) in &[(8, 8), (4, 4), (2, 2)] {
+            for (mx, my) in [(3i16, 5i16), (1, 0), (0, 7)] {
+                let abcd = &g_kuiABCD[(my & 7) as usize][(mx & 7) as usize];
+                let mut want = vec![0u8; STRIDE * ROWS];
+                let mut got_fb = vec![0u8; STRIDE * ROWS];
+                mc_chroma_with_frag_mv(
+                    &src,
+                    &mut PlaneCursorMut::new(&mut want, dst_c, STRIDE),
+                    mx,
+                    my,
+                    w,
+                    h,
+                );
+                chroma_any_c(
+                    &src,
+                    &mut PlaneCursorMut::new(&mut got_fb, dst_c, STRIDE),
+                    abcd,
+                    w,
+                    h,
+                );
+                assert_eq!(want, got_fb, "chroma_any_c fallback mismatch at {w}x{h}");
+                if let Some(tok) = ssse3 {
+                    let mut got_ssse3 = vec![0u8; STRIDE * ROWS];
+                    chroma_shaped(
+                        Ssse3Leaves(tok),
+                        &src,
+                        &mut PlaneCursorMut::new(&mut got_ssse3, dst_c, STRIDE),
+                        abcd,
+                        w,
+                        h,
+                    );
+                    assert_eq!(want, got_ssse3, "Ssse3Leaves chroma mismatch at {w}x{h}");
+                }
+            }
+        }
+
+        for &(w, h) in &[(16, 16), (8, 8), (4, 4)] {
+            for qy in 0..4i16 {
+                for qx in 0..4i16 {
+                    let mut want = vec![0u8; STRIDE * ROWS];
+                    let mut got_fb = vec![0u8; STRIDE * ROWS];
+                    scalar_luma(
+                        &src,
+                        &mut PlaneCursorMut::new(&mut want, dst_c, STRIDE),
+                        qx,
+                        qy,
+                        w,
+                        h,
+                    );
+                    luma_any(
+                        &src,
+                        &mut PlaneCursorMut::new(&mut got_fb, dst_c, STRIDE),
+                        qx,
+                        qy,
+                        w,
+                        h,
+                    );
+                    assert_eq!(
+                        want, got_fb,
+                        "luma_any fallback mismatch at {w}x{h} ({qx},{qy})"
+                    );
+                    if let Some(tok) = ssse3 {
+                        let mut got_ssse3 = vec![0u8; STRIDE * ROWS];
+                        mc_luma_with(
+                            Ssse3Leaves(tok),
+                            &src,
+                            &mut PlaneCursorMut::new(&mut got_ssse3, dst_c, STRIDE),
+                            qx,
+                            qy,
+                            w,
+                            h,
+                        );
+                        assert_eq!(
+                            want, got_ssse3,
+                            "Ssse3Leaves luma mismatch at {w}x{h} ({qx},{qy})"
+                        );
+                    }
+                }
             }
         }
     }

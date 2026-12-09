@@ -5,7 +5,7 @@
 //! SIMD acceleration kernels and CPU feature detection for openh264rs.
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[cfg_attr(feature = "scalar", allow(dead_code))]
 pub mod x86_64;
 
@@ -18,6 +18,7 @@ pub mod aarch64;
 #[cfg(any(
     feature = "scalar",
     not(any(
+        target_arch = "x86",
         target_arch = "x86_64",
         all(target_arch = "aarch64", target_endian = "little")
     ))
@@ -33,6 +34,7 @@ pub use aarch64 as kernels;
 #[cfg(any(
     feature = "scalar",
     not(any(
+        target_arch = "x86",
         target_arch = "x86_64",
         all(target_arch = "aarch64", target_endian = "little")
     ))
@@ -49,7 +51,7 @@ pub use scalar as kernels;
 ///
 /// | build | resolves to | what runs |
 /// |---|---|---|
-/// | x86_64, default | `x86_64` | `core::arch` SSE2, SSSE3, and AVX2 intrinsics |
+/// | x86 / x86_64, default | `x86_64` | `core::arch` SSE2, optional SSSE3, and optional AVX2 intrinsics |
 /// | aarch64, default | `aarch64` | `core::arch` NEON intrinsics |
 /// | `--features scalar` | `scalar` | forwards to the scalar body |
 /// | no kernels for this target | `scalar` | likewise |
@@ -59,7 +61,10 @@ pub use scalar as kernels;
 /// The three modules export the same entry points with the same signatures, so a
 /// dispatch site does not change when the selection does. The intrinsic set for the
 /// host is compiled whenever it can be, `--features scalar` included.
-#[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    not(feature = "scalar")
+))]
 pub use x86_64 as kernels;
 
 use crate::common::cpu_core::*;
@@ -84,8 +89,6 @@ pub fn detect_cpu_features() -> u32 {
 #[inline(never)]
 fn latch_cpu_features() -> u32 {
     let flags = arch_cpu_features();
-    #[cfg(target_arch = "x86_64")]
-    tokens::warm_x86_feats();
     // Racing callers compute the same word from the same inputs, so both stores are
     // idempotent and neither needs a compare-exchange. The word goes first and the flag
     // second, under `Release`, so no reader can see the flag without the word.
@@ -94,9 +97,9 @@ fn latch_cpu_features() -> u32 {
     flags
 }
 
-/// The x86_64 feature probe. MMX, SSE and SSE2 are part of the baseline x86_64
-/// instruction set, and SSSE3 is required and verified once here.
-#[cfg(target_arch = "x86_64")]
+/// The x86/x86_64 feature probe. MMX, SSE and SSE2 are assumed baseline; SSE3, SSSE3,
+/// SSE4.x, AVX, AVX2 and FMA are detected at runtime.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn arch_cpu_features() -> u32 {
     // Under `--features scalar` there is no vector kernel for any slot, so no bit is
     // reported and the `pfXxx` tables install their scalar arms directly.
@@ -104,18 +107,14 @@ fn arch_cpu_features() -> u32 {
         return 0;
     }
 
-    assert!(
-        std::is_x86_feature_detected!("ssse3"),
-        "x86_64 SIMD kernels require SSSE3 support"
-    );
+    let mut flags = WELS_CPU_MMX | WELS_CPU_MMXEXT | WELS_CPU_SSE | WELS_CPU_SSE2;
 
-    let mut flags = WELS_CPU_MMX
-        | WELS_CPU_MMXEXT
-        | WELS_CPU_SSE
-        | WELS_CPU_SSE2
-        | WELS_CPU_SSE3
-        | WELS_CPU_SSSE3;
-
+    if std::is_x86_feature_detected!("sse3") {
+        flags |= WELS_CPU_SSE3;
+    }
+    if std::is_x86_feature_detected!("ssse3") {
+        flags |= WELS_CPU_SSSE3;
+    }
     if std::is_x86_feature_detected!("sse4.1") {
         flags |= WELS_CPU_SSE41;
     }
@@ -155,9 +154,10 @@ fn arch_cpu_features() -> u32 {
     WELS_CPU_SSE2 | WELS_CPU_NEON
 }
 
-/// Off x86_64 and little-endian aarch64 there are no vector kernels: every bit stays
-/// clear and every dispatch site takes its scalar fallback.
+/// Off x86, x86_64, and little-endian aarch64 there are no vector kernels: every bit
+/// stays clear and every dispatch site takes its scalar fallback.
 #[cfg(not(any(
+    target_arch = "x86",
     target_arch = "x86_64",
     all(target_arch = "aarch64", target_endian = "little")
 )))]
@@ -193,64 +193,6 @@ pub fn has_avx2() -> bool {
 
 #[allow(dead_code)]
 pub mod tokens {
-    #[cfg(target_arch = "x86_64")]
-    use std::sync::atomic::{AtomicU8, Ordering};
-
-    #[cfg(target_arch = "x86_64")]
-    const FEAT_SSSE3: u8 = 1 << 0;
-    #[cfg(target_arch = "x86_64")]
-    const FEAT_AVX2: u8 = 1 << 1;
-    #[cfg(target_arch = "x86_64")]
-    const FEAT_READY: u8 = 1 << 7;
-
-    /// Single-byte hardware feature cache: `0` before first probe, `FEAT_READY | bits`
-    /// afterward so a present feature is verified by a single `testb` + `jne` (separate
-    /// from `CPU_FEATURES`, which zeros all flags under `--features scalar` and uses a
-    /// second atomic ready flag).
-    #[cfg(target_arch = "x86_64")]
-    static X86_FEATS: AtomicU8 = AtomicU8::new(0);
-
-    #[cfg(target_arch = "x86_64")]
-    #[cold]
-    #[inline(never)]
-    fn latch_x86_feats() -> u8 {
-        let mut f = FEAT_READY;
-        if std::arch::is_x86_feature_detected!("ssse3") {
-            f |= FEAT_SSSE3;
-        }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            f |= FEAT_AVX2;
-        }
-        X86_FEATS.store(f, Ordering::Relaxed);
-        f
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[inline(always)]
-    pub(super) fn warm_x86_feats() {
-        let _ = latch_x86_feats();
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[cold]
-    #[inline(never)]
-    fn has_x86_feat_slow(f: u8, bit: u8) -> bool {
-        if (f & FEAT_READY) != 0 {
-            return false;
-        }
-        (latch_x86_feats() & bit) != 0
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[inline(always)]
-    fn has_x86_feat(bit: u8) -> bool {
-        let f = X86_FEATS.load(Ordering::Relaxed);
-        if (f & bit) != 0 {
-            return true;
-        }
-        has_x86_feat_slow(f, bit)
-    }
-
     #[derive(Copy, Clone)]
     pub struct NeonToken(());
     impl NeonToken {
@@ -276,15 +218,21 @@ pub mod tokens {
     impl Sse2Token {
         #[inline(always)]
         pub fn try_new() -> Option<Self> {
-            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            #[cfg(all(
+                any(target_arch = "x86", target_arch = "x86_64"),
+                target_feature = "sse2"
+            ))]
             {
                 Some(Self(()))
             }
-            #[cfg(all(target_arch = "x86_64", not(target_feature = "sse2")))]
+            #[cfg(all(
+                any(target_arch = "x86", target_arch = "x86_64"),
+                not(target_feature = "sse2")
+            ))]
             {
                 std::arch::is_x86_feature_detected!("sse2").then_some(Self(()))
             }
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
             {
                 None
             }
@@ -292,36 +240,39 @@ pub mod tokens {
     }
 
     macro_rules! def_x86_token {
-        ($name:ident, $feat:tt, $bit:ident) => {
+        ($name:ident, $feat:tt, $flag:ident) => {
             #[derive(Copy, Clone)]
             pub struct $name(());
             impl $name {
-                /// Single-load fast check against the latched feature byte (zero calls).
-                /// Returns `None` if unlatched or if `$feat` is absent.
-                #[inline(always)]
-                pub fn try_fast() -> Option<Self> {
-                    #[cfg(all(target_arch = "x86_64", target_feature = $feat))]
-                    {
-                        Some(Self(()))
-                    }
-                    #[cfg(all(target_arch = "x86_64", not(target_feature = $feat)))]
-                    {
-                        ((X86_FEATS.load(Ordering::Relaxed) & $bit) != 0).then_some(Self(()))
-                    }
-                    #[cfg(not(target_arch = "x86_64"))]
-                    {
-                        None
-                    }
-                }
-
-                /// Fast dispatch check: returns `None` under `--features scalar`, if
-                /// unlatched, or if `$feat` is absent (zero calls).
+                /// Dispatch capability check against [`CPU_FEATURES`](super::CPU_FEATURES)
+                /// latched by [`detect_cpu_features`](super::detect_cpu_features) (zero calls).
+                /// Returns `None` under `--features scalar`, if unlatched, or if `$feat` is absent.
                 #[inline(always)]
                 pub fn try_fast_enabled() -> Option<Self> {
                     if cfg!(feature = "scalar") {
+                        return None;
+                    }
+                    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                    {
+                        #[cfg(target_feature = $feat)]
+                        {
+                            Some(Self(()))
+                        }
+                        #[cfg(not(target_feature = $feat))]
+                        {
+                            debug_assert!(
+                                super::CPU_FEATURES_READY.load(super::Ordering::Relaxed),
+                                "detect_cpu_features() must be called before dispatching x86 SIMD kernels"
+                            );
+                            ((super::CPU_FEATURES.load(super::Ordering::Relaxed)
+                                & super::$flag)
+                                != 0)
+                                .then_some(Self(()))
+                        }
+                    }
+                    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+                    {
                         None
-                    } else {
-                        Self::try_fast()
                     }
                 }
 
@@ -329,38 +280,30 @@ pub mod tokens {
                 /// can still verify SIMD kernel parity under `--features scalar`).
                 #[inline(always)]
                 pub fn try_new() -> Option<Self> {
-                    #[cfg(all(target_arch = "x86_64", target_feature = $feat))]
+                    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                     {
-                        Some(Self(()))
+                        #[cfg(target_feature = $feat)]
+                        {
+                            Some(Self(()))
+                        }
+                        #[cfg(not(target_feature = $feat))]
+                        {
+                            std::arch::is_x86_feature_detected!($feat).then_some(Self(()))
+                        }
                     }
-                    #[cfg(all(target_arch = "x86_64", not(target_feature = $feat)))]
-                    {
-                        has_x86_feat($bit).then_some(Self(()))
-                    }
-                    #[cfg(not(target_arch = "x86_64"))]
+                    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
                     {
                         None
-                    }
-                }
-
-                /// Dispatch capability check: returns `None` when `--features scalar`
-                /// is enabled, even on CPUs (or `-C target-feature` builds) with `$feat`.
-                #[inline(always)]
-                pub fn try_new_enabled() -> Option<Self> {
-                    if cfg!(feature = "scalar") {
-                        None
-                    } else {
-                        Self::try_new()
                     }
                 }
             }
         };
     }
 
-    def_x86_token!(Ssse3Token, "ssse3", FEAT_SSSE3);
-    def_x86_token!(Avx2Token, "avx2", FEAT_AVX2);
+    def_x86_token!(Ssse3Token, "ssse3", WELS_CPU_SSSE3);
+    def_x86_token!(Avx2Token, "avx2", WELS_CPU_AVX2);
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     impl Avx2Token {
         /// Reifies a stateless [`super::Avx2PlaneSadKernel`] into a plain function pointer,
         /// amortizing the capability check across `SWelsSampleDealingFunc::pfSampleSad`.
@@ -389,24 +332,10 @@ pub mod tokens {
         NeonToken::try_new().expect("NEON is baseline on aarch64")
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[inline(always)]
     pub fn sse2_token() -> Sse2Token {
-        Sse2Token::try_new().expect("SSE2 is baseline on x86_64")
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[inline(always)]
-    pub fn ssse3_token() -> Ssse3Token {
-        #[cold]
-        #[inline(never)]
-        fn slow() -> Ssse3Token {
-            Ssse3Token::try_new().expect("SSSE3 required on x86_64")
-        }
-        match Ssse3Token::try_fast() {
-            Some(t) => t,
-            None => slow(),
-        }
+        Sse2Token::try_new().expect("SSE2 is baseline on x86/x86_64")
     }
 }
 
@@ -415,6 +344,7 @@ pub mod tokens {
 /// safe outer function + a `#[target_feature]` inner function where SIMD intrinsics are
 /// safe. Compile-time type checking rejects missing or mismatched capability tokens.
 #[cfg(any(
+    target_arch = "x86",
     target_arch = "x86_64",
     all(target_arch = "aarch64", target_endian = "little")
 ))]
@@ -449,6 +379,7 @@ macro_rules! simd_entry {
     )+};
 }
 #[cfg(any(
+    target_arch = "x86",
     target_arch = "x86_64",
     all(target_arch = "aarch64", target_endian = "little")
 ))]
@@ -457,7 +388,7 @@ pub(crate) use simd_entry;
 /// Stateless two-cursor AVX2 SAD kernel that can be reified into a higher-ranked
 /// `fn(&PlaneCursor<'_>, &PlaneCursor<'_>) -> i32` pointer once an
 /// [`Avx2Token`](tokens::Avx2Token) has been witnessed at table-init time.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub(crate) trait Avx2PlaneSadKernel {
     fn run(
         a: &crate::safe::plane::PlaneCursor<'_>,

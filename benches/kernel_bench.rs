@@ -39,9 +39,9 @@ use openh264rs::encoder::get_intra_predictor as ipred;
 use openh264rs::encoder::sample as satd_ref;
 use openh264rs::processing::vaacalc as vaa_ref;
 use openh264rs::safe::plane::{PaddedPlane, PlaneCursor, PlaneCursorMut};
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use openh264rs::simd::aarch64 as isa;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use openh264rs::simd::x86_64 as isa;
 
 // ============================================================================
@@ -131,9 +131,17 @@ where
 /// intrinsic module — a cfg-stripped statement takes its whole expression with it.
 macro_rules! row {
     ($rows:expr, $name:expr, $scalar:expr, $isa:expr) => {{
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg(any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        ))]
         run2(&mut $rows, $name, $scalar, Some($isa));
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(not(any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        )))]
         run2(&mut $rows, $name, $scalar, None::<fn(bool) -> u64>);
     }};
 }
@@ -1775,6 +1783,7 @@ fn deblock_rows(rows: &mut Vec<Row>) {
 // ============================================================================
 
 fn main() {
+    openh264rs::simd::detect_cpu_features();
     let mut rows = Vec::new();
     eprint!(" timing");
     sad_rows(&mut rows);

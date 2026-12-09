@@ -1298,6 +1298,7 @@ mod tests {
     /// motion vectors around the whole-sample threshold and at the 16-bit extremes.
     #[test]
     fn the_boundary_strength_kernel_matches_the_three_way_scalar() {
+        crate::simd::detect_cpu_features();
         let mut r = Lcg(0x5EED_1234_ABCD_0001);
         let kinds = [
             MB_TYPE_16x16,
@@ -1348,6 +1349,7 @@ mod tests {
     /// The negative half shows this is a property of the data, not of the kernel.
     #[test]
     fn the_kind_masks_are_no_ops_on_the_data_the_encoder_produces() {
+        crate::simd::detect_cpu_features();
         let mut r = Lcg(0x5EED_1234_ABCD_0002);
         for _ in 0..200 {
             for &kind in &[MB_TYPE_16x16, MB_TYPE_SKIP] {

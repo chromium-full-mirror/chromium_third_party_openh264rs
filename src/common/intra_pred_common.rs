@@ -127,6 +127,7 @@ pub(crate) fn read_col1<const H: usize, S: RefSamples>(src: &S, dy0: isize, dx0:
 
 /// Vertical fill of an `N`x`N` block from `src`.
 #[cfg(any(
+    target_arch = "x86",
     target_arch = "x86_64",
     all(target_arch = "aarch64", target_endian = "little")
 ))]
@@ -169,6 +170,7 @@ pub(crate) fn pred_h_in_place<const N: usize>(pred: &mut PlaneCursorMut<'_>) {
 
 /// 1D 4-point Hadamard transform scaled by 4 (`<< 2`), returning `(sum, [4*g0..4*g3])`.
 #[cfg(any(
+    target_arch = "x86",
     target_arch = "x86_64",
     all(target_arch = "aarch64", target_endian = "little")
 ))]
@@ -193,6 +195,7 @@ pub(crate) fn hdm4_u8x4_scaled4(x: [u8; 4]) -> (i32, [i16; 4]) {
 
 /// Four chroma DC quadrant means and their corresponding top/bottom 8-byte rows.
 #[cfg(any(
+    target_arch = "x86",
     target_arch = "x86_64",
     all(target_arch = "aarch64", target_endian = "little")
 ))]

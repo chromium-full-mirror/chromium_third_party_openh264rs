@@ -2,19 +2,42 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE_CHROMIUM file.
 
-//! x86_64 SIMD implementations (SSE2, SSSE3, AVX2).
+//! x86 / x86_64 SIMD implementations (SSE2, optional SSSE3, optional AVX2).
 
 #![deny(unsafe_code)]
 
-pub(super) use crate::simd::tokens::{sse2_token, ssse3_token};
+pub(super) mod arch {
+    #[cfg(target_arch = "x86")]
+    pub use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    pub use core::arch::x86_64::*;
+}
 
-/// Safe array/slice loads and stores shared by the x86_64 kernels, built entirely from
-/// value-based SSE2/AVX2 intrinsics (`_mm_set_epi64x`, `_mm_cvtsi128_si64`, etc.) which
-/// LLVM lowers to single `movdqu`/`movq`/`movd`/`vmovdqu` instructions without raw
-/// pointers or `unsafe` blocks.
+pub(super) use crate::simd::tokens::sse2_token;
+
+/// Safe array/slice loads and stores shared by the x86/x86_64 kernels, built entirely
+/// from value-based SSE2/AVX2 intrinsics (`_mm_set_epi64x`, `_mm_cvtsi128_si64`, etc.)
+/// which LLVM lowers to single `movdqu`/`movq`/`movd`/`vmovdqu` instructions without
+/// raw pointers or `unsafe` blocks.
 #[forbid(unsafe_code)]
 pub(super) mod lanes {
-    use core::arch::x86_64::*;
+    use super::arch::*;
+
+    /// Extracts the low 64 bits of `v` as an `i64`.
+    #[target_feature(enable = "sse2")]
+    #[inline]
+    pub(super) fn lo64(v: __m128i) -> i64 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            _mm_cvtsi128_si64(v)
+        }
+        #[cfg(target_arch = "x86")]
+        {
+            let lo = _mm_cvtsi128_si32(v) as u32 as u64;
+            let hi = _mm_cvtsi128_si32(_mm_srli_si128::<4>(v)) as u32 as u64;
+            (lo | (hi << 32)) as i64
+        }
+    }
 
     #[target_feature(enable = "sse2")]
     #[inline]
@@ -47,7 +70,14 @@ pub(super) mod lanes {
     #[inline]
     pub(super) fn ld8(r: &[u8]) -> __m128i {
         let a = r.first_chunk::<8>().expect("8 bytes");
-        _mm_cvtsi64_si128(i64::from_ne_bytes(*a))
+        #[cfg(target_arch = "x86_64")]
+        {
+            _mm_cvtsi64_si128(i64::from_ne_bytes(*a))
+        }
+        #[cfg(target_arch = "x86")]
+        {
+            _mm_set_epi64x(0, i64::from_ne_bytes(*a))
+        }
     }
 
     #[target_feature(enable = "sse2")]
@@ -60,9 +90,8 @@ pub(super) mod lanes {
     #[target_feature(enable = "sse2")]
     #[inline]
     pub(super) fn to16(v: __m128i) -> [u8; 16] {
-        let [b0, b1, b2, b3, b4, b5, b6, b7] = _mm_cvtsi128_si64(v).to_ne_bytes();
-        let [c0, c1, c2, c3, c4, c5, c6, c7] =
-            _mm_cvtsi128_si64(_mm_srli_si128::<8>(v)).to_ne_bytes();
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = lo64(v).to_ne_bytes();
+        let [c0, c1, c2, c3, c4, c5, c6, c7] = lo64(_mm_srli_si128::<8>(v)).to_ne_bytes();
         [
             b0, b1, b2, b3, b4, b5, b6, b7, c0, c1, c2, c3, c4, c5, c6, c7,
         ]
@@ -77,7 +106,7 @@ pub(super) mod lanes {
     #[target_feature(enable = "sse2")]
     #[inline]
     pub(super) fn st8(out: &mut [u8], v: __m128i) {
-        *out.first_chunk_mut::<8>().expect("8 bytes") = _mm_cvtsi128_si64(v).to_ne_bytes();
+        *out.first_chunk_mut::<8>().expect("8 bytes") = lo64(v).to_ne_bytes();
     }
 
     #[target_feature(enable = "sse2")]
@@ -89,7 +118,7 @@ pub(super) mod lanes {
     #[target_feature(enable = "sse2")]
     #[inline]
     pub(super) fn to8(v: __m128i) -> [u8; 8] {
-        _mm_cvtsi128_si64(v).to_ne_bytes()
+        lo64(v).to_ne_bytes()
     }
 
     #[target_feature(enable = "sse2")]
@@ -110,7 +139,7 @@ pub(super) mod lanes {
     #[inline]
     pub(super) fn st4_i16(out: &mut [i16], v: __m128i) {
         let a = out.first_chunk_mut::<4>().expect("4 i16s");
-        let lo = (_mm_cvtsi128_si64(v) as u64).to_ne_bytes();
+        let lo = (lo64(v) as u64).to_ne_bytes();
         a[0] = i16::from_ne_bytes([lo[0], lo[1]]);
         a[1] = i16::from_ne_bytes([lo[2], lo[3]]);
         a[2] = i16::from_ne_bytes([lo[4], lo[5]]);
@@ -121,8 +150,8 @@ pub(super) mod lanes {
     #[inline]
     pub(super) fn st8_i16(out: &mut [i16], v: __m128i) {
         let a = out.first_chunk_mut::<8>().expect("8 i16s");
-        let lo = (_mm_cvtsi128_si64(v) as u64).to_ne_bytes();
-        let hi = (_mm_cvtsi128_si64(_mm_srli_si128::<8>(v)) as u64).to_ne_bytes();
+        let lo = (lo64(v) as u64).to_ne_bytes();
+        let hi = (lo64(_mm_srli_si128::<8>(v)) as u64).to_ne_bytes();
         a[0] = i16::from_ne_bytes([lo[0], lo[1]]);
         a[1] = i16::from_ne_bytes([lo[2], lo[3]]);
         a[2] = i16::from_ne_bytes([lo[4], lo[5]]);
@@ -168,8 +197,8 @@ pub(super) mod lanes {
     #[inline]
     pub(super) fn st8_u16(out: &mut [u16], v: __m128i) {
         let a = out.first_chunk_mut::<8>().expect("8 u16s");
-        let lo = (_mm_cvtsi128_si64(v) as u64).to_ne_bytes();
-        let hi = (_mm_cvtsi128_si64(_mm_srli_si128::<8>(v)) as u64).to_ne_bytes();
+        let lo = (lo64(v) as u64).to_ne_bytes();
+        let hi = (lo64(_mm_srli_si128::<8>(v)) as u64).to_ne_bytes();
         a[0] = u16::from_ne_bytes([lo[0], lo[1]]);
         a[1] = u16::from_ne_bytes([lo[2], lo[3]]);
         a[2] = u16::from_ne_bytes([lo[4], lo[5]]);

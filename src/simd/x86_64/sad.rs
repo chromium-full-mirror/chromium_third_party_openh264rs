@@ -15,6 +15,7 @@
 //! row offset inside a span folds; `G` is sized so the group's walk unrolls.
 #![deny(unsafe_code)]
 
+use super::arch::*;
 use super::lanes::{ld4, ld8, ld16};
 use super::sse2_token;
 use crate::safe::plane::{BlockRows, PlaneCursor, RefSamples};
@@ -22,7 +23,6 @@ use crate::simd::{
     Avx2PlaneSadKernel, simd_entry,
     tokens::{Avx2Token, Sse2Token},
 };
-use core::arch::x86_64::*;
 
 // ============================================================================
 // Internal SSE2 & AVX2 Kernels
@@ -554,24 +554,11 @@ fn sample_sad_four_16x<S: RefSamples, const H: usize, const HW: usize, const G: 
     sample2: &S,
     sad: &mut [i32; 4],
 ) {
-    #[cold]
-    #[inline(never)]
-    fn fallback<S: RefSamples, const H: usize, const HW: usize, const G: usize>(
-        sample1: &S,
-        sample2: &S,
-        sad: &mut [i32; 4],
-    ) {
-        if let Some(token) = Avx2Token::try_new_enabled() {
-            sample_sad_four_16x_avx2::<S, H, HW, G>(sample1, sample2, sad, token);
-        } else {
-            sample_sad_four_16x_sse2::<S, H, HW, G>(sample1, sample2, sad, sse2_token());
-        }
-    }
     if let Some(token) = Avx2Token::try_fast_enabled() {
         sample_sad_four_16x_avx2::<S, H, HW, G>(sample1, sample2, sad, token);
-        return;
+    } else {
+        sample_sad_four_16x_sse2::<S, H, HW, G>(sample1, sample2, sad, sse2_token());
     }
-    fallback::<S, H, HW, G>(sample1, sample2, sad);
 }
 
 // ============================================================================
@@ -736,6 +723,7 @@ mod tests {
 
     #[test]
     fn test_sample_sad_four_parity() {
+        crate::simd::detect_cpu_features();
         let (p1, p2) = make_test_planes(64, 64);
         let c1 = PlaneCursor::new(&p1, 64 * 16 + 16, 64);
         let c2 = PlaneCursor::new(&p2, 64 * 16 + 16, 64);
@@ -865,6 +853,7 @@ mod tests {
 
     #[test]
     fn sample_sad_four_parity_over_anchors_and_distributions() {
+        crate::simd::detect_cpu_features();
         for (name, p1, p2) in input_pairs(64, 64) {
             for anchor in ANCHORS {
                 let c1 = PlaneCursor::new(&p1, anchor, 64);

@@ -2422,6 +2422,7 @@ mod tests {
 
     #[test]
     fn block_feature_of_frame_8x8_and_16x16_match_naive_reference() {
+        crate::simd::detect_cpu_features();
         for &(width, height, stride_extra) in &[(5, 4, 3), (8, 8, 0), (19, 13, 7), (64, 64, 16)] {
             // 8x8
             {

@@ -1100,6 +1100,7 @@ mod tests {
 
     #[test]
     fn test_write_block_residual_cavlc_empty_and_nonzero_blocks() {
+        crate::simd::detect_cpu_features();
         let mut buf = [0u8; 64];
         let mut bs = BsWriter::new();
 
@@ -1132,6 +1133,7 @@ mod tests {
 
     #[test]
     fn test_write_block_residual_cavlc_vlc_overflow_leaves_writer_unchanged() {
+        crate::simd::detect_cpu_features();
         let mut buf = [0u8; 64];
         let mut bs = BsWriter::new();
         bs.write_bits(&mut buf, 5, 0b10101);
