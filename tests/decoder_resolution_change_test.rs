@@ -91,3 +91,73 @@ pub(crate) fn resolution_change_stream_matches_the_reference_and_does_not_abort(
         );
     }
 }
+
+/// End-to-end regression test: transitioning from a multi-ref B-frame stream (`ref=5`,
+/// `bframes=3`, 176x144) to a smaller resolution and smaller DPB (`narrow_16x16.264`,
+/// 16x16) destroys and rebuilds the picture pool via `DestroyPicBuff` + `CreatePicBuff`.
+/// Switching at the new SPS/IDR must not leave stale handles that panic in `PoolRest::get`
+/// and must match a fresh decoder bit-for-bit. (Individual pool-resize and `SliceRefTable`
+/// guards are unit-tested in `decoder::pic_queue` and `decoder::manage_dec_ref`.)
+#[test]
+#[cfg_attr(not(has_test_data), ignore = "test input files not found")]
+pub(crate) fn bframe_to_smaller_resolution_decodes_cleanly_without_stale_refs() {
+    let bframe_stream = common::read_stream("high_partitions_all_176x144.264");
+    let small_res_stream = common::read_stream("narrow_16x16.264");
+
+    let decode_stream = |chunks: &[&[u8]]| -> (i32, Vec<(i32, i32, String)>) {
+        let mut decoder = Decoder::new();
+        let mut param = SDecodingParam::default();
+        param.uiTargetDqLayer = u8::MAX;
+        param.eEcActiveIdc = ERROR_CON_IDC::ERROR_CON_DISABLE;
+        param.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_DEFAULT;
+        assert_eq!(decoder.initialize(&param), CM_RESULT_SUCCESS);
+
+        let mut state_union = 0i32;
+        let mut frames = Vec::new();
+        for data in chunks {
+            for unit in split_annexb_units(data) {
+                let mut buf_info = SBufferInfo::default();
+                let ret = decoder.decode(Some(unit), &mut buf_info);
+                state_union |= ret.0;
+                if buf_info.iBufferStatus == 1 {
+                    frames.push(hash_frame(&decoder, &buf_info));
+                }
+            }
+        }
+        decoder.set_end_of_stream(true);
+        let mut buf_info = SBufferInfo::default();
+        let ret = decoder.decode(None, &mut buf_info);
+        state_union |= ret.0;
+        if buf_info.iBufferStatus == 1 {
+            frames.push(hash_frame(&decoder, &buf_info));
+        }
+        while decoder.frames_remaining() > 0 {
+            let mut flush_info = SBufferInfo::default();
+            let ret = decoder.flush(&mut flush_info);
+            state_union |= ret.0;
+            if flush_info.iBufferStatus == 1 {
+                frames.push(hash_frame(&decoder, &flush_info));
+            }
+        }
+        decoder.uninitialize();
+        (state_union, frames)
+    };
+
+    let (ref_state, ref_small_frames) = decode_stream(&[&small_res_stream]);
+    assert_eq!(ref_state, 0, "standalone 16x16 stream must decode cleanly");
+    assert!(!ref_small_frames.is_empty());
+
+    let (state, combined_frames) = decode_stream(&[&bframe_stream, &small_res_stream]);
+    assert_eq!(
+        state, 0,
+        "B-frame -> smaller-resolution rebuild must decode with dsErrorFree"
+    );
+    let post_switch: Vec<_> = combined_frames
+        .into_iter()
+        .filter(|(w, h, _)| *w == 16 && *h == 16)
+        .collect();
+    assert_eq!(
+        post_switch, ref_small_frames,
+        "16x16 frames after resolution switch must match decoding in a fresh decoder"
+    );
+}

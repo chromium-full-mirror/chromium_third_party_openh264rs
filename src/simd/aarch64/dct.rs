@@ -2,15 +2,17 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE_CHROMIUM file.
 
-//! Forward 4x4 DCT and the inverse DCT with prediction add — `WelsDctT4_AArch64_neon`,
-//! `WelsDctFourT4_AArch64_neon`, `WelsIDctT4Rec_AArch64_neon`,
-//! `WelsIDctFourT4Rec_AArch64_neon` and `WelsIDctRecI16x16Dc_AArch64_neon` in
-//! `codec/encoder/core/arm64/reconstruct_aarch64_neon.S`, and
-//! `IdctResAddPred_AArch64_neon` in `codec/decoder/core/arm64/block_add_aarch64_neon.S`.
+//! Forward 4x4 DCT and inverse 4x4 / 8x8 DCT with prediction add —
+//! `WelsDctT4_AArch64_neon`, `WelsDctFourT4_AArch64_neon`, `WelsIDctT4Rec_AArch64_neon`,
+//! `WelsIDctFourT4Rec_AArch64_neon`, and `WelsIDctRecI16x16Dc_AArch64_neon` in
+//! `codec/encoder/core/arm64/reconstruct_aarch64_neon.S`,
+//! `IdctResAddPred_AArch64_neon` in `codec/decoder/core/arm64/block_add_aarch64_neon.S`,
+//! plus paired 4x4 quadrant IDCT (`idct_four_res_add_pred`) and High Profile 8x8 IDCT
+//! (`idct_res_add_pred8x8`) with DC-only fast paths.
 //!
 //! # The IDCT's widths
 //!
-//! The inverse transform stores its row pass into `i16` and runs its column pass in
+//! The 4x4 inverse transform stores its row pass into `i16` and runs its column pass in
 //! `i32`: the narrowing wraps, the column pass does not, and both halves are
 //! observable on a full-range coefficient block. The two upstream arm64 kernels each
 //! keep only one of those halves, so the row pass here is the encoder asm's 16-bit
@@ -18,17 +20,21 @@
 //! `COL_TRANSFORM_1_STEP`, and `rshrn #6` narrows the rounded result — exact because
 //! `|32 + t1 ± t2| <= 114720` puts every residual inside `[-1792, 1792]`.
 //!
+//! The 8x8 inverse transform (`idct_res_add_pred8x8`) matches the scalar reference's
+//! wrapping 16-bit butterfly using `vsraq_n_s16` (`ssra`) and in-register 8x8
+//! transposes (`vtrn1q`/`vtrn2q`), finishing with `vrshrq_n_s16::<6>` (`srshr #6`)
+//! which computes `(res + 32) >> 6` without overflowing `i16::MAX`.
+//!
 //! The forward DCT is `.8h` end to end with the same `uzp`/`trn` traffic; its values
 //! are bounded by `36 * 255` and cannot overflow. The DC reconstruction's `srshr #6`
 //! is `(dc + 32) >> 6`.
 //!
 //! # Entry points
 //!
-//! Every `idct_*` entry point below is one of two residual kernels — four columns
-//! from one block, or eight from two side by side (`ld4 {v.4h}` against `ld4 {v.8h}`
-//! in the asm) — under a different way of reaching the prediction and the
-//! destination: a plane cursor pair or one cursor in place. The arithmetic exists
-//! twice, once per width, and each wrapper is the load/add/`sqxtun`/store around it.
+//! Each 4x4 `idct_*` entry point uses one of two residual kernels — four columns from
+//! one block, or eight from two horizontally adjacent blocks — with `idct_res_add_pred`
+//! and `idct_four_res_add_pred` bypassing the butterfly on DC-only blocks (gated on
+//! `nzc <= 1` in the quadrant path to avoid horizontal checks on dense AC blocks).
 #![deny(unsafe_code)]
 
 use core::arch::aarch64::*;
@@ -305,12 +311,11 @@ fn round_pairs(
     )
 }
 
-/// The rounded residual of one 4x4 block: `([row0 | row1], [row2 | row3])`.
+/// The rounded residual of one 4x4 block from preloaded coefficient vectors:
+/// `([row0 | row1], [row2 | row3])`.
 #[inline]
 #[target_feature(enable = "neon")]
-fn residual4(dct: &[i16; 16]) -> (int16x8_t, int16x8_t) {
-    let d01 = ld8_i16(&dct[..8]);
-    let d23 = ld8_i16(&dct[8..]);
+fn residual4_vecs(d01: int16x8_t, d23: int16x8_t) -> (int16x8_t, int16x8_t) {
     let (c0, c1, c2, c3) = transpose4(
         vget_low_s16(d01),
         vget_high_s16(d01),
@@ -323,16 +328,18 @@ fn residual4(dct: &[i16; 16]) -> (int16x8_t, int16x8_t) {
     round_pairs(r0, r1, r2, r3)
 }
 
-/// The rounded residual of two horizontally adjacent blocks, row `j` as
-/// `[left row j | right row j]` — `ld4 {v.8h}` puts the left block's columns in
-/// the low lanes and the right block's in the high ones.
+/// The rounded residual of one 4x4 block: `([row0 | row1], [row2 | row3])`.
 #[inline]
 #[target_feature(enable = "neon")]
-fn residual8(dct: &[i16; 32]) -> [int16x8_t; 4] {
-    let q0 = ld8_i16(&dct[0..8]);
-    let q1 = ld8_i16(&dct[8..16]);
-    let q2 = ld8_i16(&dct[16..24]);
-    let q3 = ld8_i16(&dct[24..32]);
+fn residual4(dct: &[i16; 16]) -> (int16x8_t, int16x8_t) {
+    residual4_vecs(ld8_i16(&dct[..8]), ld8_i16(&dct[8..]))
+}
+
+/// The rounded residual of two horizontally adjacent blocks from preloaded vectors,
+/// row `j` as `[left row j | right row j]`.
+#[inline]
+#[target_feature(enable = "neon")]
+fn residual8_vecs(q0: int16x8_t, q1: int16x8_t, q2: int16x8_t, q3: int16x8_t) -> [int16x8_t; 4] {
     let u0 = vuzp1q_s16(q0, q1);
     let u1 = vuzp2q_s16(q0, q1);
     let u2 = vuzp1q_s16(q2, q3);
@@ -363,6 +370,20 @@ fn residual8(dct: &[i16; 32]) -> [int16x8_t; 4] {
     ]
 }
 
+/// The rounded residual of two horizontally adjacent blocks, row `j` as
+/// `[left row j | right row j]` — `ld4 {v.8h}` puts the left block's columns in
+/// the low lanes and the right block's in the high ones.
+#[inline]
+#[target_feature(enable = "neon")]
+fn residual8(dct: &[i16; 32]) -> [int16x8_t; 4] {
+    residual8_vecs(
+        ld8_i16(&dct[0..8]),
+        ld8_i16(&dct[8..16]),
+        ld8_i16(&dct[16..24]),
+        ld8_i16(&dct[24..32]),
+    )
+}
+
 /// `uxtl`, `add`, `sqxtun`: eight prediction bytes plus eight residuals, saturated.
 #[inline]
 #[target_feature(enable = "neon")]
@@ -381,18 +402,114 @@ fn pair4(a: &[u8], b: &[u8]) -> uint8x8_t {
 }
 
 simd_entry! {
-    /// `IdctResAddPred_AArch64_neon`: in place on `pred`, rows read before they are written.
+    /// `IdctResAddPred_AArch64_neon`: in place on `pred`, with a DC-only fast path
+    /// over a single 4x4 span.
     #[target_feature(enable = "neon")]
     fn idct_res_add_pred_neon(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 16], _token: NeonToken) {
-        let (r01, r23) = residual4(rs);
-        let p01 = pair4(pred.row(0, 0, 4), pred.row(1, 0, 4));
-        let p23 = pair4(pred.row(2, 0, 4), pred.row(3, 0, 4));
+        let d01 = ld8_i16(&rs[..8]);
+        let d23 = ld8_i16(&rs[8..]);
+        let ac = vorrq_s16(vsetq_lane_s16::<0>(0, d01), d23);
+        let (r01, r23) = if vmaxvq_u32(vreinterpretq_u32_s16(ac)) == 0 {
+            let dc = vdupq_n_s16(((rs[0] as i32 + 32) >> 6) as i16);
+            (dc, dc)
+        } else {
+            residual4_vecs(d01, d23)
+        };
+        let mut s = pred.span_mut::<4, 4>(0, 0);
+        let p01 = pair4_arr(*s.row_mut::<4>(0, 0), *s.row_mut::<4>(1, 0));
+        let p23 = pair4_arr(*s.row_mut::<4>(2, 0), *s.row_mut::<4>(3, 0));
         let o01 = to8(add_clip8(p01, r01));
         let o23 = to8(add_clip8(p23, r23));
-        pred.row_mut(0, 0, 4).copy_from_slice(&o01[..4]);
-        pred.row_mut(1, 0, 4).copy_from_slice(&o01[4..]);
-        pred.row_mut(2, 0, 4).copy_from_slice(&o23[..4]);
-        pred.row_mut(3, 0, 4).copy_from_slice(&o23[4..]);
+        s.row_mut::<4>(0, 0).copy_from_slice(&o01[..4]);
+        s.row_mut::<4>(1, 0).copy_from_slice(&o01[4..]);
+        s.row_mut::<4>(2, 0).copy_from_slice(&o23[..4]);
+        s.row_mut::<4>(3, 0).copy_from_slice(&o23[4..]);
+    }
+
+    /// Four 4x4 sub-blocks of an 8x8 quadrant, using paired 8-wide NEON IDCT and
+    /// DC-only fast paths over a single 8x8 span.
+    #[target_feature(enable = "neon")]
+    fn idct_four_res_add_pred_neon(
+        pred: &mut PlaneCursorMut<'_>,
+        rs: &[i16; 64],
+        nzc: &[i8; 6],
+        _token: NeonToken,
+    ) {
+        let a0 = nzc[0] != 0 || rs[0] != 0;
+        let a1 = nzc[1] != 0 || rs[16] != 0;
+        let a2 = nzc[4] != 0 || rs[32] != 0;
+        let a3 = nzc[5] != 0 || rs[48] != 0;
+        if !(a0 || a1 || a2 || a3) {
+            return;
+        }
+        let mut s = pred.span_mut::<8, 8>(0, 0);
+
+        macro_rules! do_pair {
+            ($al:expr, $ar:expr, $nl:expr, $nr:expr, $base:expr, $y0:expr) => {{
+                if $al || $ar {
+                    let mut w = s.window_mut::<8>($y0, 4);
+                    if $al && $ar {
+                        let l01 = ld8_i16(&rs[$base..$base + 8]);
+                        let l23 = ld8_i16(&rs[$base + 8..$base + 16]);
+                        let r01 = ld8_i16(&rs[$base + 16..$base + 24]);
+                        let r23 = ld8_i16(&rs[$base + 24..$base + 32]);
+                        let dc_only = nzc[$nl] <= 1 && nzc[$nr] <= 1 && {
+                            let ac = vorrq_s16(
+                                vorrq_s16(vsetq_lane_s16::<0>(0, l01), l23),
+                                vorrq_s16(vsetq_lane_s16::<0>(0, r01), r23),
+                            );
+                            vmaxvq_u32(vreinterpretq_u32_s16(ac)) == 0
+                        };
+                        if dc_only {
+                            let dl = ((rs[$base] as i32 + 32) >> 6) as i16;
+                            let dr = ((rs[$base + 16] as i32 + 32) >> 6) as i16;
+                            let dc = vcombine_s16(vdup_n_s16(dl), vdup_n_s16(dr));
+                            for j in 0..4usize {
+                                let row = w.row_mut::<8>(j, 0);
+                                let out = add_clip8(ld8(row), dc);
+                                st8(row, out);
+                            }
+                        } else {
+                            let rows = residual8_vecs(l01, l23, r01, r23);
+                            for (j, res) in rows.into_iter().enumerate() {
+                                let row = w.row_mut::<8>(j, 0);
+                                let out = add_clip8(ld8(row), res);
+                                st8(row, out);
+                            }
+                        }
+                    } else {
+                        let (off, col, n) = if $al {
+                            ($base, 0usize, $nl)
+                        } else {
+                            ($base + 16, 4usize, $nr)
+                        };
+                        let d01 = ld8_i16(&rs[off..off + 8]);
+                        let d23 = ld8_i16(&rs[off + 8..off + 16]);
+                        let dc_only = nzc[n] <= 1 && {
+                            let ac = vorrq_s16(vsetq_lane_s16::<0>(0, d01), d23);
+                            vmaxvq_u32(vreinterpretq_u32_s16(ac)) == 0
+                        };
+                        let (r01, r23) = if dc_only {
+                            let dc = vdupq_n_s16(((rs[off] as i32 + 32) >> 6) as i16);
+                            (dc, dc)
+                        } else {
+                            residual4_vecs(d01, d23)
+                        };
+                        let p01 = pair4_arr(*w.row_mut::<4>(0, col), *w.row_mut::<4>(1, col));
+                        let p23 = pair4_arr(*w.row_mut::<4>(2, col), *w.row_mut::<4>(3, col));
+                        let o01 = to8(add_clip8(p01, r01));
+                        let o23 = to8(add_clip8(p23, r23));
+                        w.row_mut::<4>(0, col).copy_from_slice(&o01[..4]);
+                        w.row_mut::<4>(1, col).copy_from_slice(&o01[4..]);
+                        w.row_mut::<4>(2, col).copy_from_slice(&o23[..4]);
+                        w.row_mut::<4>(3, col).copy_from_slice(&o23[4..]);
+                    }
+                }
+            }};
+        }
+
+        do_pair!(a0, a1, 0, 1, 0, 0);
+        do_pair!(a2, a3, 4, 5, 32, 4);
     }
 
     /// `WelsIDctT4Rec_AArch64_neon`: prediction from one cursor, reconstruction to another.
@@ -432,6 +549,133 @@ simd_entry! {
             }
         }
     }
+
+    /// 8x8 inverse integer DCT (High Profile / FRExt) of `rs`, added to `pred` and
+    /// saturated to `[0, 255]` in place, with a DC-only fast path.
+    #[target_feature(enable = "neon")]
+    fn idct_res_add_pred8x8_neon(
+        pred: &mut PlaneCursorMut<'_>,
+        rs: &[i16; 64],
+        _token: NeonToken,
+    ) {
+        let r = [
+            ld8_i16(&rs[0..8]),
+            ld8_i16(&rs[8..16]),
+            ld8_i16(&rs[16..24]),
+            ld8_i16(&rs[24..32]),
+            ld8_i16(&rs[32..40]),
+            ld8_i16(&rs[40..48]),
+            ld8_i16(&rs[48..56]),
+            ld8_i16(&rs[56..64]),
+        ];
+        let r0_ac = vsetq_lane_s16::<0>(0, r[0]);
+        let ac = vorrq_s16(
+            vorrq_s16(vorrq_s16(r0_ac, r[1]), vorrq_s16(r[2], r[3])),
+            vorrq_s16(vorrq_s16(r[4], r[5]), vorrq_s16(r[6], r[7])),
+        );
+        let mut s = pred.span_mut::<8, 8>(0, 0);
+        if vmaxvq_u32(vreinterpretq_u32_s16(ac)) == 0 {
+            let dc = vdupq_n_s16(((rs[0] as i32 + 32) >> 6) as i16);
+            for y in 0..8usize {
+                let row = s.row_mut::<8>(y, 0);
+                let out = add_clip8(ld8(row), dc);
+                st8(row, out);
+            }
+            return;
+        }
+
+        // Horizontal pass: transpose rows to columns and run 1D butterfly across lanes.
+        let h = idct8_1d(transpose8x8_s16(r));
+        // Vertical pass: transpose back to row order and run 1D butterfly down columns.
+        let out = idct8_1d(transpose8x8_s16(h));
+
+        // `vrshrq_n_s16::<6>` (`srshr #6`) computes `(res + 32) >> 6` in exact
+        // intermediate precision for all `i16` values without overflowing at `i16::MAX`.
+        for (y, res) in out.into_iter().enumerate() {
+            let scaled = vrshrq_n_s16::<6>(res);
+            let row = s.row_mut::<8>(y, 0);
+            let dst = add_clip8(ld8(row), scaled);
+            st8(row, dst);
+        }
+    }
+}
+
+/// In-register transpose of an 8x8 matrix of 16-bit integers.
+#[inline]
+#[target_feature(enable = "neon")]
+fn transpose8x8_s16(r: [int16x8_t; 8]) -> [int16x8_t; 8] {
+    let t0 = vreinterpretq_s32_s16(vtrn1q_s16(r[0], r[1]));
+    let t1 = vreinterpretq_s32_s16(vtrn2q_s16(r[0], r[1]));
+    let t2 = vreinterpretq_s32_s16(vtrn1q_s16(r[2], r[3]));
+    let t3 = vreinterpretq_s32_s16(vtrn2q_s16(r[2], r[3]));
+    let t4 = vreinterpretq_s32_s16(vtrn1q_s16(r[4], r[5]));
+    let t5 = vreinterpretq_s32_s16(vtrn2q_s16(r[4], r[5]));
+    let t6 = vreinterpretq_s32_s16(vtrn1q_s16(r[6], r[7]));
+    let t7 = vreinterpretq_s32_s16(vtrn2q_s16(r[6], r[7]));
+
+    let u0 = vreinterpretq_s64_s32(vtrn1q_s32(t0, t2));
+    let u2 = vreinterpretq_s64_s32(vtrn2q_s32(t0, t2));
+    let u1 = vreinterpretq_s64_s32(vtrn1q_s32(t1, t3));
+    let u3 = vreinterpretq_s64_s32(vtrn2q_s32(t1, t3));
+    let u4 = vreinterpretq_s64_s32(vtrn1q_s32(t4, t6));
+    let u6 = vreinterpretq_s64_s32(vtrn2q_s32(t4, t6));
+    let u5 = vreinterpretq_s64_s32(vtrn1q_s32(t5, t7));
+    let u7 = vreinterpretq_s64_s32(vtrn2q_s32(t5, t7));
+
+    [
+        vreinterpretq_s16_s64(vtrn1q_s64(u0, u4)),
+        vreinterpretq_s16_s64(vtrn1q_s64(u1, u5)),
+        vreinterpretq_s16_s64(vtrn1q_s64(u2, u6)),
+        vreinterpretq_s16_s64(vtrn1q_s64(u3, u7)),
+        vreinterpretq_s16_s64(vtrn2q_s64(u0, u4)),
+        vreinterpretq_s16_s64(vtrn2q_s64(u1, u5)),
+        vreinterpretq_s16_s64(vtrn2q_s64(u2, u6)),
+        vreinterpretq_s16_s64(vtrn2q_s64(u3, u7)),
+    ]
+}
+
+/// 1D 8-point H.264 High-Profile IDCT butterfly over 8 parallel 16-bit lanes.
+///
+/// Every intermediate matches the scalar `as i16` wrapping semantics identically.
+#[inline]
+#[target_feature(enable = "neon")]
+fn idct8_1d(p: [int16x8_t; 8]) -> [int16x8_t; 8] {
+    let a0 = vaddq_s16(p[0], p[4]);
+    let a1 = vsubq_s16(p[0], p[4]);
+    let a2 = vsubq_s16(p[6], vshrq_n_s16::<1>(p[2]));
+    let a3 = vsraq_n_s16::<1>(p[2], p[6]);
+
+    let b0 = vaddq_s16(a0, a3);
+    let b2 = vsubq_s16(a1, a2);
+    let b4 = vaddq_s16(a1, a2);
+    let b6 = vsubq_s16(a0, a3);
+
+    let o0 = vsubq_s16(
+        vsubq_s16(vsubq_s16(p[5], p[3]), p[7]),
+        vshrq_n_s16::<1>(p[7]),
+    );
+    let o1 = vsubq_s16(
+        vsubq_s16(vaddq_s16(p[1], p[7]), p[3]),
+        vshrq_n_s16::<1>(p[3]),
+    );
+    let o2 = vsraq_n_s16::<1>(vaddq_s16(vsubq_s16(p[7], p[1]), p[5]), p[5]);
+    let o3 = vsraq_n_s16::<1>(vaddq_s16(vaddq_s16(p[3], p[5]), p[1]), p[1]);
+
+    let b1 = vsraq_n_s16::<2>(o0, o3);
+    let b3 = vsraq_n_s16::<2>(o1, o2);
+    let b5 = vsubq_s16(o2, vshrq_n_s16::<2>(o1));
+    let b7 = vsubq_s16(o3, vshrq_n_s16::<2>(o0));
+
+    [
+        vaddq_s16(b0, b7),
+        vsubq_s16(b2, b5),
+        vaddq_s16(b4, b3),
+        vaddq_s16(b6, b1),
+        vsubq_s16(b6, b1),
+        vsubq_s16(b4, b3),
+        vaddq_s16(b2, b5),
+        vsubq_s16(b0, b7),
+    ]
 }
 
 /// `WelsIDctRecI16x16Dc_AArch64_neon`'s per-row body: `uxtl`/`uxtl2` the prediction,
@@ -499,6 +743,20 @@ simd_entry! {
 #[inline]
 pub fn idct_res_add_pred(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 16]) {
     idct_res_add_pred_neon(pred, rs, neon_token())
+}
+
+/// 8x8 inverse integer DCT (High Profile / FRExt) of `rs`, added to `pred` and
+/// saturated to `[0, 255]` in place using NEON.
+#[inline(always)]
+pub fn idct_res_add_pred8x8(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64]) {
+    idct_res_add_pred8x8_neon(pred, rs, neon_token())
+}
+
+/// Four 4x4 sub-blocks of an 8x8 quadrant, using paired 8-wide NEON IDCT and DC-only
+/// fast paths over a single 8x8 span.
+#[inline(always)]
+pub fn idct_four_res_add_pred(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64], nzc: &[i8; 6]) {
+    idct_four_res_add_pred_neon(pred, rs, nzc, neon_token())
 }
 
 /// `WelsIDctT4Rec_AArch64_neon`, with the widths the header explains.
@@ -636,6 +894,25 @@ mod tests {
             idct_res_add_pred_c(&mut p_c.cursor_mut(0, 0), &rs);
             idct_res_add_pred(&mut p_simd.cursor_mut(0, 0), &rs);
             assert_eq!(p_simd.as_slice(), p_c.as_slice());
+        }
+        // DC-only fast path across rounding and extreme boundaries.
+        for dc in [0i16, 1, -1, 31, 32, -32, 64, -64, i16::MIN, i16::MAX] {
+            for y in 0..4isize {
+                for x in 0..4isize {
+                    let v = lcg(&mut seed);
+                    p_c.set(x, y, v);
+                    p_simd.set(x, y, v);
+                }
+            }
+            let mut rs = [0i16; 16];
+            rs[0] = dc;
+            idct_res_add_pred_c(&mut p_c.cursor_mut(0, 0), &rs);
+            idct_res_add_pred(&mut p_simd.cursor_mut(0, 0), &rs);
+            assert_eq!(
+                p_simd.as_slice(),
+                p_c.as_slice(),
+                "4x4 DC-only mismatch for dc={dc}"
+            );
         }
     }
 
@@ -785,6 +1062,170 @@ mod tests {
             }
             idct_four_t4_rec(&mut pb.cursor_mut(6, 9), &pp.cursor(0, 0), &dct);
             assert_eq!(pa.as_slice(), pb.as_slice());
+        }
+    }
+
+    #[test]
+    fn test_idct_res_add_pred8x8_parity() {
+        use crate::decoder::decode_mb_aux::idct_res_add_pred8x8_c;
+
+        let mut seed = 0xCAFE_BABE_1234_5678u64;
+        for _ in 0..200 {
+            let (mut pa, mut pb) = twin_planes(&mut seed);
+            let rs: [i16; 64] = coeffs(&mut seed);
+            idct_res_add_pred8x8_c(&mut pa.cursor_mut(4, 5), &rs);
+            idct_res_add_pred8x8(&mut pb.cursor_mut(4, 5), &rs);
+            assert_eq!(pa.as_slice(), pb.as_slice());
+        }
+
+        for dc in [
+            0i16,
+            1,
+            -1,
+            31,
+            32,
+            -32,
+            64,
+            -64,
+            32735,
+            32736,
+            i16::MAX,
+            i16::MIN,
+        ] {
+            let (mut pa, mut pb) = twin_planes(&mut seed);
+            let mut rs = [0i16; 64];
+            rs[0] = dc;
+            idct_res_add_pred8x8_c(&mut pa.cursor_mut(4, 5), &rs);
+            idct_res_add_pred8x8(&mut pb.cursor_mut(4, 5), &rs);
+            assert_eq!(
+                pa.as_slice(),
+                pb.as_slice(),
+                "8x8 DC-only mismatch for dc={dc}"
+            );
+        }
+
+        for rs in [
+            [i16::MIN; 64],
+            [i16::MAX; 64],
+            {
+                let mut r = [0i16; 64];
+                r[1] = 20000;
+                r[3] = 20000;
+                r[7] = 20000;
+                r
+            },
+            {
+                // Non-DC block hitting 2D vrshrq_n_s16::<6> near i16::MAX rounding.
+                let mut r = [0i16; 64];
+                r[0] = 32735;
+                r[1] = 1;
+                r
+            },
+            {
+                let mut r = [0i16; 64];
+                r[0] = -32736;
+                r[8] = -1;
+                r
+            },
+        ] {
+            let (mut pa, mut pb) = twin_planes(&mut seed);
+            idct_res_add_pred8x8_c(&mut pa.cursor_mut(4, 5), &rs);
+            idct_res_add_pred8x8(&mut pb.cursor_mut(4, 5), &rs);
+            assert_eq!(pa.as_slice(), pb.as_slice());
+        }
+    }
+
+    #[test]
+    fn test_idct_four_res_add_pred_parity() {
+        use crate::decoder::decode_mb_aux::idct_four_res_add_pred_c;
+
+        let mut seed = 0xDEAD_BEEF_F00D_1337u64;
+        let nz_idx = [0usize, 1, 4, 5];
+
+        for mask in 0u8..16 {
+            for mode in 0u8..7 {
+                let (mut pa, mut pb) = twin_planes(&mut seed);
+                let mut rs = [0i16; 64];
+                let mut nzc = [0i8; 6];
+                for k in 0..4usize {
+                    if (mask & (1 << k)) != 0 {
+                        let base = k << 4;
+                        match mode {
+                            0 => {
+                                // DC-only with nzc == 0 (I16x16 DC-only case)
+                                rs[base] = lcg_i16(&mut seed);
+                            }
+                            1 => {
+                                // DC-only with nzc == 1
+                                rs[base] = lcg_i16(&mut seed);
+                                nzc[nz_idx[k]] = 1;
+                            }
+                            2 => {
+                                // Dense AC
+                                for j in 0..16 {
+                                    rs[base + j] = lcg_i16(&mut seed);
+                                }
+                                nzc[nz_idx[k]] = 16;
+                            }
+                            3 => {
+                                // (DC, AC) horizontal pair
+                                if k % 2 == 0 {
+                                    rs[base] = lcg_i16(&mut seed);
+                                } else {
+                                    for j in 0..16 {
+                                        rs[base + j] = lcg_i16(&mut seed);
+                                    }
+                                    nzc[nz_idx[k]] = 8;
+                                }
+                            }
+                            4 => {
+                                // (AC, DC) horizontal pair
+                                if k % 2 == 1 {
+                                    rs[base] = lcg_i16(&mut seed);
+                                    nzc[nz_idx[k]] = 1;
+                                } else {
+                                    for j in 0..16 {
+                                        rs[base + j] = lcg_i16(&mut seed);
+                                    }
+                                    nzc[nz_idx[k]] = 8;
+                                }
+                            }
+                            5 => {
+                                // nzc == 1 with dc == 0 and nonzero AC (guards vmaxvq_u32 check)
+                                rs[base + 1 + (k * 3) % 15] = lcg_i16(&mut seed) | 1;
+                                nzc[nz_idx[k]] = 1;
+                            }
+                            _ => {
+                                // nzc > 1 with ac == 0 (takes full IDCT path cleanly)
+                                rs[base] = lcg_i16(&mut seed);
+                                nzc[nz_idx[k]] = 2;
+                            }
+                        }
+                    }
+                }
+                idct_four_res_add_pred_c(&mut pa.cursor_mut(5, 6), &rs, &nzc);
+                idct_four_res_add_pred(&mut pb.cursor_mut(5, 6), &rs, &nzc);
+                assert_eq!(
+                    pa.as_slice(),
+                    pb.as_slice(),
+                    "idct_four_res_add_pred mismatch for mask={mask:#x} mode={mode}"
+                );
+            }
+        }
+
+        // Tight / unaligned strides (8 and 13) for paired and single-block paths.
+        for stride in [8usize, 13usize] {
+            let mut a: Vec<u8> = (0..stride * 8).map(|_| lcg(&mut seed)).collect();
+            let mut b = a.clone();
+            let mut rs = [0i16; 64];
+            for v in rs.iter_mut() {
+                *v = lcg_i16(&mut seed);
+            }
+            let nzc = [16i8, 1, 0, 0, 1, 16];
+            rs[17..32].fill(0);
+            idct_four_res_add_pred_c(&mut PlaneCursorMut::new(&mut a, 0, stride), &rs, &nzc);
+            idct_four_res_add_pred(&mut PlaneCursorMut::new(&mut b, 0, stride), &rs, &nzc);
+            assert_eq!(a, b, "idct_four_res_add_pred mismatch at stride={stride}");
         }
     }
 }

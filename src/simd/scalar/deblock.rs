@@ -96,3 +96,31 @@ pub fn bs_calc(
 ) {
     crate::encoder::deblocking::bs_calc_scalar(cur_nzc, cur_mv, left, top, inside, bs)
 }
+
+#[inline(always)]
+fn mv_ge4_one(a: [i16; 2], b: [i16; 2]) -> u32 {
+    let dx = (a[0] as i32 - b[0] as i32).wrapping_add(3) as u32;
+    let dy = (a[1] as i32 - b[1] as i32).wrapping_add(3) as u32;
+    ((dx > 6) | (dy > 6)) as u32
+}
+
+/// For four `[dx, dy]` MV pairs, returns a packed `u32` whose byte `k` is `1` iff
+/// `|a[k][0] - b[k][0]| >= 4 || |a[k][1] - b[k][1]| >= 4`, else `0`.
+#[inline(always)]
+pub fn mv_diff_ge4_x4(a: &[[i16; 2]; 4], b: &[[i16; 2]; 4]) -> u32 {
+    mv_ge4_one(a[0], b[0])
+        | (mv_ge4_one(a[1], b[1]) << 8)
+        | (mv_ge4_one(a[2], b[2]) << 16)
+        | (mv_ge4_one(a[3], b[3]) << 24)
+}
+
+/// Logical OR of `mv_diff_ge4_x4(a0, b0)` and `mv_diff_ge4_x4(a1, b1)`.
+#[inline(always)]
+pub fn mv_diff_ge4_pair_x4(
+    a0: &[[i16; 2]; 4],
+    b0: &[[i16; 2]; 4],
+    a1: &[[i16; 2]; 4],
+    b1: &[[i16; 2]; 4],
+) -> u32 {
+    mv_diff_ge4_x4(a0, b0) | mv_diff_ge4_x4(a1, b1)
+}

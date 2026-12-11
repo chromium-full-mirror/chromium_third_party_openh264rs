@@ -461,6 +461,88 @@ pub fn pixel_avg<A: RefSamples, B: RefSamples>(
     kernels::mc::pixel_avg(dst, a, b, width, height)
 }
 
+/// Scalar in-place rounded pixel average: `dst[y][x] = (dst[y][x] + src[y][x] + 1) >> 1`.
+#[allow(dead_code)]
+#[inline(always)]
+pub fn pixel_avg_in_place_c<const W: usize, const H: usize, S: RefSamples + Copy>(
+    dst: &mut PlaneCursorMut<'_>,
+    src: &S,
+) {
+    let s = src.span::<W, H>(0, 0);
+    let mut d = dst.span_mut::<W, H>(0, 0);
+    for y in 0..H {
+        let out = d.row_mut::<W>(y, 0);
+        let t = s.row::<W>(y, 0);
+        for i in 0..W {
+            out[i] = ((out[i] as u16 + t[i] as u16 + 1) >> 1) as u8;
+        }
+    }
+}
+
+/// Scalar in-place weighted prediction:
+/// `dst[y][x] = clip_u8(((dst[y][x] * w + round) >> log2_denom) + offset)`.
+#[allow(dead_code)]
+#[inline(always)]
+pub fn weight_in_place_c<const W: usize, const H: usize>(
+    dst: &mut PlaneCursorMut<'_>,
+    log2_denom: i32,
+    w: i32,
+    offset: i32,
+) {
+    if log2_denom >= 0 && w == (1 << log2_denom) && offset == 0 {
+        return;
+    }
+    let mut d = dst.span_mut::<W, H>(0, 0);
+    if log2_denom >= 1 {
+        let round = 1i32 << (log2_denom - 1);
+        for y in 0..H {
+            let out = d.row_mut::<W>(y, 0);
+            for p in out.iter_mut() {
+                let v = (((*p as i32) * w + round) >> log2_denom) + offset;
+                *p = v.clamp(0, 255) as u8;
+            }
+        }
+    } else {
+        for y in 0..H {
+            let out = d.row_mut::<W>(y, 0);
+            for p in out.iter_mut() {
+                let v = (*p as i32) * w + offset;
+                *p = v.clamp(0, 255) as u8;
+            }
+        }
+    }
+}
+
+/// Scalar in-place weighted bi-prediction:
+/// `dst[y][x] = clip_u8(((dst[y][x] * w0 + src[y][x] * w1 + (1 << log2_denom)) >> (log2_denom + 1)) + offset)`.
+#[allow(dead_code)]
+#[inline(always)]
+pub fn bi_weight_in_place_c<const W: usize, const H: usize>(
+    dst: &mut PlaneCursorMut<'_>,
+    src: &PlaneCursor<'_>,
+    log2_denom: i32,
+    w0: i32,
+    w1: i32,
+    offset: i32,
+) {
+    let one = 1i32 << log2_denom;
+    if w0 == one && w1 == one && offset == 0 {
+        pixel_avg_in_place_c::<W, H, _>(dst, src);
+        return;
+    }
+    let shift = log2_denom + 1;
+    let s = src.span::<W, H>(0, 0);
+    let mut d = dst.span_mut::<W, H>(0, 0);
+    for y in 0..H {
+        let out = d.row_mut::<W>(y, 0);
+        let t = s.row::<W>(y, 0);
+        for i in 0..W {
+            let v = ((out[i] as i32 * w0 + t[i] as i32 * w1 + one) >> shift) + offset;
+            out[i] = v.clamp(0, 255) as u8;
+        }
+    }
+}
+
 /// C++: `McHorVer20_c` — the horizontal half-pel filter, `(2, 0)` in quarter-pel.
 ///
 /// Reads `x` in `-2 .. width + 3`, `y` in `0 .. height`.
@@ -1363,6 +1445,50 @@ fn mc_hor_ver33_with<
     );
 }
 
+/// Fractional `(mv_x & 3, mv_y & 3) != (0, 0)` switch of [`luma_shaped`], packed into a
+/// single 4-bit index `((mv_y & 3) << 2) | (mv_x & 3)` so LLVM lowers it to one flat
+/// jump table.
+#[inline(always)]
+pub(crate) fn luma_shaped_frac<
+    L: McLeaves,
+    S: RefSamples + Copy,
+    const W: usize,
+    const SW: usize,
+    const H: usize,
+    const SH: usize,
+>(
+    leaves: L,
+    src: &S,
+    dst: &mut PlaneCursorMut<'_>,
+    mv_x: i16,
+    mv_y: i16,
+) {
+    let idx = (((mv_y & 0x03) as u8) << 2) | ((mv_x & 0x03) as u8);
+    match idx {
+        // The four `_AVERAGE_WITH_` positions, fused where the set has them.
+        1 if L::FUSED_QPEL => leaves.hor::<_, W, SW, H, 2>(src, dst),
+        1 => mc_hor_ver10_with::<L, S, W, SW, H, SH>(leaves, src, dst),
+        2 => leaves.hor::<_, W, SW, H, 0>(src, dst),
+        3 if L::FUSED_QPEL => leaves.hor::<_, W, SW, H, 3>(src, dst),
+        3 => mc_hor_ver30_with::<L, S, W, SW, H, SH>(leaves, src, dst),
+        4 if L::FUSED_QPEL => leaves.ver::<_, W, H, SH, 2>(src, dst),
+        4 => mc_hor_ver01_with::<L, S, W, SW, H, SH>(leaves, src, dst),
+        5 => leaves.diag_qpel::<S, W, SW, H, SH, 0, 0>(src, dst),
+        6 => leaves.cen_qpel::<S, W, SW, H, SH, 2>(src, dst),
+        7 => leaves.diag_qpel::<S, W, SW, H, SH, 1, 0>(src, dst),
+        8 => leaves.ver::<_, W, H, SH, 0>(src, dst),
+        9 => leaves.cen_qpel::<S, W, SW, H, SH, 1>(src, dst),
+        10 => leaves.cen::<_, W, SW, H, SH>(src, dst),
+        11 => leaves.cen_qpel::<S, W, SW, H, SH, 3>(src, dst),
+        12 if L::FUSED_QPEL => leaves.ver::<_, W, H, SH, 3>(src, dst),
+        12 => mc_hor_ver03_with::<L, S, W, SW, H, SH>(leaves, src, dst),
+        13 => leaves.diag_qpel::<S, W, SW, H, SH, 0, 1>(src, dst),
+        14 => leaves.cen_qpel::<S, W, SW, H, SH, 4>(src, dst),
+        15 => leaves.diag_qpel::<S, W, SW, H, SH, 1, 1>(src, dst),
+        _ => {}
+    }
+}
+
 /// `McLuma_c`'s `switch` on `(mv_x & 3, mv_y & 3)` at a shape fixed by the caller.
 #[inline(always)]
 fn luma_shaped<
@@ -1379,29 +1505,11 @@ fn luma_shaped<
     mv_x: i16,
     mv_y: i16,
 ) {
-    match ((mv_x & 0x03) as u8, (mv_y & 0x03) as u8) {
-        (0, 0) => copy_block::<W, H, S>(src, dst),
-        // The four `_AVERAGE_WITH_` positions, fused where the set has them.
-        (0, 1) if L::FUSED_QPEL => leaves.ver::<_, W, H, SH, 2>(src, dst),
-        (0, 3) if L::FUSED_QPEL => leaves.ver::<_, W, H, SH, 3>(src, dst),
-        (1, 0) if L::FUSED_QPEL => leaves.hor::<_, W, SW, H, 2>(src, dst),
-        (3, 0) if L::FUSED_QPEL => leaves.hor::<_, W, SW, H, 3>(src, dst),
-        (0, 1) => mc_hor_ver01_with::<L, S, W, SW, H, SH>(leaves, src, dst),
-        (0, 2) => leaves.ver::<_, W, H, SH, 0>(src, dst),
-        (0, 3) => mc_hor_ver03_with::<L, S, W, SW, H, SH>(leaves, src, dst),
-        (1, 0) => mc_hor_ver10_with::<L, S, W, SW, H, SH>(leaves, src, dst),
-        (1, 1) => leaves.diag_qpel::<S, W, SW, H, SH, 0, 0>(src, dst),
-        (1, 2) => leaves.cen_qpel::<S, W, SW, H, SH, 1>(src, dst),
-        (1, 3) => leaves.diag_qpel::<S, W, SW, H, SH, 0, 1>(src, dst),
-        (2, 0) => leaves.hor::<_, W, SW, H, 0>(src, dst),
-        (2, 1) => leaves.cen_qpel::<S, W, SW, H, SH, 2>(src, dst),
-        (2, 2) => leaves.cen::<_, W, SW, H, SH>(src, dst),
-        (2, 3) => leaves.cen_qpel::<S, W, SW, H, SH, 4>(src, dst),
-        (3, 0) => mc_hor_ver30_with::<L, S, W, SW, H, SH>(leaves, src, dst),
-        (3, 1) => leaves.diag_qpel::<S, W, SW, H, SH, 1, 0>(src, dst),
-        (3, 2) => leaves.cen_qpel::<S, W, SW, H, SH, 3>(src, dst),
-        _ => leaves.diag_qpel::<S, W, SW, H, SH, 1, 1>(src, dst),
+    if ((mv_x | mv_y) & 0x03) == 0 {
+        copy_block::<W, H, S>(src, dst);
+        return;
     }
+    luma_shaped_frac::<L, S, W, SW, H, SH>(leaves, src, dst, mv_x, mv_y);
 }
 
 /// The run-time-shape twin of [`luma_shaped`] — the same sixteen arms over the cold
@@ -1584,6 +1692,61 @@ pub fn mc_chroma_c<S: RefSamples + Copy>(
     } else {
         mc_chroma_with_frag_mv(src, dst, mv_x, mv_y, width, height);
     }
+}
+
+/// Scalar bilinear chroma interpolation, optionally fused with in-place rounded average into `dst`.
+#[allow(dead_code)]
+#[inline(always)]
+pub fn chroma_bilinear_c<const AVG_DST: bool, S: RefSamples + Copy>(
+    src: &S,
+    dst: &mut PlaneCursorMut<'_>,
+    w: &[u8; 4],
+    width: usize,
+    height: usize,
+) {
+    let (iA, iB, iC, iD) = (w[0] as i32, w[1] as i32, w[2] as i32, w[3] as i32);
+    for y in 0..height as isize {
+        let out = dst.row_mut(y, 0, width);
+        for (x, o) in out.iter_mut().enumerate() {
+            let x = x as isize;
+            let p = ((iA * (src.at(x, y) as i32)
+                + iB * (src.at(x + 1, y) as i32)
+                + iC * (src.at(x, y + 1) as i32)
+                + iD * (src.at(x + 1, y + 1) as i32)
+                + 32)
+                >> 6) as u8;
+            if AVG_DST {
+                *o = ((*o as u32 + p as u32 + 1) >> 1) as u8;
+            } else {
+                *o = p;
+            }
+        }
+    }
+}
+
+/// Scalar chroma MC fused with in-place rounded average into `dst`.
+#[allow(dead_code)]
+#[inline(always)]
+pub fn mc_chroma_avg_c<S: RefSamples + Copy>(
+    src: &S,
+    dst: &mut PlaneCursorMut<'_>,
+    mv_x: i16,
+    mv_y: i16,
+    width: usize,
+    height: usize,
+) {
+    let dx = (mv_x & 0x07) as usize;
+    let dy = (mv_y & 0x07) as usize;
+    if dx == 0 && dy == 0 {
+        for y in 0..height as isize {
+            let out = dst.row_mut(y, 0, width);
+            for (x, o) in out.iter_mut().enumerate() {
+                *o = ((*o as u32 + src.at(x as isize, y) as u32 + 1) >> 1) as u8;
+            }
+        }
+        return;
+    }
+    chroma_bilinear_c::<true, S>(src, dst, &g_kuiABCD[dy][dx], width, height);
 }
 
 #[inline(always)]
@@ -2092,6 +2255,58 @@ mod tests {
                     run!(mc_chroma, mx, my, w, h);
                 }
             }
+            macro_rules! run_luma_const {
+                ($W:literal, $H:literal) => {
+                    for qy in 0..4i16 {
+                        for qx in 0..4i16 {
+                            kernels::mc::mc_luma_const::<$W, $H, _>(
+                                &src,
+                                &mut PlaneCursorMut::new(&mut dst, dst_c, STRIDE),
+                                qx,
+                                qy,
+                            );
+                        }
+                    }
+                };
+            }
+            run_luma_const!(16, 16);
+            run_luma_const!(16, 8);
+            run_luma_const!(8, 16);
+            run_luma_const!(8, 8);
+            run_luma_const!(8, 4);
+            run_luma_const!(4, 8);
+            run_luma_const!(4, 4);
+
+            let mut dst_v = vec![0u8; STRIDE * ROWS];
+            macro_rules! run_chroma_uv {
+                ($W:literal, $H:literal) => {
+                    for (mx, my) in [(0i16, 0i16), (3, 5)] {
+                        kernels::mc::mc_chroma_uv::<$W, $H, _>(
+                            &src,
+                            &mut PlaneCursorMut::new(&mut dst, dst_c, STRIDE),
+                            &src,
+                            &mut PlaneCursorMut::new(&mut dst_v, dst_c, STRIDE),
+                            mx,
+                            my,
+                        );
+                        kernels::mc::mc_chroma_uv_avg::<$W, $H, _>(
+                            &src,
+                            &mut PlaneCursorMut::new(&mut dst, dst_c, STRIDE),
+                            &src,
+                            &mut PlaneCursorMut::new(&mut dst_v, dst_c, STRIDE),
+                            mx,
+                            my,
+                        );
+                    }
+                };
+            }
+            run_chroma_uv!(8, 8);
+            run_chroma_uv!(8, 4);
+            run_chroma_uv!(4, 8);
+            run_chroma_uv!(4, 4);
+            run_chroma_uv!(4, 2);
+            run_chroma_uv!(2, 4);
+            run_chroma_uv!(2, 2);
         });
         assert_eq!(
             fallbacks, 0,
@@ -2114,6 +2329,21 @@ mod tests {
         assert_eq!(
             odd, 1,
             "a shape outside the tables should reach the run-time fallback"
+        );
+        let odd_luma = runtime_shapes_during(|| {
+            let src = PlaneCursor::new(&base, src_c, STRIDE);
+            kernels::mc::mc_luma(
+                &src,
+                &mut PlaneCursorMut::new(&mut dst, dst_c, STRIDE),
+                1,
+                2,
+                5,
+                4,
+            );
+        });
+        assert_eq!(
+            odd_luma, 1,
+            "an off-table luma shape should reach the run-time fallback"
         );
     }
 

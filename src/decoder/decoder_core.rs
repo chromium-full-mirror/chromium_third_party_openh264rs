@@ -892,7 +892,9 @@ pub fn GetVclNalTemporalId(pCtx: &mut SWelsDecoderContext) {
 use crate::decoder::fmo::{FmoNextMb, FmoParamUpdate};
 
 use crate::common::cpu_core::WELS_CPU_SSE2;
-use crate::decoder::decode_mb_aux::{idct_four_res_add_pred, idct_res_add_pred8x8};
+use crate::decoder::decode_mb_aux::{
+    idct_four_res_add_pred_c, idct_res_add_pred_c, idct_res_add_pred8x8_c,
+};
 use crate::decoder::error_concealment::InitErrorCon;
 use crate::decoder::get_intra_predictor::{
     chroma_pred_dc, chroma_pred_dc_left, chroma_pred_dc_na, chroma_pred_dc_top, chroma_pred_h,
@@ -1820,12 +1822,14 @@ pub fn WelsInitDecoderFuncs(pCtx: &mut SWelsDecoderContext) {
         let cpu_flag = pCtx.uiCpuFlag;
 
         // 3. IDCT Inverse Transform
-        pCtx.pIdctResAddPredFunc = Some(crate::decoder::decode_mb_aux::idct_res_add_pred_c);
-        pCtx.pIdctResAddPredFunc8x8 = Some(idct_res_add_pred8x8);
-        pCtx.pIdctFourResAddPredFunc = Some(idct_four_res_add_pred);
+        pCtx.pIdctResAddPredFunc = Some(idct_res_add_pred_c);
+        pCtx.pIdctResAddPredFunc8x8 = Some(idct_res_add_pred8x8_c);
+        pCtx.pIdctFourResAddPredFunc = Some(idct_four_res_add_pred_c);
 
         if (cpu_flag & WELS_CPU_SSE2) != 0 {
             pCtx.pIdctResAddPredFunc = Some(kernels::dct::idct_res_add_pred);
+            pCtx.pIdctResAddPredFunc8x8 = Some(kernels::dct::idct_res_add_pred8x8);
+            pCtx.pIdctFourResAddPredFunc = Some(kernels::dct::idct_four_res_add_pred);
         }
 
         // 4. Intra Prediction

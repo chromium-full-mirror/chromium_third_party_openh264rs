@@ -1222,20 +1222,29 @@ pub fn WelsUpdateRefSyntax(pCtx: &mut sWelsEncCtx, _kiPOC: i32, kiFrameType: i32
         let kSyn =
             {
                 let kpRefList = pCtx.ref_list(uiDidSh);
+                let num_ref0 = pCtx.iNumRef0 as usize;
                 SliceHeaderSyntaxIn {
                     iNumRef0: pCtx.iNumRef0 as i32,
                     bEnableLongTermReference: pCtx.param().bEnableLongTermReference,
                     bScreenContent: pCtx.param().iUsageType == EUsageType::SCREEN_CONTENT_REAL_TIME,
                     bLtrMarkingFlag: encoder::encoder_context::ctx_ltr_at_ref(pCtx, uiDidSh)
                         .bLTRMarkingFlag,
-                    bFirstRefIsLongRef: match (pCtx.pRefList0[0], kpRefList) {
-                        (Some(id), Some(list)) => list.pic(id).bIsLongRef,
-                        _ => false,
+                    bFirstRefIsLongRef: if num_ref0 > 0 {
+                        match (pCtx.pRefList0[0], kpRefList) {
+                            (Some(id), Some(list)) => list.pic(id).bIsLongRef,
+                            _ => false,
+                        }
+                    } else {
+                        false
                     },
                     iLongTermPicNum: std::array::from_fn(|i| {
-                        pCtx.pRefList0.get(i).copied().flatten().and_then(|id| {
-                            kpRefList.map(|list| list.pic(id).iLongTermPicNum as u16)
-                        })
+                        if i < num_ref0 {
+                            pCtx.pRefList0.get(i).copied().flatten().and_then(|id| {
+                                kpRefList.map(|list| list.pic(id).iLongTermPicNum as u16)
+                            })
+                        } else {
+                            None
+                        }
                     }),
                 }
             };

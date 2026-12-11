@@ -44,6 +44,7 @@ use crate::safe::plane::PlaneCursorMut;
 
 /// The kernel set the dispatch sites below call: `simd::x86_64` or `simd::aarch64` by
 /// default, `simd::scalar` under `--features scalar` or on a target with neither.
+#[cfg(test)]
 use crate::simd::kernels;
 
 /// 4x4 inverse integer DCT of `rs`, added to the prediction block at `pred` and
@@ -51,6 +52,7 @@ use crate::simd::kernels;
 ///
 /// `rs` is read, never written. The horizontal pass truncates its output to `i16`;
 /// sums can exceed that range, so the truncation is observable.
+#[cfg(test)]
 pub fn idct_res_add_pred(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 16]) {
     kernels::dct::idct_res_add_pred(pred, rs)
 }
@@ -110,7 +112,15 @@ pub fn idct_res_add_pred_c(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 16]) {
 /// block at `pred` and saturated to `[0, 255]` in place.
 ///
 /// C++: `IdctResAddPred8x8_c`, `codec/decoder/core/src/decode_mb_aux.cpp`.
+#[cfg(test)]
 pub fn idct_res_add_pred8x8(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64]) {
+    kernels::dct::idct_res_add_pred8x8(pred, rs)
+}
+
+/// Scalar reference body of 8x8 inverse integer DCT (`IdctResAddPred8x8_c`,
+/// `codec/decoder/core/src/decode_mb_aux.cpp`). Installed as the `cpu_flag == 0`
+/// fallback and used under `--features scalar`, portable targets, and SIMD parity tests.
+pub fn idct_res_add_pred8x8_c(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64]) {
     let mut p = [0i32; 8];
     let mut b = [0i32; 8];
     let mut a = [0i32; 4];
@@ -207,14 +217,22 @@ pub fn idct_res_add_pred8x8(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64]) {
 /// this quadrant's top-left 4x4 block: the four sub-blocks sit at `nzc[0]`, `nzc[1]`,
 /// `nzc[4]` and `nzc[5]`. A block also needs the transform when only its DC
 /// coefficient is non-zero (the I16x16 luma DC case).
+#[cfg(test)]
 pub fn idct_four_res_add_pred(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64], nzc: &[i8; 6]) {
+    kernels::dct::idct_four_res_add_pred(pred, rs, nzc)
+}
+
+/// Scalar reference body of four-block 4x4 IDCT (`IdctFourResAddPred_c`,
+/// `codec/decoder/core/src/decode_mb_aux.cpp`). Installed as the `cpu_flag == 0`
+/// fallback and used under `--features scalar`, portable targets, and SIMD parity tests.
+pub fn idct_four_res_add_pred_c(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64], nzc: &[i8; 6]) {
     const SUBS: [(isize, isize, usize); 4] = [(0, 0, 0), (4, 0, 1), (0, 4, 4), (4, 4, 5)];
 
     for (k, &(dx, dy, n)) in SUBS.iter().enumerate() {
         if nzc[n] != 0 || rs[k << 4] != 0 {
             let start = k << 4;
             if let Some(block) = rs.get(start..start + 16).and_then(|s| s.try_into().ok()) {
-                idct_res_add_pred(&mut pred.reborrow(dx, dy), block);
+                idct_res_add_pred_c(&mut pred.reborrow(dx, dy), block);
             }
         }
     }

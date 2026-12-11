@@ -137,6 +137,7 @@ pub fn WelsResetRefPic(pCtx: &mut SWelsDecoderContext) {
 
     ref_set(pCtx, bTmpRefSet).uiRefCount[LIST_0] = 0;
     ref_set(pCtx, bTmpRefSet).uiRefCount[LIST_1] = 0;
+    ref_set(pCtx, bTmpRefSet).pRefList = [[None; MAX_DPB_COUNT]; LIST_A];
 
     for i in 0..MAX_DPB_COUNT {
         let entry = ref_set(pCtx, bTmpRefSet).pShortRefList[LIST_0][i];
@@ -169,6 +170,7 @@ pub fn WelsResetRefPicWithoutUnRef(pCtx: &mut SWelsDecoderContext) {
 
     ref_set(pCtx, bTmpRefSet).uiRefCount[LIST_0] = 0;
     ref_set(pCtx, bTmpRefSet).uiRefCount[LIST_1] = 0;
+    ref_set(pCtx, bTmpRefSet).pRefList = [[None; MAX_DPB_COUNT]; LIST_A];
 
     for i in 0..MAX_DPB_COUNT {
         ref_set(pCtx, bTmpRefSet).pShortRefList[LIST_0][i] = None;
@@ -1062,7 +1064,9 @@ pub fn WelsInitRefList(
 
     for i in 0..MAX_DPB_COUNT {
         pCtx.sRefPic.pRefList[LIST_0][i] = None;
+        pCtx.sRefPic.pRefList[LIST_1][i] = None;
     }
+    pCtx.sRefPic.uiRefCount[LIST_1] = 0;
 
     let mut iCount = 0usize;
     let short_count = pCtx.sRefPic.uiShortRefCount[LIST_0] as usize;
@@ -1891,6 +1895,9 @@ mod tests {
         let pCtx = &mut *ctx;
 
         AddShortTermToList(pCtx, false, s);
+        pCtx.sRefPic.pRefList[LIST_0][0] = s;
+        pCtx.sRefPic.pRefList[LIST_1][0] = s;
+        pCtx.sRefPic.uiRefCount = [1, 1];
         assert_eq!(pCtx.sRefPic.uiShortRefCount[LIST_0], 1);
         pCtx.sTmpRefPic = pCtx.sRefPic; // snapshot for threaded handoff
 
@@ -1898,13 +1905,18 @@ mod tests {
         let ret = MMCOProcess(pCtx, true, MMCO_RESET, 0, 0, 0, 0);
         assert_eq!(ret, ERR_NONE);
 
-        // sRefPic must be cleared by WelsResetRefPic
+        // sRefPic must be cleared by WelsResetRefPic (including pRefList[LIST_0/1])
         assert_eq!(pCtx.sRefPic.uiShortRefCount[LIST_0], 0);
         assert_eq!(pCtx.sRefPic.pShortRefList[LIST_0][0], None);
+        assert!(pCtx.sRefPic.pRefList[LIST_0].iter().all(Option::is_none));
+        assert!(pCtx.sRefPic.pRefList[LIST_1].iter().all(Option::is_none));
+        assert_eq!(pCtx.sRefPic.uiRefCount, [0, 0]);
 
         // sTmpRefPic must also be re-synced to sRefPic (cleared of stale refs)
         assert_eq!(pCtx.sTmpRefPic.uiShortRefCount[LIST_0], 0);
         assert_eq!(pCtx.sTmpRefPic.pShortRefList[LIST_0][0], None);
+        assert!(pCtx.sTmpRefPic.pRefList[LIST_0].iter().all(Option::is_none));
+        assert!(pCtx.sTmpRefPic.pRefList[LIST_1].iter().all(Option::is_none));
     }
 
     #[test]
@@ -2277,6 +2289,11 @@ mod tests {
         // `3 - 1 = 2`) must return `ERR_INFO_REFERENCE_PIC_LOST` in both reorderers.
         ctx.eSliceType = P_SLICE;
         assert_eq!(WelsInitRefList(&mut ctx, Some(&mut *dq), 4), ERR_NONE);
+        assert!(
+            ctx.sRefPic.pRefList[LIST_1].iter().all(Option::is_none),
+            "WelsInitRefList must clear stale LIST_1 handles left by a prior B-slice"
+        );
+        assert_eq!(ctx.sRefPic.uiRefCount[LIST_1], 0);
         let mut syn = SRefPicListReorderSyn::default();
         syn.bRefPicListReorderingFlag[LIST_0] = true;
         syn.sReorderingSyn[LIST_0][0].uiReorderingOfPicNumsIdc = 0;

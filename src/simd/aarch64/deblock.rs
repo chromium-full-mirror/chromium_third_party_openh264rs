@@ -7,22 +7,23 @@
 //!
 //! Byte lanes throughout, not words: the
 //! filter conditions are `uabd` and `cmhi` on bytes (`MASK_MATRIX`); the weak
-//! filter's `p1`/`q1` delta is `urhadd`/`uhadd` then `usubl`/`sqxtn` into a
-//! signed byte, clipped with `smax`/`smin` against `±tc0`; the `p0`/`q0` delta is
-//! `usubl`s and a `shl` into words and one `sqrshrn #3` back; and the clip to
-//! `[0, 255]` is the `EXTRACT_DELTA_INTO_TWO_PART` trick — the delta split into a
-//! non-negative part and a non-positive part so that `uqadd`/`uqsub` saturate it in.
-//! The strong filter's taps are `uaddl`/`uaddw` sums and `rshrn`s, and `bsl`
-//! selects between the strong, weak and unfiltered samples, which is the scalar's
-//! `if` tree as masks.
+//! filter's `p1`/`q1` update stays in pure 8-bit lanes via `urhadd`/`uhadd`
+//! clamped to `[p1 - tc0, p1 + tc0]` with `uqsub`/`uqadd`/`umin`/`umax`; the
+//! `p0`/`q0` delta is `usubl`s and a `shl` into words and one `sqrshrn #3` back;
+//! and the clip to `[0, 255]` is the `EXTRACT_DELTA_INTO_TWO_PART` trick — the
+//! delta split into a non-negative part and a non-positive part so that
+//! `uqadd`/`uqsub` saturate it in. The luma strong filter's taps are
+//! `uaddl`/`uaddw` sums and `rshrn`s selected with `bsl`, while chroma strong
+//! uses pure 8-bit `urhadd(uhadd(...))`.
 //!
-//! The 16-line filter cores operate directly in NEON registers and return whether any
-//! lane was active; each edge-direction wrapper cuts a single [`PlaneSpanMut`], loads
-//! rows in place, and skips writeback (and any inverse transpose) on inactive edges.
-//! For a vertical edge, luma uses an 8x8 byte transpose (`trn1`/`trn2`) forward and an
-//! 8-instruction 4x16 `vzip` back for `lt4` (or two 8x8 transposes for `eq4`), while
-//! chroma uses an 8-instruction 4x8 `vtrn` forward and 1-instruction `vzip` per plane
-//! back.
+//! The 16-line filter cores operate directly in NEON registers; vertical edges
+//! skip writeback (and any inverse transpose) when no lane is active, while
+//! horizontal chroma `lt4` runs branchless over L1-resident rows. For a vertical
+//! edge, luma runs both 8x8 byte transposes in parallel in 128-bit NEON lanes
+//! (`vtrn1q`/`vtrn2q`) forward and uses an 8-instruction 4x16 `vzip` with
+//! stackless lane extraction back for `lt4` (or one parallel `2x 8x8` transpose
+//! for `eq4`), while chroma uses an 8-instruction 4x8 `vtrn` forward and
+//! 1-instruction `vzip` plus stackless 16-bit lane stores back.
 #![deny(unsafe_code)]
 
 use core::arch::aarch64::*;
@@ -58,36 +59,22 @@ fn mask_matrix(
     vandq_u8(m, vcgeq_u8(b_max, vabdq_u8(q1, q0)))
 }
 
-/// `DIFF_LUMA_LT4_P1_Q1`: the new `p1` (or `q1`, with the taps mirrored) and the
-/// `|p2 - p0| < beta` condition that gated it, which the caller turns into a `tc`
-/// increment.
-///
-/// `(p2 + ((p0 + q0 + 1) >> 1)) >> 1` is `urhadd` then `uhadd`; the `- p1` is a
-/// `usubl` into words and a `sqxtn` back, which is where the difference turns
-/// signed; then `smax`/`smin` against `±tc0`.
-#[allow(clippy::too_many_arguments)]
+/// 16-lane 8-bit NEON `p1'` / `q1'` filter:
+/// `val = (p2 + avg_p0q0) >> 1; out = clamp(val, p1 - tc_masked, p1 + tc_masked)`.
+/// Inactive lanes carry `tc_masked == 0`, leaving `p1` unchanged without blending.
+/// Bit-exact for all `u8` inputs and all `tc0 in 0..=127`.
 #[inline]
 #[target_feature(enable = "neon")]
-fn lt4_p1(
+fn deblock_luma_q1_u8(
     p2: uint8x16_t,
     p1: uint8x16_t,
-    p0: uint8x16_t,
-    q0: uint8x16_t,
-    b_max: uint8x16_t,
-    neg_tc0: int8x16_t,
-    tc0: int8x16_t,
-    flag: uint8x16_t,
-) -> (uint8x16_t, uint8x16_t) {
-    let t = vhaddq_u8(p2, vrhaddq_u8(p0, q0));
-    let d_lo = vqmovn_s16(vreinterpretq_s16_u16(vsubl_u8(
-        vget_low_u8(t),
-        vget_low_u8(p1),
-    )));
-    let d_hi = vqmovn_s16(vreinterpretq_s16_u16(vsubl_high_u8(t, p1)));
-    let d = vminq_s8(vmaxq_s8(vcombine_s8(d_lo, d_hi), neg_tc0), tc0);
-    let cond = vcgeq_u8(b_max, vabdq_u8(p2, p0));
-    let d = vandq_s8(d, vreinterpretq_s8_u8(vandq_u8(cond, flag)));
-    (vaddq_u8(p1, vreinterpretq_u8_s8(d)), cond)
+    avg_p0q0: uint8x16_t,
+    tc_masked: uint8x16_t,
+) -> uint8x16_t {
+    let val = vhaddq_u8(p2, avg_p0q0);
+    let lo = vqsubq_u8(p1, tc_masked);
+    let hi = vqaddq_u8(p1, tc_masked);
+    vminq_u8(vmaxq_u8(val, lo), hi)
 }
 
 /// `DIFF_LUMA_LT4_P0_Q0`: `(((q0 - p0) << 2) + (p1 - q1) + 4) >> 3`, saturated to a
@@ -180,27 +167,30 @@ fn eq4_side(
     )
 }
 
-/// `DIFF_CHROMA_EQ4_P0Q0` on eight lanes: `(2 p1 + p0 + q1 + 2) >> 2` and its mirror.
-#[inline]
-#[target_feature(enable = "neon")]
-fn chroma_eq4_half(
-    p1: uint8x8_t,
-    p0: uint8x8_t,
-    q0: uint8x8_t,
-    q1: uint8x8_t,
-) -> (uint8x8_t, uint8x8_t) {
-    let v = vshlq_n_u16::<1>(vaddl_u8(p1, q1));
-    (
-        vrshrn_n_u16::<2>(vaddq_u16(v, vsubl_u8(p0, q1))),
-        vrshrn_n_u16::<2>(vaddq_u16(v, vsubl_u8(q0, p1))),
-    )
+/// Packs four signed `tc` lanes into one native-endian `u32` register value.
+#[inline(always)]
+fn tc_to_u32(tc: &[i8; 4]) -> u32 {
+    u32::from_ne_bytes(tc.map(|x| x as u8))
+}
+
+/// Returns `true` if every `tc[k] < 0` (all four sign bits set).
+#[inline(always)]
+fn all_tc_neg_u32(w: u32) -> bool {
+    (w & 0x8080_8080) == 0x8080_8080
+}
+
+/// Returns `true` if every `tc[k] <= 0` (no lane in `1..=127`).
+#[inline(always)]
+fn all_tc_non_pos_u32(w: u32) -> bool {
+    let pos_bits = ((w & 0x7F7F_7F7F) + 0x7F7F_7F7F) & !w & 0x8080_8080;
+    pos_bits == 0
 }
 
 /// The luma `tc0` vector: each of the four values repeated across its four lines.
 #[inline]
 #[target_feature(enable = "neon")]
-fn tc_luma(tc: &[i8; 4]) -> int8x16_t {
-    let v = vcreate_s8(u32::from_ne_bytes(tc.map(|x| x as u8)) as u64);
+fn tc_luma(tc_w: u32) -> int8x16_t {
+    let v = vcreate_s8(tc_w as u64);
     let z = vzip1_s8(v, v);
     let zz = vreinterpretq_s16_s8(vcombine_s8(z, z));
     vreinterpretq_s8_s16(vzip1q_s16(zz, zz))
@@ -209,8 +199,8 @@ fn tc_luma(tc: &[i8; 4]) -> int8x16_t {
 /// The chroma `tc0` vector — each value over two lines, repeated once per plane.
 #[inline]
 #[target_feature(enable = "neon")]
-fn tc_chroma(tc: &[i8; 4]) -> int8x16_t {
-    let v = vcreate_s8(u32::from_ne_bytes(tc.map(|x| x as u8)) as u64);
+fn tc_chroma(tc_w: u32) -> int8x16_t {
+    let v = vcreate_s8(tc_w as u64);
     let z = vzip1_s8(v, v);
     vcombine_s8(z, z)
 }
@@ -230,46 +220,46 @@ fn pack_row_pair_4(a: [u8; 4], b: [u8; 4]) -> uint8x8_t {
     super::lanes::pair4_arr(a, b)
 }
 
-/// An 8x8 byte transpose, its own inverse: after the three `trn` stages, lane `i`
-/// of input `j` is lane `j` of output `i`.
+/// Two independent 8x8 byte transposes executed in parallel in 128-bit NEON lanes
+/// (low 8 bytes and high 8 bytes transposed simultaneously). Its own inverse.
 #[inline]
 #[target_feature(enable = "neon")]
-fn transpose8x8(r: [uint8x8_t; 8]) -> [uint8x8_t; 8] {
-    let b0 = vreinterpret_u16_u8(vtrn1_u8(r[0], r[1]));
-    let b1 = vreinterpret_u16_u8(vtrn2_u8(r[0], r[1]));
-    let b2 = vreinterpret_u16_u8(vtrn1_u8(r[2], r[3]));
-    let b3 = vreinterpret_u16_u8(vtrn2_u8(r[2], r[3]));
-    let b4 = vreinterpret_u16_u8(vtrn1_u8(r[4], r[5]));
-    let b5 = vreinterpret_u16_u8(vtrn2_u8(r[4], r[5]));
-    let b6 = vreinterpret_u16_u8(vtrn1_u8(r[6], r[7]));
-    let b7 = vreinterpret_u16_u8(vtrn2_u8(r[6], r[7]));
-    let c0 = vreinterpret_u32_u16(vtrn1_u16(b0, b2));
-    let c2 = vreinterpret_u32_u16(vtrn2_u16(b0, b2));
-    let c1 = vreinterpret_u32_u16(vtrn1_u16(b1, b3));
-    let c3 = vreinterpret_u32_u16(vtrn2_u16(b1, b3));
-    let c4 = vreinterpret_u32_u16(vtrn1_u16(b4, b6));
-    let c6 = vreinterpret_u32_u16(vtrn2_u16(b4, b6));
-    let c5 = vreinterpret_u32_u16(vtrn1_u16(b5, b7));
-    let c7 = vreinterpret_u32_u16(vtrn2_u16(b5, b7));
+fn transpose_2x_8x8(r: [uint8x16_t; 8]) -> [uint8x16_t; 8] {
+    let b0 = vreinterpretq_u16_u8(vtrn1q_u8(r[0], r[1]));
+    let b1 = vreinterpretq_u16_u8(vtrn2q_u8(r[0], r[1]));
+    let b2 = vreinterpretq_u16_u8(vtrn1q_u8(r[2], r[3]));
+    let b3 = vreinterpretq_u16_u8(vtrn2q_u8(r[2], r[3]));
+    let b4 = vreinterpretq_u16_u8(vtrn1q_u8(r[4], r[5]));
+    let b5 = vreinterpretq_u16_u8(vtrn2q_u8(r[4], r[5]));
+    let b6 = vreinterpretq_u16_u8(vtrn1q_u8(r[6], r[7]));
+    let b7 = vreinterpretq_u16_u8(vtrn2q_u8(r[6], r[7]));
+    let c0 = vreinterpretq_u32_u16(vtrn1q_u16(b0, b2));
+    let c2 = vreinterpretq_u32_u16(vtrn2q_u16(b0, b2));
+    let c1 = vreinterpretq_u32_u16(vtrn1q_u16(b1, b3));
+    let c3 = vreinterpretq_u32_u16(vtrn2q_u16(b1, b3));
+    let c4 = vreinterpretq_u32_u16(vtrn1q_u16(b4, b6));
+    let c6 = vreinterpretq_u32_u16(vtrn2q_u16(b4, b6));
+    let c5 = vreinterpretq_u32_u16(vtrn1q_u16(b5, b7));
+    let c7 = vreinterpretq_u32_u16(vtrn2q_u16(b5, b7));
     [
-        vreinterpret_u8_u32(vtrn1_u32(c0, c4)),
-        vreinterpret_u8_u32(vtrn1_u32(c1, c5)),
-        vreinterpret_u8_u32(vtrn1_u32(c2, c6)),
-        vreinterpret_u8_u32(vtrn1_u32(c3, c7)),
-        vreinterpret_u8_u32(vtrn2_u32(c0, c4)),
-        vreinterpret_u8_u32(vtrn2_u32(c1, c5)),
-        vreinterpret_u8_u32(vtrn2_u32(c2, c6)),
-        vreinterpret_u8_u32(vtrn2_u32(c3, c7)),
+        vreinterpretq_u8_u32(vtrn1q_u32(c0, c4)),
+        vreinterpretq_u8_u32(vtrn1q_u32(c1, c5)),
+        vreinterpretq_u8_u32(vtrn1q_u32(c2, c6)),
+        vreinterpretq_u8_u32(vtrn1q_u32(c3, c7)),
+        vreinterpretq_u8_u32(vtrn2q_u32(c0, c4)),
+        vreinterpretq_u8_u32(vtrn2q_u32(c1, c5)),
+        vreinterpretq_u8_u32(vtrn2q_u32(c2, c6)),
+        vreinterpretq_u8_u32(vtrn2q_u32(c3, c7)),
     ]
 }
 
 /// Loads a vertical luma edge's 16 rows × 8 taps (`-4..4`) from a pre-cut span and
-/// transposes them into eight 16-lane tap vectors (`p3..q3`).
+/// transposes both 8-row halves simultaneously into eight 16-lane tap vectors (`p3..q3`).
 #[inline]
 #[target_feature(enable = "neon")]
 fn load_luma_16x8_transposed(s: &PlaneSpan<'_>) -> [uint8x16_t; 8] {
     let (mut h, t) = s.split_rows::<8, 16>().expect("stride >= 8");
-    let top = transpose8x8([
+    let lo = [
         ld8(&h.next().expect("row 0")),
         ld8(&h.next().expect("row 1")),
         ld8(&h.next().expect("row 2")),
@@ -278,27 +268,17 @@ fn load_luma_16x8_transposed(s: &PlaneSpan<'_>) -> [uint8x16_t; 8] {
         ld8(&h.next().expect("row 5")),
         ld8(&h.next().expect("row 6")),
         ld8(&h.next().expect("row 7")),
-    ]);
-    let bot = transpose8x8([
-        ld8(&h.next().expect("row 8")),
-        ld8(&h.next().expect("row 9")),
-        ld8(&h.next().expect("row 10")),
-        ld8(&h.next().expect("row 11")),
-        ld8(&h.next().expect("row 12")),
-        ld8(&h.next().expect("row 13")),
-        ld8(&h.next().expect("row 14")),
-        ld8(&t()),
-    ]);
-    [
-        vcombine_u8(top[0], bot[0]),
-        vcombine_u8(top[1], bot[1]),
-        vcombine_u8(top[2], bot[2]),
-        vcombine_u8(top[3], bot[3]),
-        vcombine_u8(top[4], bot[4]),
-        vcombine_u8(top[5], bot[5]),
-        vcombine_u8(top[6], bot[6]),
-        vcombine_u8(top[7], bot[7]),
-    ]
+    ];
+    transpose_2x_8x8([
+        vcombine_u8(lo[0], ld8(&h.next().expect("row 8"))),
+        vcombine_u8(lo[1], ld8(&h.next().expect("row 9"))),
+        vcombine_u8(lo[2], ld8(&h.next().expect("row 10"))),
+        vcombine_u8(lo[3], ld8(&h.next().expect("row 11"))),
+        vcombine_u8(lo[4], ld8(&h.next().expect("row 12"))),
+        vcombine_u8(lo[5], ld8(&h.next().expect("row 13"))),
+        vcombine_u8(lo[6], ld8(&h.next().expect("row 14"))),
+        vcombine_u8(lo[7], ld8(&t())),
+    ])
 }
 
 /// Loads two vertical chroma edges (8 rows × 4 taps `-2..2` each) and transposes both
@@ -389,18 +369,51 @@ fn load_chroma42_4x8_transposed(
     )
 }
 
-/// Writes eight interleaved `[p0, q0]` pairs back into columns `1..3` (`-1..1`) of a
-/// vertical chroma span in place.
+/// Writes sixteen 4-byte `[p1, p0, q0, q1]` quads directly from NEON lanes into
+/// columns `2..6` (`-2..2`) of a vertical luma span without a stack staging buffer.
+#[inline]
+#[target_feature(enable = "neon")]
+fn store_luma_v_quads(
+    s: &mut PlaneSpanMut<'_>,
+    v0: uint32x4_t,
+    v1: uint32x4_t,
+    v2: uint32x4_t,
+    v3: uint32x4_t,
+) {
+    let (mut h, t) = s.split_rows_mut::<8, 16>().expect("stride >= 8");
+    h.next().expect("r0")[2..6].copy_from_slice(&vgetq_lane_u32::<0>(v0).to_ne_bytes());
+    h.next().expect("r1")[2..6].copy_from_slice(&vgetq_lane_u32::<1>(v0).to_ne_bytes());
+    h.next().expect("r2")[2..6].copy_from_slice(&vgetq_lane_u32::<2>(v0).to_ne_bytes());
+    h.next().expect("r3")[2..6].copy_from_slice(&vgetq_lane_u32::<3>(v0).to_ne_bytes());
+    h.next().expect("r4")[2..6].copy_from_slice(&vgetq_lane_u32::<0>(v1).to_ne_bytes());
+    h.next().expect("r5")[2..6].copy_from_slice(&vgetq_lane_u32::<1>(v1).to_ne_bytes());
+    h.next().expect("r6")[2..6].copy_from_slice(&vgetq_lane_u32::<2>(v1).to_ne_bytes());
+    h.next().expect("r7")[2..6].copy_from_slice(&vgetq_lane_u32::<3>(v1).to_ne_bytes());
+    h.next().expect("r8")[2..6].copy_from_slice(&vgetq_lane_u32::<0>(v2).to_ne_bytes());
+    h.next().expect("r9")[2..6].copy_from_slice(&vgetq_lane_u32::<1>(v2).to_ne_bytes());
+    h.next().expect("r10")[2..6].copy_from_slice(&vgetq_lane_u32::<2>(v2).to_ne_bytes());
+    h.next().expect("r11")[2..6].copy_from_slice(&vgetq_lane_u32::<3>(v2).to_ne_bytes());
+    h.next().expect("r12")[2..6].copy_from_slice(&vgetq_lane_u32::<0>(v3).to_ne_bytes());
+    h.next().expect("r13")[2..6].copy_from_slice(&vgetq_lane_u32::<1>(v3).to_ne_bytes());
+    h.next().expect("r14")[2..6].copy_from_slice(&vgetq_lane_u32::<2>(v3).to_ne_bytes());
+    t[2..6].copy_from_slice(&vgetq_lane_u32::<3>(v3).to_ne_bytes());
+}
+
+/// Writes eight interleaved `[p0, q0]` pairs directly from NEON lanes into columns
+/// `1..3` (`-1..1`) of a vertical chroma span without a stack staging buffer.
 #[inline]
 #[target_feature(enable = "neon")]
 fn store_chroma_4x8_pairs(s: &mut PlaneSpanMut<'_>, pairs: uint8x16_t) {
-    let mut out = [[0u8; 2]; 8];
-    st16(out.as_flattened_mut(), pairs);
-    let (h, t) = s.split_rows_mut::<4, 8>().expect("stride >= 4");
-    for (dst_row, src2) in h.zip(&out[..7]) {
-        dst_row[1..3].copy_from_slice(src2);
-    }
-    t[1..3].copy_from_slice(&out[7]);
+    let p = vreinterpretq_u16_u8(pairs);
+    let (mut h, t) = s.split_rows_mut::<4, 8>().expect("stride >= 4");
+    h.next().expect("row 0")[1..3].copy_from_slice(&vgetq_lane_u16::<0>(p).to_ne_bytes());
+    h.next().expect("row 1")[1..3].copy_from_slice(&vgetq_lane_u16::<1>(p).to_ne_bytes());
+    h.next().expect("row 2")[1..3].copy_from_slice(&vgetq_lane_u16::<2>(p).to_ne_bytes());
+    h.next().expect("row 3")[1..3].copy_from_slice(&vgetq_lane_u16::<3>(p).to_ne_bytes());
+    h.next().expect("row 4")[1..3].copy_from_slice(&vgetq_lane_u16::<4>(p).to_ne_bytes());
+    h.next().expect("row 5")[1..3].copy_from_slice(&vgetq_lane_u16::<5>(p).to_ne_bytes());
+    h.next().expect("row 6")[1..3].copy_from_slice(&vgetq_lane_u16::<6>(p).to_ne_bytes());
+    t[1..3].copy_from_slice(&vgetq_lane_u16::<7>(p).to_ne_bytes());
 }
 
 // ============================================================================
@@ -421,11 +434,11 @@ fn luma_lt4_vec(
     q2: uint8x16_t,
     alpha: i32,
     beta: i32,
-    tc: &[i8; 4],
+    tc_w: u32,
 ) -> bool {
     let a_max = vdupq_n_u8((alpha.min(256) - 1) as u8);
     let b_max = vdupq_n_u8((beta.min(256) - 1) as u8);
-    let tc0 = tc_luma(tc);
+    let tc0 = tc_luma(tc_w);
     let (vp1, vp0, vq0, vq1) = (*p1, *p0, *q0, *q1);
 
     let flag = vandq_u8(
@@ -435,15 +448,19 @@ fn luma_lt4_vec(
     if !any_set(flag) {
         return false;
     }
-    let neg_tc0 = vnegq_s8(tc0);
 
-    let (p1n, cond_p) = lt4_p1(p2, vp1, vp0, vq0, b_max, neg_tc0, tc0, flag);
-    let (q1n, cond_q) = lt4_p1(q2, vq1, vq0, vp0, b_max, neg_tc0, tc0, flag);
+    let tc0_u8 = vreinterpretq_u8_s8(tc0);
+    let cond_p = vcgeq_u8(b_max, vabdq_u8(p2, vp0));
+    let cond_q = vcgeq_u8(b_max, vabdq_u8(q2, vq0));
 
-    // `abs` of a `0xFF` mask is 1: the scalar's `tc_i += 1` per side.
-    let tc_i = vaddq_s8(
-        vaddq_s8(tc0, vabsq_s8(vreinterpretq_s8_u8(cond_p))),
-        vabsq_s8(vreinterpretq_s8_u8(cond_q)),
+    let avg_p0q0 = vrhaddq_u8(vp0, vq0);
+    let p1n = deblock_luma_q1_u8(p2, vp1, avg_p0q0, vandq_u8(tc0_u8, vandq_u8(cond_p, flag)));
+    let q1n = deblock_luma_q1_u8(q2, vq1, avg_p0q0, vandq_u8(tc0_u8, vandq_u8(cond_q, flag)));
+
+    // Subtracting a `0xFF` mask adds 1 per side (`tc_i = tc0 + cond_p + cond_q`).
+    let tc_i = vsubq_s8(
+        vsubq_s8(tc0, vreinterpretq_s8_u8(cond_p)),
+        vreinterpretq_s8_u8(cond_q),
     );
     let d = vminq_s8(
         vmaxq_s8(lt4_delta(vp1, vp0, vq0, vq1), vnegq_s8(tc_i)),
@@ -516,11 +533,11 @@ fn chroma_lt4_vec(
     q1: uint8x16_t,
     alpha: i32,
     beta: i32,
-    tc: &[i8; 4],
+    tc_w: u32,
 ) -> (bool, bool) {
     let a_max = vdupq_n_u8((alpha.min(256) - 1) as u8);
     let b_max = vdupq_n_u8((beta.min(256) - 1) as u8);
-    let tc0 = tc_chroma(tc);
+    let tc0 = tc_chroma(tc_w);
     let (vp0, vq0) = (*p0, *q0);
 
     let flag = vandq_u8(vcgtzq_s8(tc0), mask_matrix(p1, vp0, vq0, q1, a_max, b_max));
@@ -559,21 +576,13 @@ fn chroma_eq4_vec(
     if !any_set(mask) {
         return (false, false);
     }
-    let (p0_lo, q0_lo) = chroma_eq4_half(
-        vget_low_u8(p1),
-        vget_low_u8(vp0),
-        vget_low_u8(vq0),
-        vget_low_u8(q1),
-    );
-    let (p0_hi, q0_hi) = chroma_eq4_half(
-        vget_high_u8(p1),
-        vget_high_u8(vp0),
-        vget_high_u8(vq0),
-        vget_high_u8(q1),
-    );
+    // 16-lane pure 8-bit chroma strong filter:
+    //   p0' = (2*p1 + p0 + q1 + 2) >> 2 == vrhadd(vhadd(p0, q1), p1)
+    let p0_cand = vrhaddq_u8(vhaddq_u8(vp0, q1), p1);
+    let q0_cand = vrhaddq_u8(vhaddq_u8(vq0, p1), q1);
 
-    *p0 = vbslq_u8(mask, vcombine_u8(p0_lo, p0_hi), vp0);
-    *q0 = vbslq_u8(mask, vcombine_u8(q0_lo, q0_hi), vq0);
+    *p0 = vbslq_u8(mask, p0_cand, vp0);
+    *q0 = vbslq_u8(mask, q0_cand, vq0);
     (
         vmaxv_u8(vget_low_u8(mask)) != 0,
         vmaxv_u8(vget_high_u8(mask)) != 0,
@@ -590,7 +599,7 @@ simd_entry! {
         pix: &mut PlaneCursorMut<'_>,
         alpha: i32,
         beta: i32,
-        tc: &[i8; 4],
+        tc_w: u32,
         _token: NeonToken,
     ) {
         let mut s = pix.span_mut::<16, 6>(-3, 0);
@@ -606,7 +615,7 @@ simd_entry! {
         let mut q0 = ld16(r3);
         let mut q1 = ld16(r4);
         let q2 = ld16(r5);
-        if luma_lt4_vec(p2, &mut p1, &mut p0, &mut q0, &mut q1, q2, alpha, beta, tc) {
+        if luma_lt4_vec(p2, &mut p1, &mut p0, &mut q0, &mut q1, q2, alpha, beta, tc_w) {
             st16(r1, p1);
             st16(r2, p0);
             st16(r3, q0);
@@ -619,56 +628,24 @@ simd_entry! {
         pix: &mut PlaneCursorMut<'_>,
         alpha: i32,
         beta: i32,
-        tc: &[i8; 4],
+        tc_w: u32,
         _token: NeonToken,
     ) {
         let mut s = pix.span_mut::<8, 16>(0, -4);
         let [_, p2, mut p1, mut p0, mut q0, mut q1, q2, _] =
             load_luma_16x8_transposed(&s.as_ref());
-        if luma_lt4_vec(p2, &mut p1, &mut p0, &mut q0, &mut q1, q2, alpha, beta, tc) {
-            let a0 = vzip1q_u8(p1, p0);
-            let a1 = vzip2q_u8(p1, p0);
-            let b0 = vzip1q_u8(q0, q1);
-            let b1 = vzip2q_u8(q0, q1);
-
-            let mut out = [[0u8; 4]; 16];
-            {
-                let flat = out.as_flattened_mut();
-                st16(
-                    &mut flat[0..16],
-                    vreinterpretq_u8_u16(vzip1q_u16(
-                        vreinterpretq_u16_u8(a0),
-                        vreinterpretq_u16_u8(b0),
-                    )),
-                );
-                st16(
-                    &mut flat[16..32],
-                    vreinterpretq_u8_u16(vzip2q_u16(
-                        vreinterpretq_u16_u8(a0),
-                        vreinterpretq_u16_u8(b0),
-                    )),
-                );
-                st16(
-                    &mut flat[32..48],
-                    vreinterpretq_u8_u16(vzip1q_u16(
-                        vreinterpretq_u16_u8(a1),
-                        vreinterpretq_u16_u8(b1),
-                    )),
-                );
-                st16(
-                    &mut flat[48..64],
-                    vreinterpretq_u8_u16(vzip2q_u16(
-                        vreinterpretq_u16_u8(a1),
-                        vreinterpretq_u16_u8(b1),
-                    )),
-                );
-            }
-
-            let (h, t) = s.split_rows_mut::<8, 16>().expect("stride >= 8");
-            for (dst_row, src4) in h.zip(&out[..15]) {
-                dst_row[2..6].copy_from_slice(src4);
-            }
-            t[2..6].copy_from_slice(&out[15]);
+        if luma_lt4_vec(p2, &mut p1, &mut p0, &mut q0, &mut q1, q2, alpha, beta, tc_w) {
+            let a0 = vreinterpretq_u16_u8(vzip1q_u8(p1, p0));
+            let a1 = vreinterpretq_u16_u8(vzip2q_u8(p1, p0));
+            let b0 = vreinterpretq_u16_u8(vzip1q_u8(q0, q1));
+            let b1 = vreinterpretq_u16_u8(vzip2q_u8(q0, q1));
+            store_luma_v_quads(
+                &mut s,
+                vreinterpretq_u32_u16(vzip1q_u16(a0, b0)),
+                vreinterpretq_u32_u16(vzip2q_u16(a0, b0)),
+                vreinterpretq_u32_u16(vzip1q_u16(a1, b1)),
+                vreinterpretq_u32_u16(vzip2q_u16(a1, b1)),
+            );
         }
     }
 
@@ -721,44 +698,28 @@ simd_entry! {
         if luma_eq4_vec(
             c0, &mut c1, &mut c2, &mut c3, &mut c4, &mut c5, &mut c6, c7, alpha, beta,
         ) {
-            let top = transpose8x8([
-                vget_low_u8(c0),
-                vget_low_u8(c1),
-                vget_low_u8(c2),
-                vget_low_u8(c3),
-                vget_low_u8(c4),
-                vget_low_u8(c5),
-                vget_low_u8(c6),
-                vget_low_u8(c7),
-            ]);
-            let bot = transpose8x8([
-                vget_high_u8(c0),
-                vget_high_u8(c1),
-                vget_high_u8(c2),
-                vget_high_u8(c3),
-                vget_high_u8(c4),
-                vget_high_u8(c5),
-                vget_high_u8(c6),
-                vget_high_u8(c7),
-            ]);
+            let rows = transpose_2x_8x8([c0, c1, c2, c3, c4, c5, c6, c7]);
             let (mut h, t) = s.split_rows_mut::<8, 16>().expect("stride >= 8");
-            for &row in &top {
-                st8(h.next().expect("top row"), row);
+            for &row in &rows {
+                st8(h.next().expect("top row"), vget_low_u8(row));
             }
-            for &row in &bot[..7] {
-                st8(h.next().expect("bot row"), row);
+            for &row in &rows[..7] {
+                st8(h.next().expect("bot row"), vget_high_u8(row));
             }
-            st8(t, bot[7]);
+            st8(t, vget_high_u8(rows[7]));
         }
     }
 
+    /// Branchless horizontal chroma `lt4` filter (Cb+Cr paired): avoids horizontal
+    /// mask reductions and unpredictable per-plane branches since inactive lanes
+    /// write back unchanged values to L1-resident rows.
     #[target_feature(enable = "neon")]
     fn deblock_chroma_lt4_h(
         cb: &mut PlaneCursorMut<'_>,
         cr: &mut PlaneCursorMut<'_>,
         alpha: i32,
         beta: i32,
-        tc: &[i8; 4],
+        tc_w: u32,
         _token: NeonToken,
     ) {
         let (mut sb, mut sr) = (cb.span_mut::<8, 4>(-2, 0), cr.span_mut::<8, 4>(-2, 0));
@@ -775,18 +736,24 @@ simd_entry! {
             hr.next().expect("cr 2"),
         );
         let p1 = vcombine_u8(ld8(b0), ld8(r0));
-        let mut p0 = vcombine_u8(ld8(b1), ld8(r1));
-        let mut q0 = vcombine_u8(ld8(b2), ld8(r2));
+        let vp0 = vcombine_u8(ld8(b1), ld8(r1));
+        let vq0 = vcombine_u8(ld8(b2), ld8(r2));
         let q1 = vcombine_u8(ld8(b3), ld8(r3));
-        let (mod_cb, mod_cr) = chroma_lt4_vec(p1, &mut p0, &mut q0, q1, alpha, beta, tc);
-        if mod_cb {
-            st8(b1, vget_low_u8(p0));
-            st8(b2, vget_low_u8(q0));
-        }
-        if mod_cr {
-            st8(r1, vget_high_u8(p0));
-            st8(r2, vget_high_u8(q0));
-        }
+
+        let a_max = vdupq_n_u8((alpha.min(256) - 1) as u8);
+        let b_max = vdupq_n_u8((beta.min(256) - 1) as u8);
+        let tc0 = tc_chroma(tc_w);
+        let flag = vandq_u8(vcgtzq_s8(tc0), mask_matrix(p1, vp0, vq0, q1, a_max, b_max));
+        let d = vminq_s8(vmaxq_s8(lt4_delta(p1, vp0, vq0, q1), vnegq_s8(tc0)), tc0);
+        let d = vandq_s8(d, vreinterpretq_s8_u8(flag));
+        let (pos, neg) = split_delta(d);
+        let p0 = vqsubq_u8(vqaddq_u8(vp0, pos), neg);
+        let q0 = vqaddq_u8(vqsubq_u8(vq0, pos), neg);
+
+        st8(b1, vget_low_u8(p0));
+        st8(b2, vget_low_u8(q0));
+        st8(r1, vget_high_u8(p0));
+        st8(r2, vget_high_u8(q0));
     }
 
     #[target_feature(enable = "neon")]
@@ -795,12 +762,12 @@ simd_entry! {
         cr: &mut PlaneCursorMut<'_>,
         alpha: i32,
         beta: i32,
-        tc: &[i8; 4],
+        tc_w: u32,
         _token: NeonToken,
     ) {
         let (mut sb, mut sr) = (cb.span_mut::<4, 8>(0, -2), cr.span_mut::<4, 8>(0, -2));
         let (t0, mut t1, mut t2, t3) = load_chroma_4x8_transposed(&sb.as_ref(), &sr.as_ref());
-        let (mod_cb, mod_cr) = chroma_lt4_vec(t0, &mut t1, &mut t2, t3, alpha, beta, tc);
+        let (mod_cb, mod_cr) = chroma_lt4_vec(t0, &mut t1, &mut t2, t3, alpha, beta, tc_w);
         if mod_cb {
             store_chroma_4x8_pairs(&mut sb, vzip1q_u8(t1, t2));
         }
@@ -869,7 +836,7 @@ simd_entry! {
         cbcr: &mut PlaneCursorMut<'_>,
         alpha: i32,
         beta: i32,
-        tc: &[i8; 4],
+        tc_w: u32,
         _token: NeonToken,
     ) {
         let mut s = cbcr.span_mut::<8, 4>(-2, 0);
@@ -883,7 +850,7 @@ simd_entry! {
         let mut p0 = ld8_dup(r1);
         let mut q0 = ld8_dup(r2);
         let q1 = ld8_dup(r3);
-        let (modified, _) = chroma_lt4_vec(p1, &mut p0, &mut q0, q1, alpha, beta, tc);
+        let (modified, _) = chroma_lt4_vec(p1, &mut p0, &mut q0, q1, alpha, beta, tc_w);
         if modified {
             st8(r1, vget_low_u8(p0));
             st8(r2, vget_low_u8(q0));
@@ -895,12 +862,12 @@ simd_entry! {
         cbcr: &mut PlaneCursorMut<'_>,
         alpha: i32,
         beta: i32,
-        tc: &[i8; 4],
+        tc_w: u32,
         _token: NeonToken,
     ) {
         let mut s = cbcr.span_mut::<4, 8>(0, -2);
         let (t0, mut t1, mut t2, t3) = load_chroma42_4x8_transposed(&s.as_ref());
-        let (modified, _) = chroma_lt4_vec(t0, &mut t1, &mut t2, t3, alpha, beta, tc);
+        let (modified, _) = chroma_lt4_vec(t0, &mut t1, &mut t2, t3, alpha, beta, tc_w);
         if modified {
             store_chroma_4x8_pairs(&mut s, vzip1q_u8(t1, t2));
         }
@@ -948,15 +915,179 @@ simd_entry! {
 }
 
 // ============================================================================
-// The edge-direction wrappers
+// Out-of-line H/V entry points & inlined edge-direction wrappers
 // ============================================================================
 //
 // Preconditions: the scalar twin addresses in flat byte offsets, so any `(step_x, step_y)`
 // pair is meaningful to it. These wrappers address in 2D through the cursor, so the
 // direction guard testing `step_y == 1` / `step_x == 1` is only half the contract: the
 // other step must also be the cursor's own stride, which the `debug_assert!`s keep true.
+//
+// The public wrappers are `#[inline(always)]` so callers with compile-time H vs V
+// direction fold away the branch and pass `tc_w: u32` in a register without inlining
+// the NEON bodies into every macroblock call site.
+
+#[inline(never)]
+fn deblock_luma_lt4_h_call(pix: &mut PlaneCursorMut<'_>, alpha: i32, beta: i32, tc_w: u32) {
+    deblock_luma_lt4_h(pix, alpha, beta, tc_w, neon_token());
+}
+
+#[inline(never)]
+fn deblock_luma_lt4_v_call(pix: &mut PlaneCursorMut<'_>, alpha: i32, beta: i32, tc_w: u32) {
+    deblock_luma_lt4_v(pix, alpha, beta, tc_w, neon_token());
+}
+
+#[inline(never)]
+fn deblock_luma_eq4_h_call(pix: &mut PlaneCursorMut<'_>, alpha: i32, beta: i32) {
+    deblock_luma_eq4_h(pix, alpha, beta, neon_token());
+}
+
+#[inline(never)]
+fn deblock_luma_eq4_v_call(pix: &mut PlaneCursorMut<'_>, alpha: i32, beta: i32) {
+    deblock_luma_eq4_v(pix, alpha, beta, neon_token());
+}
+
+#[inline(never)]
+fn deblock_chroma_lt4_h_call(
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
+    alpha: i32,
+    beta: i32,
+    tc_w: u32,
+) {
+    deblock_chroma_lt4_h(cb, cr, alpha, beta, tc_w, neon_token());
+}
+
+#[inline(never)]
+fn deblock_chroma_lt4_v_call(
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
+    alpha: i32,
+    beta: i32,
+    tc_w: u32,
+) {
+    deblock_chroma_lt4_v(cb, cr, alpha, beta, tc_w, neon_token());
+}
+
+#[inline(never)]
+fn deblock_chroma_eq4_h_call(
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
+    alpha: i32,
+    beta: i32,
+) {
+    deblock_chroma_eq4_h(cb, cr, alpha, beta, neon_token());
+}
+
+#[inline(never)]
+fn deblock_chroma_eq4_v_call(
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
+    alpha: i32,
+    beta: i32,
+) {
+    deblock_chroma_eq4_v(cb, cr, alpha, beta, neon_token());
+}
+
+#[inline(never)]
+fn deblock_chroma_lt42_h_call(cbcr: &mut PlaneCursorMut<'_>, alpha: i32, beta: i32, tc_w: u32) {
+    deblock_chroma_lt42_h(cbcr, alpha, beta, tc_w, neon_token());
+}
+
+#[inline(never)]
+fn deblock_chroma_lt42_v_call(cbcr: &mut PlaneCursorMut<'_>, alpha: i32, beta: i32, tc_w: u32) {
+    deblock_chroma_lt42_v(cbcr, alpha, beta, tc_w, neon_token());
+}
+
+#[inline(never)]
+fn deblock_chroma_eq42_h_call(cbcr: &mut PlaneCursorMut<'_>, alpha: i32, beta: i32) {
+    deblock_chroma_eq42_h(cbcr, alpha, beta, neon_token());
+}
+
+#[inline(never)]
+fn deblock_chroma_eq42_v_call(cbcr: &mut PlaneCursorMut<'_>, alpha: i32, beta: i32) {
+    deblock_chroma_eq42_v(cbcr, alpha, beta, neon_token());
+}
+
+#[cold]
+#[inline(never)]
+fn deblock_luma_lt4_scalar_cold(
+    pix: &mut PlaneCursorMut<'_>,
+    step_x: isize,
+    step_y: isize,
+    alpha: i32,
+    beta: i32,
+    tc: &[i8; 4],
+) {
+    deblock_luma_lt4_scalar(pix, step_x, step_y, alpha, beta, tc);
+}
+
+#[cold]
+#[inline(never)]
+fn deblock_luma_eq4_scalar_cold(
+    pix: &mut PlaneCursorMut<'_>,
+    step_x: isize,
+    step_y: isize,
+    alpha: i32,
+    beta: i32,
+) {
+    deblock_luma_eq4_scalar(pix, step_x, step_y, alpha, beta);
+}
+
+#[cold]
+#[inline(never)]
+fn deblock_chroma_lt4_scalar_cold(
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
+    step_x: isize,
+    step_y: isize,
+    alpha: i32,
+    beta: i32,
+    tc: &[i8; 4],
+) {
+    deblock_chroma_lt4_scalar(cb, cr, step_x, step_y, alpha, beta, tc);
+}
+
+#[cold]
+#[inline(never)]
+fn deblock_chroma_eq4_scalar_cold(
+    cb: &mut PlaneCursorMut<'_>,
+    cr: &mut PlaneCursorMut<'_>,
+    step_x: isize,
+    step_y: isize,
+    alpha: i32,
+    beta: i32,
+) {
+    deblock_chroma_eq4_scalar(cb, cr, step_x, step_y, alpha, beta);
+}
+
+#[cold]
+#[inline(never)]
+fn deblock_chroma_lt42_scalar_cold(
+    cbcr: &mut PlaneCursorMut<'_>,
+    step_x: isize,
+    step_y: isize,
+    alpha: i32,
+    beta: i32,
+    tc: &[i8; 4],
+) {
+    deblock_chroma_lt42_scalar(cbcr, step_x, step_y, alpha, beta, tc);
+}
+
+#[cold]
+#[inline(never)]
+fn deblock_chroma_eq42_scalar_cold(
+    cbcr: &mut PlaneCursorMut<'_>,
+    step_x: isize,
+    step_y: isize,
+    alpha: i32,
+    beta: i32,
+) {
+    deblock_chroma_eq42_scalar(cbcr, step_x, step_y, alpha, beta);
+}
 
 /// `DeblockLumaLt4V_AArch64_neon` / `DeblockLumaLt4H_AArch64_neon`.
+#[inline(always)]
 pub fn deblock_luma_lt4(
     pix: &mut PlaneCursorMut<'_>,
     step_x: isize,
@@ -965,21 +1096,23 @@ pub fn deblock_luma_lt4(
     beta: i32,
     tc: &[i8; 4],
 ) {
-    if alpha <= 0 || beta <= 0 || (tc[0] < 0 && tc[1] < 0 && tc[2] < 0 && tc[3] < 0) {
+    let tc_w = tc_to_u32(tc);
+    if alpha <= 0 || beta <= 0 || all_tc_neg_u32(tc_w) {
         return;
     }
     if step_y == 1 && pix.stride() >= 16 {
         debug_assert_eq!(step_x, pix.stride() as isize);
-        deblock_luma_lt4_h(pix, alpha, beta, tc, neon_token());
+        deblock_luma_lt4_h_call(pix, alpha, beta, tc_w);
     } else if step_x == 1 && pix.stride() >= 8 {
         debug_assert_eq!(step_y, pix.stride() as isize);
-        deblock_luma_lt4_v(pix, alpha, beta, tc, neon_token());
+        deblock_luma_lt4_v_call(pix, alpha, beta, tc_w);
     } else {
-        deblock_luma_lt4_scalar(pix, step_x, step_y, alpha, beta, tc);
+        deblock_luma_lt4_scalar_cold(pix, step_x, step_y, alpha, beta, tc);
     }
 }
 
 /// `DeblockLumaEq4V_AArch64_neon` / `DeblockLumaEq4H_AArch64_neon`.
+#[inline(always)]
 pub fn deblock_luma_eq4(
     pix: &mut PlaneCursorMut<'_>,
     step_x: isize,
@@ -992,16 +1125,17 @@ pub fn deblock_luma_eq4(
     }
     if step_y == 1 && pix.stride() >= 16 {
         debug_assert_eq!(step_x, pix.stride() as isize);
-        deblock_luma_eq4_h(pix, alpha, beta, neon_token());
+        deblock_luma_eq4_h_call(pix, alpha, beta);
     } else if step_x == 1 && pix.stride() >= 8 {
         debug_assert_eq!(step_y, pix.stride() as isize);
-        deblock_luma_eq4_v(pix, alpha, beta, neon_token());
+        deblock_luma_eq4_v_call(pix, alpha, beta);
     } else {
-        deblock_luma_eq4_scalar(pix, step_x, step_y, alpha, beta);
+        deblock_luma_eq4_scalar_cold(pix, step_x, step_y, alpha, beta);
     }
 }
 
 /// `DeblockChromaLt4V_AArch64_neon` / `DeblockChromaLt4H_AArch64_neon`.
+#[inline(always)]
 pub fn deblock_chroma_lt4(
     cb: &mut PlaneCursorMut<'_>,
     cr: &mut PlaneCursorMut<'_>,
@@ -1011,23 +1145,25 @@ pub fn deblock_chroma_lt4(
     beta: i32,
     tc: &[i8; 4],
 ) {
-    if alpha <= 0 || beta <= 0 || (tc[0] <= 0 && tc[1] <= 0 && tc[2] <= 0 && tc[3] <= 0) {
+    let tc_w = tc_to_u32(tc);
+    if alpha <= 0 || beta <= 0 || all_tc_non_pos_u32(tc_w) {
         return;
     }
     if step_y == 1 && cb.stride() >= 8 && cr.stride() >= 8 {
         debug_assert_eq!(step_x, cb.stride() as isize);
         debug_assert_eq!(step_x, cr.stride() as isize);
-        deblock_chroma_lt4_h(cb, cr, alpha, beta, tc, neon_token());
+        deblock_chroma_lt4_h_call(cb, cr, alpha, beta, tc_w);
     } else if step_x == 1 && cb.stride() >= 4 && cr.stride() >= 4 {
         debug_assert_eq!(step_y, cb.stride() as isize);
         debug_assert_eq!(step_y, cr.stride() as isize);
-        deblock_chroma_lt4_v(cb, cr, alpha, beta, tc, neon_token());
+        deblock_chroma_lt4_v_call(cb, cr, alpha, beta, tc_w);
     } else {
-        deblock_chroma_lt4_scalar(cb, cr, step_x, step_y, alpha, beta, tc);
+        deblock_chroma_lt4_scalar_cold(cb, cr, step_x, step_y, alpha, beta, tc);
     }
 }
 
 /// `DeblockChromaEq4V_AArch64_neon` / `DeblockChromaEq4H_AArch64_neon`.
+#[inline(always)]
 pub fn deblock_chroma_eq4(
     cb: &mut PlaneCursorMut<'_>,
     cr: &mut PlaneCursorMut<'_>,
@@ -1042,13 +1178,13 @@ pub fn deblock_chroma_eq4(
     if step_y == 1 && cb.stride() >= 8 && cr.stride() >= 8 {
         debug_assert_eq!(step_x, cb.stride() as isize);
         debug_assert_eq!(step_x, cr.stride() as isize);
-        deblock_chroma_eq4_h(cb, cr, alpha, beta, neon_token());
+        deblock_chroma_eq4_h_call(cb, cr, alpha, beta);
     } else if step_x == 1 && cb.stride() >= 4 && cr.stride() >= 4 {
         debug_assert_eq!(step_y, cb.stride() as isize);
         debug_assert_eq!(step_y, cr.stride() as isize);
-        deblock_chroma_eq4_v(cb, cr, alpha, beta, neon_token());
+        deblock_chroma_eq4_v_call(cb, cr, alpha, beta);
     } else {
-        deblock_chroma_eq4_scalar(cb, cr, step_x, step_y, alpha, beta);
+        deblock_chroma_eq4_scalar_cold(cb, cr, step_x, step_y, alpha, beta);
     }
 }
 
@@ -1064,6 +1200,7 @@ pub fn deblock_chroma_eq4(
 // taps duplicated into both halves. Only the low half is written back.
 
 /// `DeblockChromaLt4V2_c` / `DeblockChromaLt4H2_c`, on one plane.
+#[inline(always)]
 pub fn deblock_chroma_lt42(
     cbcr: &mut PlaneCursorMut<'_>,
     step_x: isize,
@@ -1072,22 +1209,23 @@ pub fn deblock_chroma_lt42(
     beta: i32,
     tc: &[i8; 4],
 ) {
-    if alpha <= 0 || beta <= 0 || (tc[0] <= 0 && tc[1] <= 0 && tc[2] <= 0 && tc[3] <= 0) {
+    let tc_w = tc_to_u32(tc);
+    if alpha <= 0 || beta <= 0 || all_tc_non_pos_u32(tc_w) {
         return;
     }
-    let tok = neon_token();
     if step_y == 1 && cbcr.stride() >= 8 {
         debug_assert_eq!(step_x, cbcr.stride() as isize);
-        deblock_chroma_lt42_h(cbcr, alpha, beta, tc, tok);
+        deblock_chroma_lt42_h_call(cbcr, alpha, beta, tc_w);
     } else if step_x == 1 && cbcr.stride() >= 4 {
         debug_assert_eq!(step_y, cbcr.stride() as isize);
-        deblock_chroma_lt42_v(cbcr, alpha, beta, tc, tok);
+        deblock_chroma_lt42_v_call(cbcr, alpha, beta, tc_w);
     } else {
-        deblock_chroma_lt42_scalar(cbcr, step_x, step_y, alpha, beta, tc);
+        deblock_chroma_lt42_scalar_cold(cbcr, step_x, step_y, alpha, beta, tc);
     }
 }
 
 /// `DeblockChromaEq4V2_c` / `DeblockChromaEq4H2_c`, on one plane.
+#[inline(always)]
 pub fn deblock_chroma_eq42(
     cbcr: &mut PlaneCursorMut<'_>,
     step_x: isize,
@@ -1098,15 +1236,14 @@ pub fn deblock_chroma_eq42(
     if alpha <= 0 || beta <= 0 {
         return;
     }
-    let tok = neon_token();
     if step_y == 1 && cbcr.stride() >= 8 {
         debug_assert_eq!(step_x, cbcr.stride() as isize);
-        deblock_chroma_eq42_h(cbcr, alpha, beta, tok);
+        deblock_chroma_eq42_h_call(cbcr, alpha, beta);
     } else if step_x == 1 && cbcr.stride() >= 4 {
         debug_assert_eq!(step_y, cbcr.stride() as isize);
-        deblock_chroma_eq42_v(cbcr, alpha, beta, tok);
+        deblock_chroma_eq42_v_call(cbcr, alpha, beta);
     } else {
-        deblock_chroma_eq42_scalar(cbcr, step_x, step_y, alpha, beta);
+        deblock_chroma_eq42_scalar_cold(cbcr, step_x, step_y, alpha, beta);
     }
 }
 
@@ -1251,6 +1388,49 @@ pub fn bs_calc(
     bs: &mut [[[u8; 4]; 4]; 2],
 ) {
     bs_calc_neon(cur_nzc, cur_mv, left, top, inside, bs, neon_token())
+}
+
+/// For four `[dx, dy]` MV pairs, returns a packed `u32` whose byte `k` is `1` iff
+/// `|a[k][0] - b[k][0]| >= 4 || |a[k][1] - b[k][1]| >= 4`, else `0`.
+#[inline(always)]
+pub fn mv_diff_ge4_x4(a: &[[i16; 2]; 4], b: &[[i16; 2]; 4]) -> u32 {
+    mv_diff_ge4_x4_neon(a, b, neon_token())
+}
+
+/// Logical OR of `mv_diff_ge4_x4(a0, b0)` and `mv_diff_ge4_x4(a1, b1)`.
+#[inline(always)]
+pub fn mv_diff_ge4_pair_x4(
+    a0: &[[i16; 2]; 4],
+    b0: &[[i16; 2]; 4],
+    a1: &[[i16; 2]; 4],
+    b1: &[[i16; 2]; 4],
+) -> u32 {
+    mv_diff_ge4_pair_x4_neon(a0, b0, a1, b1, neon_token())
+}
+
+simd_entry! {
+#[target_feature(enable = "neon")]
+fn mv_diff_ge4_x4_neon(a: &[[i16; 2]; 4], b: &[[i16; 2]; 4], _token: NeonToken) -> u32 {
+    let gt = mv_ge4(ld8_i16(a.as_flattened()), ld8_i16(b.as_flattened()));
+    let pair = vpmaxq_u16(gt, gt);
+    let bytes = vand_u8(vmovn_u16(pair), vdup_n_u8(1));
+    vget_lane_u32::<0>(vreinterpret_u32_u8(bytes))
+}
+
+#[target_feature(enable = "neon")]
+fn mv_diff_ge4_pair_x4_neon(
+    a0: &[[i16; 2]; 4],
+    b0: &[[i16; 2]; 4],
+    a1: &[[i16; 2]; 4],
+    b1: &[[i16; 2]; 4],
+    _token: NeonToken,
+) -> u32 {
+    let gt0 = mv_ge4(ld8_i16(a0.as_flattened()), ld8_i16(b0.as_flattened()));
+    let gt1 = mv_ge4(ld8_i16(a1.as_flattened()), ld8_i16(b1.as_flattened()));
+    let pair = vpmaxq_u16(vorrq_u16(gt0, gt1), vdupq_n_u16(0));
+    let bytes = vand_u8(vmovn_u16(pair), vdup_n_u8(1));
+    vget_lane_u32::<0>(vreinterpret_u32_u8(bytes))
+}
 }
 
 simd_entry! {

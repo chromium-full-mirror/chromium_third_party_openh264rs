@@ -70,8 +70,20 @@
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 #![forbid(unsafe_code)]
 
-pub const WELS_CABAC_HALF: u64 = 0x01FE;
-pub const WELS_CABAC_QUARTER: u64 = 0x0100;
+pub const WELS_CABAC_HALF: u32 = 0x01FE;
+pub const WELS_CABAC_QUARTER: u32 = 0x0100;
+/// Bit position of the LSB of the 9-bit active CABAC interval inside `uiOffset`.
+///
+/// Layout of `uiOffset` (`u64`):
+/// - bits `48..=40`: active 9-bit interval (`low < range << 40`)
+/// - bits `39..=(s + 1)`: lookahead bitstream bits (`bits_left = 39 - s`)
+/// - bit `s`: trailing sentinel `1` bit (`0..=39`)
+/// - bits `(s - 1)..=0`: zeros
+///
+/// Shifting left on renorm/bypass moves the sentinel upward; `(low as u32) == 0` fires
+/// once `s >= 32` (every ~32 bits consumed — half as often as a 16-bit refill) with
+/// `2..=7` lookahead bits still buffered, eliminating the `iBitsLeft` register completely.
+const ACTIVE_SHIFT: u32 = 40;
 pub use crate::common::cabac_tables::{
     WELS_CONTEXT_COUNT, g_kiCabacGlobalContextIdx, g_kuiCabacRangeLps, g_kuiStateTransTable,
 };
@@ -99,23 +111,89 @@ pub const g_kRenormTable256: [u8; 256] = [
 
 pub const g_kMvdBinPos2Ctx: [i16; 8] = [0, 1, 2, 3, 3, 3, 3, 3];
 
-#[repr(C)]
+/// Packed CABAC context state: `(uiState << 1) | uiMPS` (`0..=127`).
+///
+/// Storing state and MPS in a single byte halves context-table footprint (920 B → 460 B)
+/// and lets [`CABAC_RANGE_LPS_FLAT`] and [`CABAC_NEXT_STATE`] execute without branches.
+#[repr(transparent)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
-pub struct SWelsCabacCtx {
-    pub uiState: u8,
-    pub uiMPS: u8,
+pub struct SWelsCabacCtx(pub u8);
+
+impl SWelsCabacCtx {
+    #[inline(always)]
+    pub const fn new(state: u8, mps: u8) -> Self {
+        Self(((state & 0x3f) << 1) | (mps & 1))
+    }
 }
+
+/// Single-base lookup table struct so every inlined `decode_bin` shares one RIP-relative
+/// base register across all three table accesses.
+#[repr(C)]
+struct CabacTables {
+    /// Branchless renormalization shift for `new_range in 0..512`:
+    /// `0` for `new_range >= 256` and `g_kRenormTable256[new_range]` (`1..=6`) for `< 256`.
+    norm_shift: [u8; 512],
+    /// Flat LPS range indexed by `((range & 0xC0) << 1) + ctx.0` (max `384 + 255 = 639 < 640`,
+    /// so Rust elides the bounds check without an extra `& 0x7F` mask).
+    range_lps: [u8; 640],
+    /// Unified 256-byte context transition table indexed by `flipped = is_lps ? !ctx.0 : ctx.0`:
+    /// - `0..=127` (MPS): MPS transition (`flipped & 1 == mps == decoded bit`)
+    /// - `128..=255` (LPS, `255 - ctx.0`): LPS transition including the `state == 0` MPS flip
+    ///   (`flipped & 1 == mps ^ 1 == decoded bit`)
+    next_state: [u8; 256],
+}
+
+const fn build_cabac_tables() -> CabacTables {
+    let mut norm_shift = [0u8; 512];
+    let mut r = 0usize;
+    while r < 256 {
+        norm_shift[r] = g_kRenormTable256[r];
+        r += 1;
+    }
+
+    let mut range_lps = [0u8; 640];
+    let mut q = 0usize;
+    while q < 4 {
+        let mut sm = 0usize;
+        while sm < 128 {
+            range_lps[(q << 7) + sm] = g_kuiCabacRangeLps[sm >> 1][q];
+            sm += 1;
+        }
+        q += 1;
+    }
+
+    let mut next_state = [0u8; 256];
+    let mut sm = 0usize;
+    while sm < 128 {
+        let state = sm >> 1;
+        let mps = (sm & 1) as u8;
+        // MPS: flipped == sm
+        next_state[sm] = (g_kuiStateTransTable[state][1] << 1) | mps;
+        // LPS: flipped == !sm (255 - sm); flip MPS when state == 0
+        let lps_mps = mps ^ if state == 0 { 1 } else { 0 };
+        next_state[sm ^ 0xFF] = (g_kuiStateTransTable[state][0] << 1) | lps_mps;
+        sm += 1;
+    }
+
+    CabacTables {
+        norm_shift,
+        range_lps,
+        next_state,
+    }
+}
+
+static CABAC_TABLES: CabacTables = build_cabac_tables();
 
 /// The decoder context's four CABAC model tables — `sWelsCabacContexts`'s own type.
 pub type CabacModelTables = [[[SWelsCabacCtx; WELS_CONTEXT_COUNT]; WELS_QP_MAX as usize + 1]; 4];
 
 /// The arithmetic-decoding engine state — a **detached position**.
 ///
-/// `uiRange`, `uiOffset` and `iBitsLeft` are the arithmetic state; `pos` replaces the
-/// C++ pointer triple `pBuffStart`/`pBuffCurr`/`pBuffEnd`. The buffer is the caller's
-/// and is passed per call, and its RBSP end is `buf.len()` of the window
-/// ([`RawDataBuffer::rbsp_window`]). Field order matters: `uiRange` and `uiOffset` stay
-/// adjacent so they load as a pair.
+/// `uiRange` and `uiOffset` are the arithmetic state (`uiOffset` packs the 9 active
+/// bits, the buffered lookahead bits, and a trailing sentinel `1` bit whose position
+/// encodes `bits_left`); `pos` replaces the C++ pointer triple
+/// `pBuffStart`/`pBuffCurr`/`pBuffEnd`. The buffer is the caller's and is passed per
+/// call, and its RBSP end is `buf.len()` of the window ([`RawDataBuffer::rbsp_window`]).
 ///
 /// `SWelsCabacDecEngine::default()` zeroes this at allocation, and a zeroed
 /// engine is inert rather than null-pointered: `pos = 0` with an empty window takes the
@@ -123,20 +201,15 @@ pub type CabacModelTables = [[[SWelsCabacCtx; WELS_CONTEXT_COUNT]; WELS_QP_MAX a
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
 pub struct SWelsCabacDecEngine {
-    pub uiRange: u64,
     pub uiOffset: u64,
-    pub iBitsLeft: i32,
-    /// Byte offset into the slice's RBSP — the C++ `pBuffCurr - pBuffStart`.
     pub pos: usize,
+    pub uiRange: u32,
 }
 
 pub use crate::decoder::bit_stream::{BsReader, RawDataBuffer};
 
 const fn build_cabac_model_tables() -> CabacModelTables {
-    let mut contexts = [[[SWelsCabacCtx {
-        uiState: 0,
-        uiMPS: 0,
-    }; WELS_CONTEXT_COUNT]; WELS_QP_MAX as usize + 1]; 4];
+    let mut contexts = [[[SWelsCabacCtx(0); WELS_CONTEXT_COUNT]; WELS_QP_MAX as usize + 1]; 4];
     let mut iModel = 0;
     while iModel < 4 {
         let mut iQp = 0i32;
@@ -151,10 +224,7 @@ const fn build_cabac_model_tables() -> CabacModelTables {
                 } else {
                     ((iPreCtxState - 64) as u8, 1)
                 };
-                contexts[iModel][iQp as usize][iIdx] = SWelsCabacCtx {
-                    uiState: uiStateIdx,
-                    uiMPS: uiValMps,
-                };
+                contexts[iModel][iQp as usize][iIdx] = SWelsCabacCtx::new(uiStateIdx, uiValMps);
                 iIdx += 1;
             }
             iQp += 1;
@@ -240,8 +310,9 @@ pub fn InitCabacDecEngineFromBS(
         uiOffset <<= 16;
         uiOffset |= ((b[3] as u64) << 8) | (b[4] as u64);
 
-        pDecEngine.uiOffset = uiOffset;
-        pDecEngine.iBitsLeft = 31;
+        // Place the 40 primed bits at `48..=9` (9 active bits at `48..=40`, 31 lookahead
+        // bits at `39..=9`) with the trailing sentinel `1` at bit `8` (`bits_left = 31`).
+        pDecEngine.uiOffset = ((uiOffset << 1) | 1) << 8;
         pDecEngine.pos = curr + 5;
         pDecEngine.uiRange = WELS_CABAC_HALF;
         pBsAux.cursor.hand_off_to_cabac();
@@ -263,11 +334,12 @@ pub fn InitCabacDecEngineFromBS(
 #[inline]
 pub fn RestoreCabacDecEngineToBS(pDecEngine: &mut SWelsCabacDecEngine, pBsAux: &mut BsReader) {
     {
-        let back = (pDecEngine.iBitsLeft >> 3) as isize;
+        let bits_left = pDecEngine.bits_left();
+        let back = (bits_left >> 3) as isize;
         let pos = pDecEngine.pos as isize - back;
         debug_assert!(pos >= 0, "CABAC restore rewind underflows: pos {}", pos);
         pDecEngine.pos = pos as usize;
-        pDecEngine.iBitsLeft = 0;
+        pDecEngine.uiOffset = 0;
         pBsAux.cursor.restore_from_cabac(pDecEngine.pos);
     }
 }
@@ -289,10 +361,9 @@ pub fn RestoreCabacDecEngineToBS(pDecEngine: &mut SWelsCabacDecEngine, pBsAux: &
 /// disjoint partition, so the order is free. The final `else` is `tail.len() == 1` — `0`
 /// was rejected by the guard above — and its `tail[0]` folds on that fact.
 ///
-/// Refills are deliberately outlined behind the `#[cold] #[inline(never)]` helpers
-/// (`refill_cabac_bin` / `refill_cabac_bypass`) so the hot bin decoders stay small;
-/// `#[inline(always)]` inlines `Read32BitsCabac` into those cold helpers without an extra
-/// call frame.
+/// Refills are deliberately outlined behind the `#[cold] #[inline(never)]` helper
+/// (`refill_cabac_sentinel`) so the hot bin decoders stay small; `#[inline(always)]`
+/// inlines `Read32BitsCabac` into that cold helper without an extra call frame.
 #[inline(always)]
 pub fn Read32BitsCabac(
     win: &[u8],
@@ -330,32 +401,234 @@ pub fn Read32BitsCabac(
 
 #[cold]
 #[inline(never)]
-fn refill_cabac_bin(win: &[u8], pDecEngine: &mut SWelsCabacDecEngine) -> i32 {
+fn refill_cabac_sentinel(win: &[u8], pos: usize, low: u64) -> Result<(usize, u64), i32> {
+    let s = low.trailing_zeros();
+    if s >= 64 {
+        return Err(GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_CABAC_NO_BS_TO_READ));
+    }
+    let mut tmp = SWelsCabacDecEngine {
+        uiOffset: low,
+        pos,
+        uiRange: 0,
+    };
     let mut uiVal: u32 = 0;
     let mut iNumBitsRead: i32 = 0;
-    let iErrorInfo = Read32BitsCabac(win, pDecEngine, &mut uiVal, &mut iNumBitsRead);
-    pDecEngine.uiOffset = (pDecEngine.uiOffset << iNumBitsRead) | (uiVal as u64);
-    pDecEngine.iBitsLeft += iNumBitsRead;
-    if iErrorInfo != 0 && pDecEngine.iBitsLeft < 0 {
-        return iErrorInfo;
+    let iErrorInfo = Read32BitsCabac(win, &mut tmp, &mut uiVal, &mut iNumBitsRead);
+    if iNumBitsRead > 0 {
+        let n = iNumBitsRead as u32;
+        // Clear the old sentinel at bit `s` (>= 32), insert `n` new bits at `s..=(s - n + 1)`,
+        // and place the new sentinel at bit `s - n` (>= 0).
+        let clean_low = low ^ (1u64 << s);
+        let s_new = s - n;
+        let refilled = clean_low | ((((uiVal as u64) << 1) | 1) << s_new);
+        if iErrorInfo != 0 && s_new >= ACTIVE_SHIFT {
+            return Err(iErrorInfo);
+        }
+        Ok((tmp.pos, refilled))
+    } else {
+        if iErrorInfo != 0 && s >= ACTIVE_SHIFT {
+            return Err(iErrorInfo);
+        }
+        Ok((tmp.pos, low))
     }
-    ERR_NONE
 }
 
 #[cold]
 #[inline(never)]
-fn refill_cabac_bypass(
+fn decode_exp_bypass_vals(
     win: &[u8],
-    pDecEngine: &mut SWelsCabacDecEngine,
-    uiOffset: u64,
-) -> Result<(u64, i32), i32> {
-    let mut uiVal: u32 = 0;
-    let mut iNumBitsRead: i32 = 0;
-    let iErrorInfo = Read32BitsCabac(win, pDecEngine, &mut uiVal, &mut iNumBitsRead);
-    if iErrorInfo != 0 && iNumBitsRead == 0 {
-        return Err(iErrorInfo);
+    pos: usize,
+    range: u32,
+    low: u64,
+    mut iCount: i32,
+) -> Result<(u32, usize, u64), i32> {
+    let mut eng = SWelsCabacDecEngine {
+        uiOffset: low,
+        pos,
+        uiRange: range,
+    };
+    let mut iSymTmp: i32 = 0;
+    let mut iSymTmp2: i32 = 0;
+
+    loop {
+        let uiCode = eng.decode_bypass(win)?;
+        if uiCode == 1 {
+            iSymTmp += 1 << iCount;
+            iCount += 1;
+        }
+        if uiCode == 0 || iCount == 16 {
+            break;
+        }
     }
-    Ok(((uiOffset << iNumBitsRead) | (uiVal as u64), iNumBitsRead))
+
+    if iCount == 16 {
+        return Err(GENERATE_ERROR_NO(
+            ERR_LEVEL_MB_DATA,
+            ERR_CABAC_UNEXPECTED_VALUE,
+        ));
+    }
+
+    while iCount > 0 {
+        iCount -= 1;
+        let uiCode = eng.decode_bypass(win)?;
+        iSymTmp2 = (iSymTmp2 << 1) | (uiCode as i32);
+    }
+
+    Ok(((iSymTmp + iSymTmp2) as u32, eng.pos, eng.uiOffset))
+}
+
+impl SWelsCabacDecEngine {
+    /// Number of buffered lookahead bits below the 9-bit active interval.
+    #[inline(always)]
+    pub fn bits_left(&self) -> i32 {
+        if self.uiOffset == 0 {
+            0
+        } else {
+            (ACTIVE_SHIFT as i32 - 1) - (self.uiOffset.trailing_zeros() as i32)
+        }
+    }
+
+    /// Decodes one context-adaptive bin with branchless LPS/MPS selection and renorm.
+    #[inline(always)]
+    pub fn decode_bin(&mut self, win: &[u8], ctx: &mut SWelsCabacCtx) -> Result<u32, i32> {
+        let state_mps = ctx.0;
+        let range = self.uiRange;
+        let low = self.uiOffset;
+
+        let idx = ((range as usize & 0xC0) << 1) + (state_mps as usize);
+        let range_lps = CABAC_TABLES.range_lps[idx] as u32;
+        let range_mps = range.wrapping_sub(range_lps);
+        let range_mps_shifted = (range_mps as u64) << ACTIVE_SHIFT;
+
+        let is_lps = low >= range_mps_shifted;
+        let new_low =
+            core::hint::select_unpredictable(is_lps, low.wrapping_sub(range_mps_shifted), low);
+        let new_range = core::hint::select_unpredictable(is_lps, range_lps, range_mps);
+        let flipped = core::hint::select_unpredictable(is_lps, !state_mps, state_mps);
+
+        ctx.0 = CABAC_TABLES.next_state[flipped as usize];
+        let bit = (flipped & 1) as u32;
+
+        let renorm = CABAC_TABLES.norm_shift[(new_range as usize) & 0x1FF] as u32;
+        self.uiRange = new_range << renorm;
+        let shifted_low = new_low << renorm;
+        if (shifted_low as u32) == 0 {
+            let (new_pos, refilled_low) = refill_cabac_sentinel(win, self.pos, shifted_low)?;
+            self.pos = new_pos;
+            self.uiOffset = refilled_low;
+        } else {
+            self.uiOffset = shifted_low;
+        }
+        Ok(bit)
+    }
+
+    /// Decodes one equiprobable bypass bin without branching on the decoded bit.
+    #[inline(always)]
+    pub fn decode_bypass(&mut self, win: &[u8]) -> Result<u32, i32> {
+        let low2 = self.uiOffset << 1;
+        let range_shifted = (self.uiRange as u64) << ACTIVE_SHIFT;
+        let is_one = low2 >= range_shifted;
+        let one_mask = (is_one as u64).wrapping_neg();
+        let next_low = low2.wrapping_sub(range_shifted & one_mask);
+        if (next_low as u32) == 0 {
+            let (new_pos, refilled_low) = refill_cabac_sentinel(win, self.pos, next_low)?;
+            self.pos = new_pos;
+            self.uiOffset = refilled_low;
+        } else {
+            self.uiOffset = next_low;
+        }
+        Ok(is_one as u32)
+    }
+
+    /// Decodes one bypass sign bit and conditionally negates `val` without branching.
+    #[inline(always)]
+    pub fn decode_bypass_sign(&mut self, win: &[u8], val: i32) -> Result<i32, i32> {
+        let low2 = self.uiOffset << 1;
+        let range_shifted = (self.uiRange as u64) << ACTIVE_SHIFT;
+        let is_neg = low2 >= range_shifted;
+        let neg_mask = (is_neg as u64).wrapping_neg();
+        let next_low = low2.wrapping_sub(range_shifted & neg_mask);
+        if (next_low as u32) == 0 {
+            let (new_pos, refilled_low) = refill_cabac_sentinel(win, self.pos, next_low)?;
+            self.pos = new_pos;
+            self.uiOffset = refilled_low;
+        } else {
+            self.uiOffset = next_low;
+        }
+        let sign_mask = neg_mask as i32;
+        Ok((val ^ sign_mask).wrapping_sub(sign_mask))
+    }
+
+    #[inline(always)]
+    pub fn decode_exp_bypass(&mut self, win: &[u8], iCount: i32) -> Result<u32, i32> {
+        let (val, new_pos, new_low) =
+            decode_exp_bypass_vals(win, self.pos, self.uiRange, self.uiOffset, iCount)?;
+        self.pos = new_pos;
+        self.uiOffset = new_low;
+        Ok(val)
+    }
+
+    #[inline(always)]
+    pub fn decode_ueg_level(&mut self, win: &[u8], ctx: &mut SWelsCabacCtx) -> Result<u32, i32> {
+        let mut uiCode: u32 = 0;
+        while uiCode < 13 {
+            if self.decode_bin(win, ctx)? == 0 {
+                return Ok(uiCode);
+            }
+            uiCode += 1;
+        }
+        let suffix = self.decode_exp_bypass(win, 0)?;
+        Ok(13 + suffix)
+    }
+
+    #[inline(always)]
+    pub fn decode_unary_bin(
+        &mut self,
+        win: &[u8],
+        pBinCtx: &mut [SWelsCabacCtx],
+        iCtxOffset: usize,
+    ) -> Result<u32, i32> {
+        if self.decode_bin(win, &mut pBinCtx[0])? == 0 {
+            return Ok(0);
+        }
+        let ctx_tail = &mut pBinCtx[iCtxOffset];
+        let mut sym_val: u32 = 0;
+        loop {
+            let code = self.decode_bin(win, ctx_tail)?;
+            sym_val += 1;
+            if code == 0 {
+                return Ok(sym_val);
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn decode_ueg_mv(
+        &mut self,
+        win: &[u8],
+        pBinCtx: &mut [SWelsCabacCtx; 4],
+    ) -> Result<u32, i32> {
+        if self.decode_bin(win, &mut pBinCtx[0])? == 0 {
+            return Ok(0);
+        }
+        let mut uiCount: usize = 1;
+        let mut code: u32 = 0;
+        let mut uiTmp: u32;
+        loop {
+            let ctx_offset = g_kMvdBinPos2Ctx[uiCount] as usize;
+            uiCount += 1;
+            uiTmp = self.decode_bin(win, &mut pBinCtx[ctx_offset & 3])?;
+            code += 1;
+            if uiTmp == 0 || uiCount == 8 {
+                break;
+            }
+        }
+        if uiTmp != 0 {
+            let suffix = self.decode_exp_bypass(win, 3)?;
+            code += suffix + 1;
+        }
+        Ok(code)
+    }
 }
 
 #[inline(always)]
@@ -365,86 +638,12 @@ pub fn DecodeBinCabac(
     pBinCtx: &mut SWelsCabacCtx,
     uiBit: &mut u32,
 ) -> i32 {
-    {
-        let uiState = (pBinCtx.uiState & 0x3f) as usize;
-        let mut uiBinVal = pBinCtx.uiMPS as u32;
-        let mut uiOffset = pDecEngine.uiOffset;
-        let mut uiRange = pDecEngine.uiRange;
-
-        let range_idx = ((uiRange >> 6) & 0x03) as usize;
-        let lps_u8 = g_kuiCabacRangeLps[uiState][range_idx];
-        let uiRangeLPS = lps_u8 as u64;
-        uiRange -= uiRangeLPS;
-
-        let iRenorm: i32;
-        if uiOffset >= (uiRange << pDecEngine.iBitsLeft) {
-            // LPS
-            uiOffset -= uiRange << pDecEngine.iBitsLeft;
-            uiBinVal ^= 1;
-            if uiState == 0 {
-                pBinCtx.uiMPS ^= 1;
-            }
-            pBinCtx.uiState = g_kuiStateTransTable[uiState][0];
-            iRenorm = g_kRenormTable256[lps_u8 as usize] as i32;
-            uiRange = uiRangeLPS << iRenorm;
-        } else {
-            // MPS
-            pBinCtx.uiState = g_kuiStateTransTable[uiState][1];
-            if uiRange >= WELS_CABAC_QUARTER {
-                pDecEngine.uiRange = uiRange;
-                *uiBit = uiBinVal;
-                return ERR_NONE;
-            }
-            uiRange <<= 1;
-            iRenorm = 1;
+    match pDecEngine.decode_bin(win, pBinCtx) {
+        Ok(bit) => {
+            *uiBit = bit;
+            ERR_NONE
         }
-
-        // Renorm
-        pDecEngine.uiRange = uiRange;
-        pDecEngine.iBitsLeft -= iRenorm;
-        pDecEngine.uiOffset = uiOffset;
-        *uiBit = uiBinVal;
-
-        if pDecEngine.iBitsLeft > 0 {
-            return ERR_NONE;
-        }
-
-        refill_cabac_bin(win, pDecEngine)
-    }
-}
-
-#[inline(always)]
-pub fn DecodeBypassCabac(
-    win: &[u8],
-    pDecEngine: &mut SWelsCabacDecEngine,
-    uiBinVal: &mut u32,
-) -> i32 {
-    {
-        let mut iBitsLeft = pDecEngine.iBitsLeft;
-        let mut uiOffset = pDecEngine.uiOffset;
-
-        if iBitsLeft <= 0 {
-            match refill_cabac_bypass(win, pDecEngine, uiOffset) {
-                Ok((new_offset, new_bits)) => {
-                    uiOffset = new_offset;
-                    iBitsLeft = new_bits;
-                }
-                Err(err) => return err,
-            }
-        }
-
-        iBitsLeft -= 1;
-        let uiRangeValue = pDecEngine.uiRange << iBitsLeft;
-        pDecEngine.iBitsLeft = iBitsLeft;
-        if uiOffset >= uiRangeValue {
-            pDecEngine.uiOffset = uiOffset - uiRangeValue;
-            *uiBinVal = 1;
-            return ERR_NONE;
-        }
-
-        pDecEngine.uiOffset = uiOffset;
-        *uiBinVal = 0;
-        ERR_NONE
+        Err(err) => err,
     }
 }
 
@@ -454,223 +653,36 @@ pub fn DecodeTerminateCabac(
     pDecEngine: &mut SWelsCabacDecEngine,
     uiBinVal: &mut u32,
 ) -> i32 {
-    {
-        let uiRange = pDecEngine.uiRange - 2;
-        let uiOffset = pDecEngine.uiOffset;
+    let uiRange = pDecEngine.uiRange - 2;
+    let uiOffset = pDecEngine.uiOffset;
 
-        if uiOffset >= (uiRange << pDecEngine.iBitsLeft) {
-            *uiBinVal = 1;
-        } else {
-            *uiBinVal = 0;
-            // Renorm
-            if uiRange < WELS_CABAC_QUARTER {
-                let iRenorm = g_kRenormTable256[(uiRange as u8) as usize] as i32;
-                pDecEngine.uiRange = uiRange << iRenorm;
-                pDecEngine.iBitsLeft -= iRenorm;
-                if pDecEngine.iBitsLeft < 0 {
-                    return refill_cabac_bin(win, pDecEngine);
+    if uiOffset >= ((uiRange as u64) << ACTIVE_SHIFT) {
+        *uiBinVal = 1;
+    } else {
+        *uiBinVal = 0;
+        // Renorm
+        if uiRange < WELS_CABAC_QUARTER {
+            let iRenorm = g_kRenormTable256[(uiRange as u8) as usize] as u32;
+            pDecEngine.uiRange = uiRange << iRenorm;
+            let shifted_low = uiOffset << iRenorm;
+            if (shifted_low as u32) == 0 {
+                match refill_cabac_sentinel(win, pDecEngine.pos, shifted_low) {
+                    Ok((new_pos, refilled_low)) => {
+                        pDecEngine.pos = new_pos;
+                        pDecEngine.uiOffset = refilled_low;
+                        return ERR_NONE;
+                    }
+                    Err(err) => return err,
                 }
-                return ERR_NONE;
-            } else {
-                pDecEngine.uiRange = uiRange;
-                return ERR_NONE;
             }
-        }
-        ERR_NONE
-    }
-}
-
-// 4. Unary parsing
-/// `pBinCtx` is indexed: `pBinCtx[0]` for the first bin and `pBinCtx[iCtxOffset]` for
-/// every bin after it, so the caller hands over exactly `iCtxOffset + 1` contexts.
-#[inline]
-pub fn DecodeUnaryBinCabac(
-    win: &[u8],
-    pDecEngine: &mut SWelsCabacDecEngine,
-    pBinCtx: &mut [SWelsCabacCtx],
-    iCtxOffset: i32,
-    uiSymVal: &mut u32,
-) -> i32 {
-    {
-        *uiSymVal = 0;
-        let mut uiFirstBin: u32 = 0;
-        let err = DecodeBinCabac(win, pDecEngine, &mut pBinCtx[0], &mut uiFirstBin);
-        if err != 0 {
-            return err;
-        }
-        if uiFirstBin == 0 {
-            *uiSymVal = 0;
+            pDecEngine.uiOffset = shifted_low;
+            return ERR_NONE;
+        } else {
+            pDecEngine.uiRange = uiRange;
             return ERR_NONE;
         }
-
-        let ctx_idx = iCtxOffset as usize;
-        let ctx_tail = &mut pBinCtx[ctx_idx];
-        let mut sym_val: u32 = 0;
-        loop {
-            let mut uiCode: u32 = 0;
-            let err = DecodeBinCabac(win, pDecEngine, ctx_tail, &mut uiCode);
-            if err != 0 {
-                return err;
-            }
-            sym_val += 1;
-            if uiCode == 0 {
-                break;
-            }
-        }
-        *uiSymVal = sym_val;
-        ERR_NONE
     }
-}
-
-// 5. EXGk parsing
-#[inline]
-pub fn DecodeExpBypassCabac(
-    win: &[u8],
-    pDecEngine: &mut SWelsCabacDecEngine,
-    mut iCount: i32,
-    uiSymVal: &mut u32,
-) -> i32 {
-    {
-        let mut uiCode: u32 = 0;
-        let mut iSymTmp: i32 = 0;
-        let mut iSymTmp2: i32 = 0;
-        *uiSymVal = 0;
-
-        loop {
-            let err = DecodeBypassCabac(win, pDecEngine, &mut uiCode);
-            if err != 0 {
-                return err;
-            }
-            if uiCode == 1 {
-                iSymTmp += 1 << iCount;
-                iCount += 1;
-            }
-            if uiCode == 0 || iCount == 16 {
-                break;
-            }
-        }
-
-        if iCount == 16 {
-            return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_CABAC_UNEXPECTED_VALUE);
-        }
-
-        while iCount > 0 {
-            iCount -= 1;
-            let err = DecodeBypassCabac(win, pDecEngine, &mut uiCode);
-            if err != 0 {
-                return err;
-            }
-            if uiCode == 1 {
-                iSymTmp2 |= 1 << iCount;
-            }
-        }
-
-        *uiSymVal = (iSymTmp + iSymTmp2) as u32;
-        ERR_NONE
-    }
-}
-
-#[inline]
-pub fn DecodeUEGLevelCabac(
-    win: &[u8],
-    pDecEngine: &mut SWelsCabacDecEngine,
-    pBinCtx: &mut SWelsCabacCtx,
-    uiBinVal: &mut u32,
-) -> u32 {
-    {
-        let mut uiCode: u32 = 0;
-        let err = DecodeBinCabac(win, pDecEngine, pBinCtx, &mut uiCode);
-        if err != 0 {
-            return err as u32;
-        }
-        if uiCode == 0 {
-            *uiBinVal = 0;
-            return ERR_NONE as u32;
-        }
-
-        let mut uiTmp: u32 = 0;
-        let mut uiCount: u32 = 1;
-        uiCode = 0;
-
-        loop {
-            let err = DecodeBinCabac(win, pDecEngine, pBinCtx, &mut uiTmp);
-            if err != 0 {
-                return err as u32;
-            }
-            uiCode += 1;
-            uiCount += 1;
-            if uiTmp == 0 || uiCount == 13 {
-                break;
-            }
-        }
-
-        if uiTmp != 0 {
-            let err = DecodeExpBypassCabac(win, pDecEngine, 0, &mut uiTmp);
-            if err != 0 {
-                return err as u32;
-            }
-            uiCode += uiTmp + 1;
-        }
-
-        *uiBinVal = uiCode;
-        ERR_NONE as u32
-    }
-}
-
-/// `pBinCtx` is indexed through `g_kMvdBinPos2Ctx`, whose largest entry is 3, so the
-/// caller hands over four contexts.
-#[inline]
-pub fn DecodeUEGMvCabac(
-    win: &[u8],
-    pDecEngine: &mut SWelsCabacDecEngine,
-    pBinCtx: &mut [SWelsCabacCtx],
-    _iMaxC: u32,
-    uiCode: &mut u32,
-) -> i32 {
-    {
-        let mut first_code: u32 = 0;
-        let err = DecodeBinCabac(
-            win,
-            pDecEngine,
-            &mut pBinCtx[g_kMvdBinPos2Ctx[0] as usize],
-            &mut first_code,
-        );
-        if err != 0 {
-            return err;
-        }
-        if first_code == 0 {
-            *uiCode = 0;
-            return ERR_NONE;
-        }
-
-        let mut uiTmp: u32 = 0;
-        let mut uiCount: usize = 1;
-        let mut code: u32 = 0;
-
-        loop {
-            let ctx_offset = g_kMvdBinPos2Ctx[uiCount] as usize;
-            uiCount += 1;
-            let err = DecodeBinCabac(win, pDecEngine, &mut pBinCtx[ctx_offset], &mut uiTmp);
-            if err != 0 {
-                return err;
-            }
-            code += 1;
-            if uiTmp == 0 || uiCount == 8 {
-                break;
-            }
-        }
-
-        if uiTmp != 0 {
-            let err = DecodeExpBypassCabac(win, pDecEngine, 3, &mut uiTmp);
-            if err != 0 {
-                return err;
-            }
-            code += uiTmp + 1;
-        }
-
-        *uiCode = code;
-        ERR_NONE
-    }
+    ERR_NONE
 }
 
 #[cfg(test)]
@@ -753,7 +765,7 @@ mod tests {
             // primed five bytes from there.
             let remaining_bytes = (((-left_before) >> 3) + 2) as usize;
             assert_eq!(engine.pos, pos_before - remaining_bytes + 5);
-            assert_eq!(engine.iBitsLeft, 31);
+            assert_eq!(engine.bits_left(), 31);
             assert_eq!(engine.uiRange, WELS_CABAC_HALF);
             // The handoff spent the cursor's accumulator, and the position is
             // untouched until the engine gives it back.
@@ -768,10 +780,7 @@ mod tests {
                 payload.len(),
                 "the window is the RBSP, not the allocation"
             );
-            let mut ctx = SWelsCabacCtx {
-                uiState: 20,
-                uiMPS: 1,
-            };
+            let mut ctx = SWelsCabacCtx::new(20, 1);
             let mut bit: u32 = 0;
             for _ in 0..64 {
                 assert_eq!(
@@ -780,7 +789,7 @@ mod tests {
                 );
             }
             let engine_pos = engine.pos;
-            let engine_bits = engine.iBitsLeft;
+            let engine_bits = engine.bits_left();
 
             RestoreCabacDecEngineToBS(&mut engine, &mut bs);
 
@@ -790,7 +799,7 @@ mod tests {
             assert_eq!(bs.cursor.cur_bits(), 0);
             assert_eq!(bs.cursor.left_bits(), 0);
             assert_eq!(bs.cursor.cavlc_bit_pos_state(), 0);
-            assert_eq!(engine.iBitsLeft, 0);
+            assert_eq!(engine.bits_left(), 0);
             // `len`/`bits` describe the RBSP and must survive the whole trip.
             assert_eq!(bs.cursor.len(), payload.len());
             assert_eq!(bs.cursor.bits(), (payload.len() * 8) as i32);

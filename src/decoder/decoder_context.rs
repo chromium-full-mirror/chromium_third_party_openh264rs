@@ -255,7 +255,7 @@ impl Default for SWelsDecoderSpsPpsCTX {
 
 pub use crate::decoder::picture::SPicture;
 
-pub use crate::decoder::pic_queue::{PicId, PicRefs, SPicBuff};
+pub use crate::decoder::pic_queue::{PicId, PicRefs, SPicBuff, SliceRefTable};
 
 /// The decoder picture buffer's three lists, as slot handles.
 ///

@@ -193,46 +193,177 @@ fn idct_col_butterfly_i32(
     (res0, res1, res2, res3)
 }
 
+#[target_feature(enable = "sse2")]
+#[inline]
+fn idct_one_4x4_vecs(r01: __m128i, r23: __m128i) -> [__m128i; 4] {
+    let row0 = r01;
+    let row1 = _mm_srli_si128::<8>(r01);
+    let row2 = r23;
+    let row3 = _mm_srli_si128::<8>(r23);
+
+    let (c0, c1, c2, c3) = transpose4(row0, row1, row2, row3);
+
+    let t0 = _mm_add_epi16(c0, c2);
+    let t1 = _mm_sub_epi16(c0, c2);
+    let t2 = _mm_sub_epi16(_mm_srai_epi16(c1, 1), c3);
+    let t3 = _mm_add_epi16(c1, _mm_srai_epi16(c3, 1));
+
+    let s0 = _mm_add_epi16(t0, t3);
+    let s1 = _mm_add_epi16(t1, t2);
+    let s2 = _mm_sub_epi16(t1, t2);
+    let s3 = _mm_sub_epi16(t0, t3);
+
+    let (r0, r1, r2, r3) = transpose4(s0, s1, s2, s3);
+
+    let s0_32 = _mm_srai_epi32(_mm_unpacklo_epi16(r0, r0), 16);
+    let s4_32 = _mm_srai_epi32(_mm_unpacklo_epi16(r1, r1), 16);
+    let s8_32 = _mm_srai_epi32(_mm_unpacklo_epi16(r2, r2), 16);
+    let s12_32 = _mm_srai_epi32(_mm_unpacklo_epi16(r3, r3), 16);
+
+    let (res0, res1, res2, res3) = idct_col_butterfly_i32(s0_32, s4_32, s8_32, s12_32);
+
+    let zero = _mm_setzero_si128();
+    [
+        _mm_packs_epi32(res0, zero),
+        _mm_packs_epi32(res1, zero),
+        _mm_packs_epi32(res2, zero),
+        _mm_packs_epi32(res3, zero),
+    ]
+}
+
+#[target_feature(enable = "sse2")]
+#[inline]
+fn idct_two_4x4_vecs(l01: __m128i, l23: __m128i, r01: __m128i, r23: __m128i) -> [__m128i; 4] {
+    let row0 = _mm_unpacklo_epi64(l01, r01);
+    let row1 = _mm_unpackhi_epi64(l01, r01);
+    let row2 = _mm_unpacklo_epi64(l23, r23);
+    let row3 = _mm_unpackhi_epi64(l23, r23);
+
+    let (c0, c1, c2, c3) = transpose8(row0, row1, row2, row3);
+
+    let t0 = _mm_add_epi16(c0, c2);
+    let t1 = _mm_sub_epi16(c0, c2);
+    let t2 = _mm_sub_epi16(_mm_srai_epi16(c1, 1), c3);
+    let t3 = _mm_add_epi16(c1, _mm_srai_epi16(c3, 1));
+
+    let s0 = _mm_add_epi16(t0, t3);
+    let s1 = _mm_add_epi16(t1, t2);
+    let s2 = _mm_sub_epi16(t1, t2);
+    let s3 = _mm_sub_epi16(t0, t3);
+
+    let (g0, g1, g2, g3) = transpose8(s0, s1, s2, s3);
+
+    let (l_res0, l_res1, l_res2, l_res3) = idct_col_butterfly_i32(
+        _mm_srai_epi32(_mm_unpacklo_epi16(g0, g0), 16),
+        _mm_srai_epi32(_mm_unpacklo_epi16(g1, g1), 16),
+        _mm_srai_epi32(_mm_unpacklo_epi16(g2, g2), 16),
+        _mm_srai_epi32(_mm_unpacklo_epi16(g3, g3), 16),
+    );
+    let (r_res0, r_res1, r_res2, r_res3) = idct_col_butterfly_i32(
+        _mm_srai_epi32(_mm_unpackhi_epi16(g0, g0), 16),
+        _mm_srai_epi32(_mm_unpackhi_epi16(g1, g1), 16),
+        _mm_srai_epi32(_mm_unpackhi_epi16(g2, g2), 16),
+        _mm_srai_epi32(_mm_unpackhi_epi16(g3, g3), 16),
+    );
+
+    [
+        _mm_packs_epi32(l_res0, r_res0),
+        _mm_packs_epi32(l_res1, r_res1),
+        _mm_packs_epi32(l_res2, r_res2),
+        _mm_packs_epi32(l_res3, r_res3),
+    ]
+}
+
+/// In-register transpose of an 8x8 matrix of 16-bit integers.
+#[target_feature(enable = "sse2")]
+#[inline]
+fn transpose8x8(r: [__m128i; 8]) -> [__m128i; 8] {
+    let t0 = _mm_unpacklo_epi16(r[0], r[1]);
+    let t1 = _mm_unpackhi_epi16(r[0], r[1]);
+    let t2 = _mm_unpacklo_epi16(r[2], r[3]);
+    let t3 = _mm_unpackhi_epi16(r[2], r[3]);
+    let t4 = _mm_unpacklo_epi16(r[4], r[5]);
+    let t5 = _mm_unpackhi_epi16(r[4], r[5]);
+    let t6 = _mm_unpacklo_epi16(r[6], r[7]);
+    let t7 = _mm_unpackhi_epi16(r[6], r[7]);
+
+    let u0 = _mm_unpacklo_epi32(t0, t2);
+    let u1 = _mm_unpackhi_epi32(t0, t2);
+    let u2 = _mm_unpacklo_epi32(t4, t6);
+    let u3 = _mm_unpackhi_epi32(t4, t6);
+    let u4 = _mm_unpacklo_epi32(t1, t3);
+    let u5 = _mm_unpackhi_epi32(t1, t3);
+    let u6 = _mm_unpacklo_epi32(t5, t7);
+    let u7 = _mm_unpackhi_epi32(t5, t7);
+
+    [
+        _mm_unpacklo_epi64(u0, u2),
+        _mm_unpackhi_epi64(u0, u2),
+        _mm_unpacklo_epi64(u1, u3),
+        _mm_unpackhi_epi64(u1, u3),
+        _mm_unpacklo_epi64(u4, u6),
+        _mm_unpackhi_epi64(u4, u6),
+        _mm_unpacklo_epi64(u5, u7),
+        _mm_unpackhi_epi64(u5, u7),
+    ]
+}
+
+/// 1D 8-point H.264 High-Profile IDCT butterfly over 8 parallel 16-bit lanes.
+///
+/// Every intermediate matches the scalar `as i16` wrapping semantics identically.
+#[target_feature(enable = "sse2")]
+#[inline]
+fn idct8_1d(p: [__m128i; 8]) -> [__m128i; 8] {
+    let a0 = _mm_add_epi16(p[0], p[4]);
+    let a1 = _mm_sub_epi16(p[0], p[4]);
+    let a2 = _mm_sub_epi16(p[6], _mm_srai_epi16(p[2], 1));
+    let a3 = _mm_add_epi16(p[2], _mm_srai_epi16(p[6], 1));
+
+    let b0 = _mm_add_epi16(a0, a3);
+    let b2 = _mm_sub_epi16(a1, a2);
+    let b4 = _mm_add_epi16(a1, a2);
+    let b6 = _mm_sub_epi16(a0, a3);
+
+    let o0 = _mm_sub_epi16(
+        _mm_sub_epi16(_mm_sub_epi16(p[5], p[3]), p[7]),
+        _mm_srai_epi16(p[7], 1),
+    );
+    let o1 = _mm_sub_epi16(
+        _mm_sub_epi16(_mm_add_epi16(p[1], p[7]), p[3]),
+        _mm_srai_epi16(p[3], 1),
+    );
+    let o2 = _mm_add_epi16(
+        _mm_add_epi16(_mm_sub_epi16(p[7], p[1]), p[5]),
+        _mm_srai_epi16(p[5], 1),
+    );
+    let o3 = _mm_add_epi16(
+        _mm_add_epi16(_mm_add_epi16(p[3], p[5]), p[1]),
+        _mm_srai_epi16(p[1], 1),
+    );
+
+    let b1 = _mm_add_epi16(o0, _mm_srai_epi16(o3, 2));
+    let b3 = _mm_add_epi16(o1, _mm_srai_epi16(o2, 2));
+    let b5 = _mm_sub_epi16(o2, _mm_srai_epi16(o1, 2));
+    let b7 = _mm_sub_epi16(o3, _mm_srai_epi16(o0, 2));
+
+    [
+        _mm_add_epi16(b0, b7),
+        _mm_sub_epi16(b2, b5),
+        _mm_add_epi16(b4, b3),
+        _mm_add_epi16(b6, b1),
+        _mm_sub_epi16(b6, b1),
+        _mm_sub_epi16(b4, b3),
+        _mm_add_epi16(b2, b5),
+        _mm_sub_epi16(b0, b7),
+    ]
+}
+
 /// Computes the 4x4 IDCT residual vectors for 4 rows using baseline SSE2.
 macro_rules! compute_idct_residuals {
     ($dct:expr) => {{
         let dct: &[i16; 16] = $dct;
-        let r01 = ld8_i16(&dct[..8]);
-        let r23 = ld8_i16(&dct[8..]);
-
-        let row0 = r01;
-        let row1 = _mm_srli_si128(r01, 8);
-        let row2 = r23;
-        let row3 = _mm_srli_si128(r23, 8);
-
-        let (c0, c1, c2, c3) = transpose4(row0, row1, row2, row3);
-
-        let t0 = _mm_add_epi16(c0, c2);
-        let t1 = _mm_sub_epi16(c0, c2);
-        let t2 = _mm_sub_epi16(_mm_srai_epi16(c1, 1), c3);
-        let t3 = _mm_add_epi16(c1, _mm_srai_epi16(c3, 1));
-
-        let s0 = _mm_add_epi16(t0, t3);
-        let s1 = _mm_add_epi16(t1, t2);
-        let s2 = _mm_sub_epi16(t1, t2);
-        let s3 = _mm_sub_epi16(t0, t3);
-
-        let (r0, r1, r2, r3) = transpose4(s0, s1, s2, s3);
-
-        let s0_32 = _mm_srai_epi32(_mm_unpacklo_epi16(r0, r0), 16);
-        let s4_32 = _mm_srai_epi32(_mm_unpacklo_epi16(r1, r1), 16);
-        let s8_32 = _mm_srai_epi32(_mm_unpacklo_epi16(r2, r2), 16);
-        let s12_32 = _mm_srai_epi32(_mm_unpacklo_epi16(r3, r3), 16);
-
-        let (res0, res1, res2, res3) = idct_col_butterfly_i32(s0_32, s4_32, s8_32, s12_32);
-
-        let zero = _mm_setzero_si128();
-        (
-            _mm_packs_epi32(res0, zero),
-            _mm_packs_epi32(res1, zero),
-            _mm_packs_epi32(res2, zero),
-            _mm_packs_epi32(res3, zero),
-        )
+        let rows = idct_one_4x4_vecs(ld8_i16(&dct[..8]), ld8_i16(&dct[8..]));
+        (rows[0], rows[1], rows[2], rows[3])
     }};
 }
 
@@ -241,49 +372,12 @@ macro_rules! compute_idct_residuals {
 macro_rules! compute_idct_residuals_two {
     ($dct:expr) => {{
         let dct: &[i16; 32] = $dct;
-        let l01 = ld8_i16(&dct[..8]);
-        let l23 = ld8_i16(&dct[8..16]);
-        let r01 = ld8_i16(&dct[16..24]);
-        let r23 = ld8_i16(&dct[24..32]);
-
-        let row0 = _mm_unpacklo_epi64(l01, r01);
-        let row1 = _mm_unpackhi_epi64(l01, r01);
-        let row2 = _mm_unpacklo_epi64(l23, r23);
-        let row3 = _mm_unpackhi_epi64(l23, r23);
-
-        let (c0, c1, c2, c3) = transpose8(row0, row1, row2, row3);
-
-        let t0 = _mm_add_epi16(c0, c2);
-        let t1 = _mm_sub_epi16(c0, c2);
-        let t2 = _mm_sub_epi16(_mm_srai_epi16(c1, 1), c3);
-        let t3 = _mm_add_epi16(c1, _mm_srai_epi16(c3, 1));
-
-        let s0 = _mm_add_epi16(t0, t3);
-        let s1 = _mm_add_epi16(t1, t2);
-        let s2 = _mm_sub_epi16(t1, t2);
-        let s3 = _mm_sub_epi16(t0, t3);
-
-        let (g0, g1, g2, g3) = transpose8(s0, s1, s2, s3);
-
-        let (l_res0, l_res1, l_res2, l_res3) = idct_col_butterfly_i32(
-            _mm_srai_epi32(_mm_unpacklo_epi16(g0, g0), 16),
-            _mm_srai_epi32(_mm_unpacklo_epi16(g1, g1), 16),
-            _mm_srai_epi32(_mm_unpacklo_epi16(g2, g2), 16),
-            _mm_srai_epi32(_mm_unpacklo_epi16(g3, g3), 16),
-        );
-        let (r_res0, r_res1, r_res2, r_res3) = idct_col_butterfly_i32(
-            _mm_srai_epi32(_mm_unpackhi_epi16(g0, g0), 16),
-            _mm_srai_epi32(_mm_unpackhi_epi16(g1, g1), 16),
-            _mm_srai_epi32(_mm_unpackhi_epi16(g2, g2), 16),
-            _mm_srai_epi32(_mm_unpackhi_epi16(g3, g3), 16),
-        );
-
-        [
-            _mm_packs_epi32(l_res0, r_res0),
-            _mm_packs_epi32(l_res1, r_res1),
-            _mm_packs_epi32(l_res2, r_res2),
-            _mm_packs_epi32(l_res3, r_res3),
-        ]
+        idct_two_4x4_vecs(
+            ld8_i16(&dct[..8]),
+            ld8_i16(&dct[8..16]),
+            ld8_i16(&dct[16..24]),
+            ld8_i16(&dct[24..32]),
+        )
     }};
 }
 
@@ -367,12 +461,146 @@ simd_entry! {
         rs: &[i16; 16],
         _token: Sse2Token,
     ) {
-        let (res0, res1, res2, res3) = compute_idct_residuals!(rs);
+        let r01 = ld8_i16(&rs[..8]);
+        let r23 = ld8_i16(&rs[8..]);
+        let zero = _mm_setzero_si128();
+        let ac = _mm_or_si128(_mm_srli_si128::<2>(r01), r23);
         let mut s = pred.span_mut::<4, 4>(0, 0);
-        for (dy, res) in [res0, res1, res2, res3].into_iter().enumerate() {
+        if _mm_movemask_epi8(_mm_cmpeq_epi16(ac, zero)) == 0xFFFF {
+            let dc = _mm_set1_epi16(((rs[0] as i32 + 32) >> 6) as i16);
+            for dy in 0..4usize {
+                let row = s.row_mut::<4>(dy, 0);
+                *row = add_res_and_clip(*row, dc);
+            }
+            return;
+        }
+        let rows = idct_one_4x4_vecs(r01, r23);
+        for (dy, res) in rows.into_iter().enumerate() {
             let row = s.row_mut::<4>(dy, 0);
             *row = add_res_and_clip(*row, res);
         }
+    }
+
+    #[target_feature(enable = "sse2")]
+    fn idct_res_add_pred8x8_sse2(
+        pred: &mut PlaneCursorMut<'_>,
+        rs: &[i16; 64],
+        _token: Sse2Token,
+    ) {
+        let r = [
+            ld8_i16(&rs[0..8]),
+            ld8_i16(&rs[8..16]),
+            ld8_i16(&rs[16..24]),
+            ld8_i16(&rs[24..32]),
+            ld8_i16(&rs[32..40]),
+            ld8_i16(&rs[40..48]),
+            ld8_i16(&rs[48..56]),
+            ld8_i16(&rs[56..64]),
+        ];
+        let zero = _mm_setzero_si128();
+        let ac = _mm_or_si128(
+            _mm_or_si128(
+                _mm_or_si128(_mm_srli_si128::<2>(r[0]), r[1]),
+                _mm_or_si128(r[2], r[3]),
+            ),
+            _mm_or_si128(_mm_or_si128(r[4], r[5]), _mm_or_si128(r[6], r[7])),
+        );
+        let mut s = pred.span_mut::<8, 8>(0, 0);
+        if _mm_movemask_epi8(_mm_cmpeq_epi16(ac, zero)) == 0xFFFF {
+            let dc = _mm_set1_epi16(((rs[0] as i32 + 32) >> 6) as i16);
+            for y in 0..8usize {
+                let row = s.row_mut::<8>(y, 0);
+                *row = add_res_and_clip8(*row, dc);
+            }
+            return;
+        }
+
+        // Horizontal pass (rows become columns, 1D butterfly, transpose back to rows).
+        let h = idct8_1d(transpose8x8(r));
+        // Vertical pass (already in column-per-lane order -> outputs in row order).
+        let out = idct8_1d(transpose8x8(h));
+
+        // Saturating +32 before `>> 6` matches `((32 + res as i32) >> 6) + pred` clipped
+        // to `[0, 255]` identically for all `res: i16` and `pred: u8`: values `32736..=32767`
+        // saturate to `32767 >> 6 = 511`, which still clips to `255` after adding `pred`.
+        let c32 = _mm_set1_epi16(32);
+        for (y, res) in out.into_iter().enumerate() {
+            let scaled = _mm_srai_epi16(_mm_adds_epi16(res, c32), 6);
+            let row = s.row_mut::<8>(y, 0);
+            *row = add_res_and_clip8(*row, scaled);
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    fn idct_four_res_add_pred_sse2(
+        pred: &mut PlaneCursorMut<'_>,
+        rs: &[i16; 64],
+        nzc: &[i8; 6],
+        _token: Sse2Token,
+    ) {
+        let a0 = nzc[0] != 0 || rs[0] != 0;
+        let a1 = nzc[1] != 0 || rs[16] != 0;
+        let a2 = nzc[4] != 0 || rs[32] != 0;
+        let a3 = nzc[5] != 0 || rs[48] != 0;
+        if !(a0 || a1 || a2 || a3) {
+            return;
+        }
+        let mut s = pred.span_mut::<8, 8>(0, 0);
+        let zero = _mm_setzero_si128();
+
+        macro_rules! do_pair {
+            ($al:expr, $ar:expr, $base:expr, $y0:expr) => {{
+                if $al || $ar {
+                    let mut w = s.window_mut::<8>($y0, 4);
+                    if $al && $ar {
+                        let l01 = ld8_i16(&rs[$base..$base + 8]);
+                        let l23 = ld8_i16(&rs[$base + 8..$base + 16]);
+                        let r01 = ld8_i16(&rs[$base + 16..$base + 24]);
+                        let r23 = ld8_i16(&rs[$base + 24..$base + 32]);
+                        let ac = _mm_or_si128(
+                            _mm_or_si128(_mm_srli_si128::<2>(l01), l23),
+                            _mm_or_si128(_mm_srli_si128::<2>(r01), r23),
+                        );
+                        if _mm_movemask_epi8(_mm_cmpeq_epi16(ac, zero)) == 0xFFFF {
+                            let dl = ((rs[$base] as i32 + 32) >> 6) as i16;
+                            let dr = ((rs[$base + 16] as i32 + 32) >> 6) as i16;
+                            let dc = _mm_set_epi16(dr, dr, dr, dr, dl, dl, dl, dl);
+                            for j in 0..4usize {
+                                let row = w.row_mut::<8>(j, 0);
+                                *row = add_res_and_clip8(*row, dc);
+                            }
+                        } else {
+                            let rows = idct_two_4x4_vecs(l01, l23, r01, r23);
+                            for (j, res) in rows.into_iter().enumerate() {
+                                let row = w.row_mut::<8>(j, 0);
+                                *row = add_res_and_clip8(*row, res);
+                            }
+                        }
+                    } else {
+                        let (off, col) = if $al { ($base, 0usize) } else { ($base + 16, 4usize) };
+                        let r01 = ld8_i16(&rs[off..off + 8]);
+                        let r23 = ld8_i16(&rs[off + 8..off + 16]);
+                        let ac = _mm_or_si128(_mm_srli_si128::<2>(r01), r23);
+                        if _mm_movemask_epi8(_mm_cmpeq_epi16(ac, zero)) == 0xFFFF {
+                            let dc = _mm_set1_epi16(((rs[off] as i32 + 32) >> 6) as i16);
+                            for j in 0..4usize {
+                                let row = w.row_mut::<4>(j, col);
+                                *row = add_res_and_clip(*row, dc);
+                            }
+                        } else {
+                            let rows = idct_one_4x4_vecs(r01, r23);
+                            for (j, res) in rows.into_iter().enumerate() {
+                                let row = w.row_mut::<4>(j, col);
+                                *row = add_res_and_clip(*row, res);
+                            }
+                        }
+                    }
+                }
+            }};
+        }
+
+        do_pair!(a0, a1, 0, 0);
+        do_pair!(a2, a3, 32, 4);
     }
 
     #[target_feature(enable = "sse2")]
@@ -468,6 +696,20 @@ pub fn dct_four_4x4<A: SampleCursor, B: SampleCursor>(dct: &mut [i16; 64], pix1:
 #[inline(always)]
 pub fn idct_res_add_pred(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 16]) {
     idct_res_add_pred_sse2(pred, rs, sse2_token());
+}
+
+/// 8x8 inverse integer DCT (High Profile / FRExt) of `rs`, added to `pred` and
+/// saturated to `[0, 255]` in place using SSE2.
+#[inline(always)]
+pub fn idct_res_add_pred8x8(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64]) {
+    idct_res_add_pred8x8_sse2(pred, rs, sse2_token());
+}
+
+/// Four 4x4 sub-blocks of an 8x8 quadrant, using paired 8-wide SSE2 IDCT and DC-only
+/// fast paths over a single 8x8 span.
+#[inline(always)]
+pub fn idct_four_res_add_pred(pred: &mut PlaneCursorMut<'_>, rs: &[i16; 64], nzc: &[i8; 6]) {
+    idct_four_res_add_pred_sse2(pred, rs, nzc, sse2_token());
 }
 
 /// 4x4 IDCT with separate source prediction cursor.
@@ -763,5 +1005,105 @@ mod tests {
         idct_four_t4_rec(&mut pb.cursor_mut(6, 9), &pp.cursor(0, 0), &dct);
 
         assert_eq!(pa.as_slice(), pb.as_slice());
+    }
+    #[test]
+    fn test_idct_res_add_pred8x8_parity() {
+        use crate::decoder::decode_mb_aux::idct_res_add_pred8x8_c;
+
+        let mut seed = 0xCAFE_BABE_1234_5678u64;
+        // Random full-range i16 coefficients.
+        for _ in 0..200 {
+            let (mut pa, mut pb) = twin_planes(&mut seed);
+            let rs: [i16; 64] = coeffs(&mut seed);
+            idct_res_add_pred8x8_c(&mut pa.cursor_mut(4, 5), &rs);
+            idct_res_add_pred8x8(&mut pb.cursor_mut(4, 5), &rs);
+            assert_eq!(pa.as_slice(), pb.as_slice());
+        }
+
+        // DC-only corner cases (including saturating +32 boundary 32735/32736 and extremes).
+        for dc in [0i16, 1, -1, 31, 32, -32, 64, -64, 32735, 32736, i16::MAX, i16::MIN] {
+            let (mut pa, mut pb) = twin_planes(&mut seed);
+            let mut rs = [0i16; 64];
+            rs[0] = dc;
+            idct_res_add_pred8x8_c(&mut pa.cursor_mut(4, 5), &rs);
+            idct_res_add_pred8x8(&mut pb.cursor_mut(4, 5), &rs);
+            assert_eq!(pa.as_slice(), pb.as_slice(), "8x8 DC-only mismatch for dc={dc}");
+        }
+
+        // Extreme full blocks (all MIN, all MAX, and spec-valid intermediate sums > 32767).
+        for rs in [
+            [i16::MIN; 64],
+            [i16::MAX; 64],
+            {
+                let mut r = [0i16; 64];
+                r[1] = 20000;
+                r[3] = 20000;
+                r[7] = 20000;
+                r
+            },
+        ] {
+            let (mut pa, mut pb) = twin_planes(&mut seed);
+            idct_res_add_pred8x8_c(&mut pa.cursor_mut(4, 5), &rs);
+            idct_res_add_pred8x8(&mut pb.cursor_mut(4, 5), &rs);
+            assert_eq!(pa.as_slice(), pb.as_slice());
+        }
+    }
+
+    #[test]
+    fn test_idct_four_res_add_pred_parity() {
+        use crate::decoder::decode_mb_aux::idct_four_res_add_pred_c;
+
+        let mut seed = 0xDEAD_BEEF_F00D_1337u64;
+        let nz_idx = [0usize, 1, 4, 5];
+
+        // Cover all 16 active-block masks x mixed DC-only / full-AC / I16x16-DC-only patterns.
+        for mask in 0u8..16 {
+            for mode in 0u8..4 {
+                let (mut pa, mut pb) = twin_planes(&mut seed);
+                let mut rs = [0i16; 64];
+                let mut nzc = [0i8; 6];
+                for k in 0..4usize {
+                    if (mask & (1 << k)) != 0 {
+                        let base = k << 4;
+                        match mode {
+                            0 => {
+                                // Pure DC with nzc == 0 (I16x16 / chroma DC-only).
+                                rs[base] = lcg_i16(&mut seed);
+                            }
+                            1 => {
+                                // Pure DC with nzc == 1.
+                                rs[base] = lcg_i16(&mut seed);
+                                nzc[nz_idx[k]] = 1;
+                            }
+                            2 => {
+                                // Full AC coefficients.
+                                for j in 0..16 {
+                                    rs[base + j] = lcg_i16(&mut seed);
+                                }
+                                nzc[nz_idx[k]] = 16;
+                            }
+                            _ => {
+                                // Mixed: even blocks DC-only, odd blocks full AC.
+                                if k % 2 == 0 {
+                                    rs[base] = lcg_i16(&mut seed);
+                                } else {
+                                    for j in 0..16 {
+                                        rs[base + j] = lcg_i16(&mut seed);
+                                    }
+                                    nzc[nz_idx[k]] = 8;
+                                }
+                            }
+                        }
+                    }
+                }
+                idct_four_res_add_pred_c(&mut pa.cursor_mut(5, 6), &rs, &nzc);
+                idct_four_res_add_pred(&mut pb.cursor_mut(5, 6), &rs, &nzc);
+                assert_eq!(
+                    pa.as_slice(),
+                    pb.as_slice(),
+                    "idct_four_res_add_pred mismatch for mask={mask:#x} mode={mode}"
+                );
+            }
+        }
     }
 }

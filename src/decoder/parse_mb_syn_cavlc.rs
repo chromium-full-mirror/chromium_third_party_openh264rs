@@ -323,7 +323,7 @@ pub fn InitVlcTable(pVlcTable: &mut SVlcTable) {
 }
 
 // Forward definitions of the decoder ABI structs
-use crate::decoder::decoder_context::{PicRefs, SliceCtx};
+use crate::decoder::decoder_context::{SliceCtx, SliceRefTable};
 pub use crate::decoder::picture::SPicture;
 
 use crate::decoder::dec_golomb::{BsGetOneBit, BsGetSe, BsGetTe0, BsGetUe};
@@ -572,105 +572,89 @@ pub static g_kuiVlcTrailingOneTotalCoeffTable: [[u8; 2]; 62] = [
 // Neighborhood Availability & Context Loading
 // ============================================================================
 
-/// Evaluates spatial neighborhood availability (Left, Top, Top-Left, Top-Right)
-/// for the current macroblock across slice boundaries.
-pub fn GetNeighborAvailMbType(
-    pNeighAvail: &mut SWelsNeighAvail,
-    pCurDqLayer: Option<&DqLayerState>,
-    pDec: &SPicture,
-) {
-    let Some(pCurDqLayer) = pCurDqLayer else {
-        return;
+/// Returns `(left_avail, left_type, top_avail, top_type)` in registers for CABAC
+/// skip-flag and B-slice mb_type context derivation, avoiding `SWelsNeighAvail` stack
+/// STLF stalls and skipping `LeftTop`/`RightTop`/`Cbp` work on skipped macroblocks.
+#[inline(always)]
+pub fn compute_skip_avail(dq: &DqLayerState, pDec: &SPicture) -> (i32, u32, i32, u32) {
+    let slice_idc = dq.grid.slice_idc.as_slice();
+    let mb_type = pDec.pMbType.as_slice();
+    let iCurXy = dq.iMbXyIndex;
+    let iCurSliceIdc = slice_idc[iCurXy as usize];
+    let left_xy = iCurXy.wrapping_sub(1) as usize;
+    let (left_avail, left_type) = if dq.iMbX != 0 && slice_idc[left_xy] == iCurSliceIdc {
+        (1i32, mb_type[left_xy])
+    } else {
+        (0i32, 0u32)
     };
-    {
-        let dq = pCurDqLayer;
-        let na = &mut *pNeighAvail;
+    let top_xy = iCurXy.wrapping_sub(dq.iMbWidth) as usize;
+    let (top_avail, top_type) = if dq.iMbY != 0 && slice_idc[top_xy] == iCurSliceIdc {
+        (1i32, mb_type[top_xy])
+    } else {
+        (0i32, 0u32)
+    };
+    (left_avail, left_type, top_avail, top_type)
+}
 
-        let iCurXy = dq.iMbXyIndex;
-        let iCurX = dq.iMbX;
-        let iCurY = dq.iMbY;
-        let iCurSliceIdc = *dq.grid.slice_idc.get(iCurXy as usize);
+/// Evaluates spatial neighborhood availability (Left, Top, Top-Left, Top-Right)
+/// for the current macroblock across slice boundaries, returning [`SWelsNeighAvail`]
+/// by value.
+#[inline(never)]
+pub fn compute_neighbor_avail(dq: &DqLayerState, pDec: &SPicture) -> SWelsNeighAvail {
+    let slice_idc = dq.grid.slice_idc.as_slice();
+    let cbp = dq.grid.cbp.as_slice();
+    let mb_type = pDec.pMbType.as_slice();
 
-        let mut iLeftXy = 0;
-        let mut iTopXy = 0;
-        let mut iLeftTopXy = 0;
-        let mut iRightTopXy = 0;
+    let iCurXy = dq.iMbXyIndex;
+    let iCurX = dq.iMbX;
+    let iCurY = dq.iMbY;
+    let iCurSliceIdc = slice_idc[iCurXy as usize];
 
-        if iCurX != 0 {
-            iLeftXy = iCurXy - 1;
-            let iLeftSliceIdc = *dq.grid.slice_idc.get(iLeftXy as usize);
-            na.iLeftAvail = if iLeftSliceIdc == iCurSliceIdc { 1 } else { 0 };
-            na.iLeftCbp = if na.iLeftAvail != 0 {
-                *dq.grid.cbp.get(iLeftXy as usize) as u8
-            } else {
-                0
-            };
-        } else {
-            na.iLeftAvail = 0;
-            na.iLeftTopAvail = 0;
-            na.iLeftCbp = 0;
-        }
+    let iLeftXy = (iCurXy - 1) as usize;
+    let (iLeftAvail, iLeftCbp, iLeftType) = if iCurX != 0 && slice_idc[iLeftXy] == iCurSliceIdc {
+        (1i32, cbp[iLeftXy] as u8, mb_type[iLeftXy])
+    } else {
+        (0i32, 0u8, 0u32)
+    };
 
+    let (iTopAvail, iTopCbp, iTopType, iLeftTopAvail, iLeftTopType, iRightTopAvail, iRightTopType) =
         if iCurY != 0 {
-            iTopXy = iCurXy - dq.iMbWidth;
-            let iTopSliceIdc = *dq.grid.slice_idc.get(iTopXy as usize);
-            na.iTopAvail = if iTopSliceIdc == iCurSliceIdc { 1 } else { 0 };
-            na.iTopCbp = if na.iTopAvail != 0 {
-                *dq.grid.cbp.get(iTopXy as usize) as u8
+            let iTopXy = (iCurXy - dq.iMbWidth) as usize;
+            let (top_avail, top_cbp, top_type) = if slice_idc[iTopXy] == iCurSliceIdc {
+                (1i32, cbp[iTopXy] as u8, mb_type[iTopXy])
             } else {
-                0
+                (0i32, 0u8, 0u32)
             };
-
-            if iCurX != 0 {
-                iLeftTopXy = iTopXy - 1;
-                let iLeftTopSliceIdc = *dq.grid.slice_idc.get(iLeftTopXy as usize);
-                na.iLeftTopAvail = if iLeftTopSliceIdc == iCurSliceIdc {
-                    1
-                } else {
-                    0
-                };
+            let (lt_avail, lt_type) = if iCurX != 0 && slice_idc[iTopXy - 1] == iCurSliceIdc {
+                (1i32, mb_type[iTopXy - 1])
             } else {
-                na.iLeftTopAvail = 0;
-            }
-
-            if iCurX != (dq.iMbWidth - 1) {
-                iRightTopXy = iTopXy + 1;
-                let iRightTopSliceIdc = *dq.grid.slice_idc.get(iRightTopXy as usize);
-                na.iRightTopAvail = if iRightTopSliceIdc == iCurSliceIdc {
-                    1
+                (0i32, 0u32)
+            };
+            let (rt_avail, rt_type) =
+                if iCurX != (dq.iMbWidth - 1) && slice_idc[iTopXy + 1] == iCurSliceIdc {
+                    (1i32, mb_type[iTopXy + 1])
                 } else {
-                    0
+                    (0i32, 0u32)
                 };
-            } else {
-                na.iRightTopAvail = 0;
-            }
+            (
+                top_avail, top_cbp, top_type, lt_avail, lt_type, rt_avail, rt_type,
+            )
         } else {
-            na.iTopAvail = 0;
-            na.iLeftTopAvail = 0;
-            na.iRightTopAvail = 0;
-            na.iTopCbp = 0;
-        }
+            (0i32, 0u8, 0u32, 0i32, 0u32, 0i32, 0u32)
+        };
 
-        na.iLeftType = if na.iLeftAvail != 0 {
-            *pDec.pMbType.get(iLeftXy as usize)
-        } else {
-            0
-        };
-        na.iTopType = if na.iTopAvail != 0 {
-            *pDec.pMbType.get(iTopXy as usize)
-        } else {
-            0
-        };
-        na.iLeftTopType = if na.iLeftTopAvail != 0 {
-            *pDec.pMbType.get(iLeftTopXy as usize)
-        } else {
-            0
-        };
-        na.iRightTopType = if na.iRightTopAvail != 0 {
-            *pDec.pMbType.get(iRightTopXy as usize)
-        } else {
-            0
-        };
+    SWelsNeighAvail {
+        iTopAvail,
+        iLeftAvail,
+        iRightTopAvail,
+        iLeftTopAvail,
+        iLeftType,
+        iTopType,
+        iLeftTopType,
+        iRightTopType,
+        iTopCbp,
+        iLeftCbp,
+        iDummy: [0; 2],
     }
 }
 
@@ -1119,7 +1103,7 @@ pub fn ParseInterInfo(
     pCtx: &mut SliceCtx<'_>,
     pCurDqLayer: &mut DqLayerState,
     pDec: &mut SPicture,
-    pRefs: PicRefs<'_>,
+    pRefs: &SliceRefTable<'_>,
     iMvArray: &mut [[[i16; 2]; 30]; LIST_A],
     iRefIdxArray: &mut [[i8; 30]; LIST_A],
     buf: &[u8],
@@ -1180,7 +1164,7 @@ pub fn ParseInterInfo(
                     }
                 }
                 let pRefPic = pRefs
-                    .resolve(ppRefPic[iRefIdx as usize], Some(&*pDec))
+                    .resolve_list(LIST_0, iRefIdx as usize, Some(&*pDec))
                     .map(|p| p.bIsComplete);
                 *pCtx.bMbRefConcealed = pCtx.bRPLRError
                     || *pCtx.bMbRefConcealed
@@ -1236,7 +1220,7 @@ pub fn ParseInterInfo(
                     }
                 }
                 let pRefPic = pRefs
-                    .resolve(ppRefPic[iRefIdx[i] as usize], Some(&*pDec))
+                    .resolve_list(LIST_0, iRefIdx[i] as usize, Some(&*pDec))
                     .map(|p| p.bIsComplete);
                 *pCtx.bMbRefConcealed = pCtx.bRPLRError
                     || *pCtx.bMbRefConcealed
@@ -1309,7 +1293,7 @@ pub fn ParseInterInfo(
                         }
                     }
                     let pRefPic = pRefs
-                        .resolve(ppRefPic[iRefIdx[i] as usize], Some(&*pDec))
+                        .resolve_list(LIST_0, iRefIdx[i] as usize, Some(&*pDec))
                         .map(|p| p.bIsComplete);
                     *pCtx.bMbRefConcealed = pCtx.bRPLRError
                         || *pCtx.bMbRefConcealed
@@ -1423,7 +1407,7 @@ pub fn ParseInterInfo(
                             }
                         }
                         let pRefPic = pRefs
-                            .resolve(ppRefPic[iRefIdx[i] as usize], Some(&*pDec))
+                            .resolve_list(LIST_0, iRefIdx[i] as usize, Some(&*pDec))
                             .map(|p| p.bIsComplete);
                         *pCtx.bMbRefConcealed = pCtx.bRPLRError
                             || *pCtx.bMbRefConcealed
@@ -1519,7 +1503,7 @@ pub fn ParseInterBInfo(
     pCtx: &mut SliceCtx<'_>,
     pCurDqLayer: &mut DqLayerState,
     pDec: &mut SPicture,
-    pRefs: PicRefs<'_>,
+    pRefs: &SliceRefTable<'_>,
     iMvArray: &mut [[[i16; 2]; 30]; LIST_A],
     iRefIdxArray: &mut [[i8; 30]; LIST_A],
     buf: &[u8],
@@ -1567,7 +1551,7 @@ pub fn ParseInterBInfo(
     macro_rules! note_ref_concealed {
         ($listIdx:expr, $iref:expr) => {{
             let p = pRefs
-                .resolve(pCtx.ref_id($listIdx, $iref as usize), Some(&*pDec))
+                .resolve_list($listIdx, $iref as usize, Some(&*pDec))
                 .map(|p| p.bIsComplete);
             *pCtx.bMbRefConcealed =
                 pCtx.bRPLRError || *pCtx.bMbRefConcealed || !p.is_some_and(|c| c || bIsPending);
@@ -1816,7 +1800,7 @@ pub fn ParseInterBInfo(
             return GENERATE_ERROR_NO(ERR_LEVEL_SLICE_DATA, ERR_INFO_REFERENCE_PIC_LOST);
         }
         let bIsLongRef = pRefs
-            .resolve(pCtx.ref_id(LIST_1, 0), Some(&*pDec))
+            .resolve_list(LIST_1, 0, Some(&*pDec))
             .is_some_and(|p| p.bIsLongRef);
         let ref0Count = std::cmp::min(
             uiRefCountHdr[LIST_0],

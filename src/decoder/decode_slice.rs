@@ -32,7 +32,7 @@
 
 use crate::decoder::bit_stream::BsReader;
 use crate::decoder::decoder_context::{
-    PicRefs, RECON_COEFF_BATCH, SRefPic, SliceCtx, active_pps, active_sps, cur_au, pps_of, ref_id,
+    PicRefs, RECON_COEFF_BATCH, SliceCtx, SliceRefTable, active_pps, active_sps, cur_au, pps_of,
     slice_split, slice_split_decode,
 };
 use crate::decoder::pic_queue::RefSlot;
@@ -533,7 +533,7 @@ pub type PWelsDecMbFunc = fn(
     pCtx: &mut SliceCtx<'_>,
     pCurDqLayer: &mut DqLayerState,
     pDec: &mut SPicture,
-    pRefs: PicRefs<'_>,
+    pRefs: &SliceRefTable<'_>,
     pNalCur: &mut SNalUnit,
     uiEosFlag: &mut u32,
     scaled_tcoeff: &mut [i16; 384],
@@ -971,7 +971,7 @@ pub fn WelsMbInterSampleConstruction(
     ERR_NONE
 }
 
-use crate::common::mc::{mc_chroma, mc_chroma_same, mc_luma, mc_luma_same};
+use crate::common::mc::{mc_chroma_same, mc_luma_same};
 
 // ============================================================================
 // Inter prediction — `rec_mb.cpp`
@@ -1049,21 +1049,16 @@ fn has_planes(pic: &SPicture) -> bool {
 /// handle that resolves to nothing, and a resolved picture with an empty plane.
 #[inline]
 fn ref_for_current<'a>(
-    pRefs: PicRefs<'a>,
-    sRefPic: &SRefPic,
+    pRefs: &SliceRefTable<'a>,
     iRefIdx: i8,
     listIdx: usize,
 ) -> Result<McSrc<'a>, i32> {
-    if iRefIdx < 0 {
-        return Err(ref_pic_lost());
-    }
-    match pRefs.classify(ref_id(sRefPic, listIdx, iRefIdx as usize)) {
+    match pRefs.classify_mc(listIdx, iRefIdx) {
         RefSlot::Empty => Err(ref_pic_lost()),
         // The destination's own planes are the ones `has_planes` would test, and the
         // caller holds them mutably, so the test moves there.
         RefSlot::Current => Ok(McSrc::Dst),
-        RefSlot::Other(pic) if has_planes(pic) => Ok(McSrc::Other(pic)),
-        RefSlot::Other(_) => Err(ref_pic_lost()),
+        RefSlot::Other(pic) => Ok(McSrc::Other(pic)),
     }
 }
 
@@ -1095,22 +1090,32 @@ impl BiPredScratch {
         }
     }
 
-    #[inline]
-    fn cursor(&self, plane: usize) -> PlaneCursor<'_> {
-        match plane {
-            0 => PlaneCursor::new(&self.y, 0, 16),
-            1 => PlaneCursor::new(&self.u, 0, 8),
-            _ => PlaneCursor::new(&self.v, 0, 8),
-        }
+    #[inline(always)]
+    fn cursor_y(&self) -> PlaneCursor<'_> {
+        PlaneCursor::new(&self.y, 0, 16)
     }
 
-    #[inline]
-    fn cursor_mut(&mut self, plane: usize) -> PlaneCursorMut<'_> {
-        match plane {
-            0 => PlaneCursorMut::new(&mut self.y, 0, 16),
-            1 => PlaneCursorMut::new(&mut self.u, 0, 8),
-            _ => PlaneCursorMut::new(&mut self.v, 0, 8),
-        }
+    #[inline(always)]
+    fn cursor_u(&self) -> PlaneCursor<'_> {
+        PlaneCursor::new(&self.u, 0, 8)
+    }
+
+    #[inline(always)]
+    fn cursor_v(&self) -> PlaneCursor<'_> {
+        PlaneCursor::new(&self.v, 0, 8)
+    }
+
+    #[inline(always)]
+    fn cursor_y_mut(&mut self) -> PlaneCursorMut<'_> {
+        PlaneCursorMut::new(&mut self.y, 0, 16)
+    }
+
+    #[inline(always)]
+    fn cursors_uv_mut(&mut self) -> (PlaneCursorMut<'_>, PlaneCursorMut<'_>) {
+        (
+            PlaneCursorMut::new(&mut self.u, 0, 8),
+            PlaneCursorMut::new(&mut self.v, 0, 8),
+        )
     }
 }
 
@@ -1118,18 +1123,53 @@ impl BiPredScratch {
 /// B-slice stack scratchpad ([`BiPredScratch`]), where the LIST_1 hypothesis lands.
 #[inline]
 fn ref_for_other<'s>(
-    pRefs: PicRefs<'s>,
-    sRefPic: &SRefPic,
+    pRefs: &SliceRefTable<'s>,
     iRefIdx: i8,
     listIdx: usize,
     cur: &'s SPicture,
 ) -> Result<&'s SPicture, i32> {
-    if iRefIdx < 0 {
-        return Err(ref_pic_lost());
+    match pRefs.classify_mc(listIdx, iRefIdx) {
+        RefSlot::Empty => Err(ref_pic_lost()),
+        RefSlot::Other(pic) => Ok(pic),
+        RefSlot::Current if has_planes(cur) => Ok(cur),
+        RefSlot::Current => Err(ref_pic_lost()),
     }
-    match pRefs.resolve(ref_id(sRefPic, listIdx, iRefIdx as usize), Some(cur)) {
-        Some(pic) if has_planes(pic) => Ok(pic),
-        _ => Err(ref_pic_lost()),
+}
+
+#[cold]
+#[inline(never)]
+fn base_mc_same(
+    dst: &mut SPicture,
+    at: McDst,
+    sx_luma: isize,
+    sy_luma: isize,
+    sx_chroma: isize,
+    sy_chroma: isize,
+    mvx: i16,
+    mvy: i16,
+    bw: usize,
+    bh: usize,
+) {
+    let (bwc, bhc) = (bw >> 1, bh >> 1);
+    mc_luma_same(
+        &mut dst.plane_mut(0).cursor_mut(at.luma.0, at.luma.1),
+        sx_luma - at.luma.0,
+        sy_luma - at.luma.1,
+        mvx,
+        mvy,
+        bw,
+        bh,
+    );
+    for i in 1..3usize {
+        mc_chroma_same(
+            &mut dst.plane_mut(i).cursor_mut(at.chroma.0, at.chroma.1),
+            sx_chroma - at.chroma.0,
+            sy_chroma - at.chroma.1,
+            mvx,
+            mvy,
+            bwc,
+            bhc,
+        );
     }
 }
 
@@ -1170,8 +1210,8 @@ fn clip_mc_mv(
 /// Matches `BaseMC` in `rec_mb.cpp` (single-thread path).
 ///
 /// `geom` is `sMCRefMember`'s `(iPicWidth, iPicHeight)` — the MV clamp's bounds.
-#[inline]
-fn BaseMC<const W: usize, const H: usize>(
+#[inline(never)]
+fn BaseMC<const W: usize, const H: usize, const CW: usize, const CH: usize>(
     geom: (i32, i32),
     src: &McSrc<'_>,
     dst: &mut SPicture,
@@ -1183,60 +1223,140 @@ fn BaseMC<const W: usize, const H: usize>(
     let ((sx_luma, sy_luma), (sx_chroma, sy_chroma), (mvx, mvy)) =
         clip_mc_mv(geom, iXOffset, iYOffset, iMVs);
 
-    let (bw, bh) = (W, H);
-    let (bwc, bhc) = (W >> 1, H >> 1);
-
     match *src {
         McSrc::Other(pic) => {
-            mc_luma(
+            kernels::mc::mc_luma_const::<W, H, _>(
                 &pic.plane(0).cursor(sx_luma, sy_luma),
                 &mut dst.plane_mut(0).cursor_mut(at.luma.0, at.luma.1),
                 mvx,
                 mvy,
-                bw,
-                bh,
             );
-            for i in 1..3usize {
-                mc_chroma(
-                    &pic.plane(i).cursor(sx_chroma, sy_chroma),
-                    &mut dst.plane_mut(i).cursor_mut(at.chroma.0, at.chroma.1),
-                    mvx,
-                    mvy,
-                    bwc,
-                    bhc,
-                );
-            }
+            let (su, sv) = pic.chroma_cursors(sx_chroma, sy_chroma);
+            let (mut du, mut dv) = dst.chroma_cursors_mut(at.chroma.0, at.chroma.1);
+            kernels::mc::mc_chroma_uv::<CW, CH, _>(&su, &mut du, &sv, &mut dv, mvx, mvy);
         }
         // The source anchor is expressed *relative to* the destination's, because
         // one plane has one stride and there is only one borrow to give.
         McSrc::Dst => {
-            mc_luma_same(
-                &mut dst.plane_mut(0).cursor_mut(at.luma.0, at.luma.1),
-                sx_luma - at.luma.0,
-                sy_luma - at.luma.1,
-                mvx,
-                mvy,
-                bw,
-                bh,
+            base_mc_same(
+                dst, at, sx_luma, sy_luma, sx_chroma, sy_chroma, mvx, mvy, W, H,
             );
-            for i in 1..3usize {
-                mc_chroma_same(
-                    &mut dst.plane_mut(i).cursor_mut(at.chroma.0, at.chroma.1),
-                    sx_chroma - at.chroma.0,
-                    sy_chroma - at.chroma.1,
-                    mvx,
-                    mvy,
-                    bwc,
-                    bhc,
-                );
-            }
         }
     }
 }
 
+/// Slice-level bi-prediction weighting mode passed into [`BaseMcBiPred`].
+#[derive(Clone, Copy)]
+struct BiPredMode<'a> {
+    pwt: Option<&'a SPredWeightTable>,
+    use_weighted: bool,
+    idc_is_1: bool,
+}
+
+impl BiPredMode<'_> {
+    #[inline(always)]
+    fn is_equal_avg(&self, r0: i8, r1: i8) -> bool {
+        !self.use_weighted
+            || (!self.idc_is_1
+                && self.pwt.is_some_and(|p| {
+                    p.uiLumaLog2WeightDenom == 5
+                        && p.uiChromaLog2WeightDenom == 5
+                        && r0 >= 0
+                        && r1 >= 0
+                        && p.iImplicitWeight
+                            .get(r0 as usize)
+                            .and_then(|row| row.get(r1 as usize))
+                            == Some(&32)
+                }))
+    }
+}
+
+/// Motion-compensate one LIST_1 block and blend it into `pDec` (which holds LIST_0).
+///
+/// For unweighted averaging (or implicit weights `(32, 32)` with denom 5), all luma and
+/// chroma positions average directly into `pDec` without touching `BiPredScratch`.
+/// Non-equal weighted bi-prediction writes LIST_1 into `scratch` and runs
+/// [`BiWeightPrediction`].
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn BaseMcBiPred<const W: usize, const H: usize, const CW: usize, const CH: usize>(
+    geom: (i32, i32),
+    pRefs: &SliceRefTable<'_>,
+    dst: &mut SPicture,
+    at: McDst,
+    scratch: &mut BiPredScratch,
+    mode: &BiPredMode<'_>,
+    r0: i8,
+    r1: i8,
+    iXOffset: i32,
+    iYOffset: i32,
+    iMVs: [i16; 2],
+) -> i32 {
+    if mode.is_equal_avg(r0, r1) {
+        let src = match ref_for_current(pRefs, r1, LIST_1) {
+            Ok(McSrc::Dst) if !has_planes(dst) => return ref_pic_lost(),
+            Ok(src) => src,
+            Err(ret) => return ret,
+        };
+        let ((sx_luma, sy_luma), (sx_chroma, sy_chroma), (mvx, mvy)) =
+            clip_mc_mv(geom, iXOffset, iYOffset, iMVs);
+        match src {
+            McSrc::Other(pic) => {
+                let mut dst_y = dst.plane_mut(0).cursor_mut(at.luma.0, at.luma.1);
+                if ((mvx | mvy) & 0x03) == 0 {
+                    kernels::mc::pixel_avg_in_place::<W, H>(
+                        &mut dst_y,
+                        &pic.plane(0).cursor(sx_luma, sy_luma),
+                    );
+                } else {
+                    kernels::mc::mc_luma_const::<W, H, _>(
+                        &pic.plane(0).cursor(sx_luma, sy_luma),
+                        &mut scratch.cursor_y_mut(),
+                        mvx,
+                        mvy,
+                    );
+                    kernels::mc::pixel_avg_in_place::<W, H>(&mut dst_y, &scratch.cursor_y());
+                }
+                let (su, sv) = pic.chroma_cursors(sx_chroma, sy_chroma);
+                let (mut du, mut dv) = dst.chroma_cursors_mut(at.chroma.0, at.chroma.1);
+                kernels::mc::mc_chroma_uv_avg::<CW, CH, _>(&su, &mut du, &sv, &mut dv, mvx, mvy);
+            }
+            McSrc::Dst => {
+                BaseMcToScratch::<W, H, CW, CH>(geom, &*dst, scratch, iXOffset, iYOffset, iMVs);
+                let [py, pu, pv] = dst.planes_mut();
+                avg_span::<W, H>(&mut py.cursor_mut(at.luma.0, at.luma.1), &scratch.cursor_y());
+                avg_span::<CW, CH>(
+                    &mut pu.cursor_mut(at.chroma.0, at.chroma.1),
+                    &scratch.cursor_u(),
+                );
+                avg_span::<CW, CH>(
+                    &mut pv.cursor_mut(at.chroma.0, at.chroma.1),
+                    &scratch.cursor_v(),
+                );
+            }
+        }
+    } else {
+        let pic = match ref_for_other(pRefs, r1, LIST_1, &*dst) {
+            Ok(pic) => pic,
+            Err(ret) => return ret,
+        };
+        BaseMcToScratch::<W, H, CW, CH>(geom, pic, scratch, iXOffset, iYOffset, iMVs);
+        BiWeightPrediction::<W, H, CW, CH>(
+            mode.pwt,
+            dst,
+            at,
+            scratch,
+            r0 as i32,
+            r1 as i32,
+            mode.idc_is_1,
+        );
+    }
+    ERR_NONE
+}
+
 /// Motion-compensate one LIST_1 block from `pic` into `(0, 0)` of `dst`.
-#[inline]
-fn BaseMcToScratch<const W: usize, const H: usize>(
+#[inline(never)]
+fn BaseMcToScratch<const W: usize, const H: usize, const CW: usize, const CH: usize>(
     geom: (i32, i32),
     pic: &SPicture,
     dst: &mut BiPredScratch,
@@ -1247,39 +1367,23 @@ fn BaseMcToScratch<const W: usize, const H: usize>(
     let ((sx_luma, sy_luma), (sx_chroma, sy_chroma), (mvx, mvy)) =
         clip_mc_mv(geom, iXOffset, iYOffset, iMVs);
 
-    mc_luma(
+    kernels::mc::mc_luma_const::<W, H, _>(
         &pic.plane(0).cursor(sx_luma, sy_luma),
-        &mut dst.cursor_mut(0),
+        &mut dst.cursor_y_mut(),
         mvx,
         mvy,
-        W,
-        H,
     );
-    for i in 1..3usize {
-        mc_chroma(
-            &pic.plane(i).cursor(sx_chroma, sy_chroma),
-            &mut dst.cursor_mut(i),
-            mvx,
-            mvy,
-            W >> 1,
-            H >> 1,
-        );
-    }
+    let (su, sv) = pic.chroma_cursors(sx_chroma, sy_chroma);
+    let (mut du, mut dv) = dst.cursors_uv_mut();
+    kernels::mc::mc_chroma_uv::<CW, CH, _>(&su, &mut du, &sv, &mut dv, mvx, mvy);
 }
 
-use crate::safe::plane::{BlockRows, PlaneCursor, PlaneCursorMut, RefSamples};
+use crate::safe::plane::{PlaneCursor, PlaneCursorMut};
+use crate::simd::kernels;
 
 #[inline(always)]
 fn avg_span<const W: usize, const H: usize>(dst: &mut PlaneCursorMut<'_>, src: &PlaneCursor<'_>) {
-    let s = src.span::<W, H>(0, 0);
-    let mut d = dst.span_mut::<W, H>(0, 0);
-    for y in 0..H {
-        let out = d.row_mut::<W>(y, 0);
-        let t = s.row::<W>(y, 0);
-        for i in 0..W {
-            out[i] = ((out[i] as u16 + t[i] as u16 + 1) >> 1) as u8;
-        }
-    }
+    kernels::mc::pixel_avg_in_place::<W, H>(dst, src);
 }
 
 #[inline(always)]
@@ -1289,32 +1393,11 @@ fn weight_span<const W: usize, const H: usize>(
     iWoc: i32,
     iOoc: i32,
 ) {
-    if iWoc == (1 << iLog2denom) && iOoc == 0 {
-        return;
-    }
-    let mut d = dst.span_mut::<W, H>(0, 0);
-    if iLog2denom >= 1 {
-        let round = 1i32 << (iLog2denom - 1);
-        for y in 0..H {
-            let out = d.row_mut::<W>(y, 0);
-            for i in 0..W {
-                let iPredTemp = ((out[i] as i32 * iWoc + round) >> iLog2denom) + iOoc;
-                out[i] = WELS_CLIP3(iPredTemp, 0, 255) as u8;
-            }
-        }
-    } else {
-        for y in 0..H {
-            let out = d.row_mut::<W>(y, 0);
-            for i in 0..W {
-                let iPredTemp = out[i] as i32 * iWoc + iOoc;
-                out[i] = WELS_CLIP3(iPredTemp, 0, 255) as u8;
-            }
-        }
-    }
+    kernels::mc::weight_in_place::<W, H>(dst, iLog2denom, iWoc, iOoc);
 }
 
 /// Matches `WeightPrediction` in `rec_mb.cpp`.
-#[inline]
+#[inline(never)]
 fn WeightPrediction<const W: usize, const H: usize, const CW: usize, const CH: usize>(
     pwt: Option<&SPredWeightTable>,
     dst: &mut SPicture,
@@ -1363,26 +1446,11 @@ fn bi_weight_span<const W: usize, const H: usize>(
     iOoc2: i32,
 ) {
     let offset = (iOoc1 + iOoc2 + 1) >> 1;
-    let one = 1i32 << iLog2denom;
-    if iWoc1 == one && iWoc2 == one && offset == 0 {
-        avg_span::<W, H>(dst, src);
-        return;
-    }
-    let shift = iLog2denom + 1;
-    let s = src.span::<W, H>(0, 0);
-    let mut d = dst.span_mut::<W, H>(0, 0);
-    for y in 0..H {
-        let out = d.row_mut::<W>(y, 0);
-        let t = s.row::<W>(y, 0);
-        for i in 0..W {
-            let iPredTemp = ((out[i] as i32 * iWoc1 + t[i] as i32 * iWoc2 + one) >> shift) + offset;
-            out[i] = WELS_CLIP3(iPredTemp, 0, 255) as u8;
-        }
-    }
+    kernels::mc::bi_weight_in_place::<W, H>(dst, src, iLog2denom, iWoc1, iWoc2, offset);
 }
 
 /// Matches `BiWeightPrediction` in `rec_mb.cpp`.
-#[inline]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn BiWeightPrediction<const W: usize, const H: usize, const CW: usize, const CH: usize>(
     pwt: Option<&SPredWeightTable>,
@@ -1396,88 +1464,172 @@ fn BiWeightPrediction<const W: usize, const H: usize, const CW: usize, const CH:
     let Some(pwt) = pwt else {
         return;
     };
-    let (mut iWoc1, mut iOoc1, mut iWoc2, mut iOoc2);
     let r1 = iRefIdx1 as usize;
     let r2 = iRefIdx2 as usize;
 
-    // luma
-    let mut iLog2denom = pwt.uiLumaLog2WeightDenom as i32;
-    if bWeightedBipredIdcIs1 {
-        iWoc1 = pwt.sPredList[LIST_0].iLumaWeight[r1];
-        iOoc1 = pwt.sPredList[LIST_0].iLumaOffset[r1];
-        iWoc2 = pwt.sPredList[LIST_1].iLumaWeight[r2];
-        iOoc2 = pwt.sPredList[LIST_1].iLumaOffset[r2];
-    } else {
-        iWoc1 = pwt.iImplicitWeight[r1][r2];
-        iOoc1 = 0;
-        iWoc2 = 64 - iWoc1;
-        iOoc2 = 0;
-    }
-
-    bi_weight_span::<W, H>(
-        &mut dst.plane_mut(0).cursor_mut(at.luma.0, at.luma.1),
-        &tmp.cursor(0),
-        iLog2denom,
-        iWoc1,
-        iOoc1,
-        iWoc2,
-        iOoc2,
-    );
-
-    // UV
-    iLog2denom = pwt.uiChromaLog2WeightDenom as i32;
-
-    for k in 0..2usize {
-        if bWeightedBipredIdcIs1 {
-            iWoc1 = pwt.sPredList[LIST_0].iChromaWeight[r1][k];
-            iOoc1 = pwt.sPredList[LIST_0].iChromaOffset[r1][k];
-            iWoc2 = pwt.sPredList[LIST_1].iChromaWeight[r2][k];
-            iOoc2 = pwt.sPredList[LIST_1].iChromaOffset[r2][k];
+    let luma_ld = pwt.uiLumaLog2WeightDenom as i32;
+    let chroma_ld = pwt.uiChromaLog2WeightDenom as i32;
+    if !bWeightedBipredIdcIs1 {
+        // Implicit weighted bi-prediction (weighted_bipred_idc == 2): same weights across Y/U/V,
+        // zero offsets. Check equal-weight (32, 32) once for all three planes.
+        let w0 = pwt.iImplicitWeight[r1][r2];
+        let w1 = 64 - w0;
+        let [py, pu, pv] = dst.planes_mut();
+        if w0 == 32 && luma_ld == 5 && chroma_ld == 5 {
+            avg_span::<W, H>(&mut py.cursor_mut(at.luma.0, at.luma.1), &tmp.cursor_y());
+            avg_span::<CW, CH>(
+                &mut pu.cursor_mut(at.chroma.0, at.chroma.1),
+                &tmp.cursor_u(),
+            );
+            avg_span::<CW, CH>(
+                &mut pv.cursor_mut(at.chroma.0, at.chroma.1),
+                &tmp.cursor_v(),
+            );
+        } else {
+            kernels::mc::bi_weight_in_place::<W, H>(
+                &mut py.cursor_mut(at.luma.0, at.luma.1),
+                &tmp.cursor_y(),
+                luma_ld,
+                w0,
+                w1,
+                0,
+            );
+            kernels::mc::bi_weight_in_place::<CW, CH>(
+                &mut pu.cursor_mut(at.chroma.0, at.chroma.1),
+                &tmp.cursor_u(),
+                chroma_ld,
+                w0,
+                w1,
+                0,
+            );
+            kernels::mc::bi_weight_in_place::<CW, CH>(
+                &mut pv.cursor_mut(at.chroma.0, at.chroma.1),
+                &tmp.cursor_v(),
+                chroma_ld,
+                w0,
+                w1,
+                0,
+            );
         }
-        bi_weight_span::<CW, CH>(
-            &mut dst.plane_mut(k + 1).cursor_mut(at.chroma.0, at.chroma.1),
-            &tmp.cursor(k + 1),
-            iLog2denom,
-            iWoc1,
-            iOoc1,
-            iWoc2,
-            iOoc2,
-        );
+        return;
     }
+
+    let [py, pu, pv] = dst.planes_mut();
+    bi_weight_span::<W, H>(
+        &mut py.cursor_mut(at.luma.0, at.luma.1),
+        &tmp.cursor_y(),
+        luma_ld,
+        pwt.sPredList[LIST_0].iLumaWeight[r1],
+        pwt.sPredList[LIST_0].iLumaOffset[r1],
+        pwt.sPredList[LIST_1].iLumaWeight[r2],
+        pwt.sPredList[LIST_1].iLumaOffset[r2],
+    );
+    bi_weight_span::<CW, CH>(
+        &mut pu.cursor_mut(at.chroma.0, at.chroma.1),
+        &tmp.cursor_u(),
+        chroma_ld,
+        pwt.sPredList[LIST_0].iChromaWeight[r1][0],
+        pwt.sPredList[LIST_0].iChromaOffset[r1][0],
+        pwt.sPredList[LIST_1].iChromaWeight[r2][0],
+        pwt.sPredList[LIST_1].iChromaOffset[r2][0],
+    );
+    bi_weight_span::<CW, CH>(
+        &mut pv.cursor_mut(at.chroma.0, at.chroma.1),
+        &tmp.cursor_v(),
+        chroma_ld,
+        pwt.sPredList[LIST_0].iChromaWeight[r1][1],
+        pwt.sPredList[LIST_0].iChromaOffset[r1][1],
+        pwt.sPredList[LIST_1].iChromaWeight[r2][1],
+        pwt.sPredList[LIST_1].iChromaOffset[r2][1],
+    );
 }
 
-/// Matches `BiPrediction` in `rec_mb.cpp`.
-#[inline(always)]
-fn BiPrediction<const W: usize, const H: usize, const CW: usize, const CH: usize>(
-    dst: &mut SPicture,
-    at: McDst,
-    tmp: &BiPredScratch,
+
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn inter_p_sub8x8_small(
+    geom: (i32, i32),
+    src: &McSrc<'_>,
+    pDec: &mut SPicture,
+    blk8: McDst,
+    iXOffset: i32,
+    iYOffset: i32,
+    iSubMBType: u32,
+    mv_mb: &[[i16; 2]; 16],
+    iIIdx: usize,
+    bWeight: bool,
+    pwt: Option<&SPredWeightTable>,
+    iRefIndex: i8,
 ) {
-    avg_span::<W, H>(
-        &mut dst.plane_mut(0).cursor_mut(at.luma.0, at.luma.1),
-        &tmp.cursor(0),
-    );
-    for k in 1..3usize {
-        avg_span::<CW, CH>(
-            &mut dst.plane_mut(k).cursor_mut(at.chroma.0, at.chroma.1),
-            &tmp.cursor(k),
-        );
+    macro_rules! mc_resolved {
+        ($at:expr, $x:expr, $y:expr, $w:expr, $h:expr, $mvs:expr) => {{
+            let at = $at;
+            BaseMC::<$w, $h, { $w >> 1 }, { $h >> 1 }>(geom, src, pDec, at, $x, $y, $mvs);
+            if bWeight {
+                WeightPrediction::<$w, $h, { $w >> 1 }, { $h >> 1 }>(
+                    pwt,
+                    pDec,
+                    at,
+                    LIST_0,
+                    iRefIndex as i32,
+                );
+            }
+        }};
+    }
+    match iSubMBType {
+        SUB_MB_TYPE_8x4 => {
+            mc_resolved!(blk8, iXOffset, iYOffset, 8, 4, mv_mb[iIIdx]);
+            mc_resolved!(
+                blk8.blk(0, 4),
+                iXOffset,
+                iYOffset + 4,
+                8,
+                4,
+                mv_mb[iIIdx + 4]
+            );
+        }
+        SUB_MB_TYPE_4x8 => {
+            mc_resolved!(blk8, iXOffset, iYOffset, 4, 8, mv_mb[iIIdx]);
+            mc_resolved!(
+                blk8.blk(4, 0),
+                iXOffset + 4,
+                iYOffset,
+                4,
+                8,
+                mv_mb[iIIdx + 1]
+            );
+        }
+        SUB_MB_TYPE_4x4 => {
+            for j in 0..4usize {
+                let iJIdx = ((j >> 1) << 2) + (j & 1);
+                let iBlk4X = ((j & 1) << 2) as i32;
+                let iBlk4Y = ((j >> 1) << 2) as i32;
+                mc_resolved!(
+                    blk8.blk(iBlk4X as isize, iBlk4Y as isize),
+                    iXOffset + iBlk4X,
+                    iYOffset + iBlk4Y,
+                    4,
+                    4,
+                    mv_mb[iIIdx + iJIdx]
+                );
+            }
+        }
+        _ => {}
     }
 }
 
 /// Inter (motion-compensated) prediction of one P-slice macroblock.
 /// Matches `GetInterPred` in `rec_mb.cpp`.
+#[inline(never)]
 pub fn GetInterPred(
-    sRefPic: &SRefPic,
-    pRefs: PicRefs<'_>,
+    pRefs: &SliceRefTable<'_>,
     pDec: &mut SPicture,
     pCurDqLayer: &mut DqLayerState,
 ) -> i32 {
     let iMBXY = pCurDqLayer.iMbXyIndex as usize;
-    // Copied, not borrowed: the same picture is written below.
     let iMBType = *pDec.pMbType.get(iMBXY);
-    let mv_mb = *pDec.pMv[0].get(iMBXY);
-    let ref_mb = *pDec.pRefIndex[0].get(iMBXY);
 
     let iMBOffsetX = pCurDqLayer.iMbX << 4;
     let iMBOffsetY = pCurDqLayer.iMbY << 4;
@@ -1494,12 +1646,12 @@ pub fn GetInterPred(
 
     macro_rules! mc {
         ($at:expr, $iref:expr, $x:expr, $y:expr, $w:expr, $h:expr, $mvs:expr) => {{
-            let src = match ref_for_current(pRefs, sRefPic, $iref, LIST_0) {
+            let src = match ref_for_current(pRefs, $iref, LIST_0) {
                 Ok(src) => src,
                 Err(ret) => return ret,
             };
             let at = $at;
-            BaseMC::<$w, $h>(geom, &src, pDec, at, $x, $y, $mvs);
+            BaseMC::<$w, $h, { $w >> 1 }, { $h >> 1 }>(geom, &src, pDec, at, $x, $y, $mvs);
             if bWeight {
                 WeightPrediction::<$w, $h, { $w >> 1 }, { $h >> 1 }>(
                     pwt,
@@ -1514,33 +1666,46 @@ pub fn GetInterPred(
 
     match iMBType {
         MB_TYPE_SKIP | MB_TYPE_16x16 => {
-            mc!(mb, ref_mb[0], iMBOffsetX, iMBOffsetY, 16, 16, mv_mb[0]);
+            let mv0 = pDec.pMv[0].get(iMBXY)[0];
+            let ref0 = pDec.pRefIndex[0].get(iMBXY)[0];
+            mc!(mb, ref0, iMBOffsetX, iMBOffsetY, 16, 16, mv0);
         }
         MB_TYPE_16x8 => {
-            mc!(mb, ref_mb[0], iMBOffsetX, iMBOffsetY, 16, 8, mv_mb[0]);
+            let mvs = pDec.pMv[0].get(iMBXY);
+            let refs = pDec.pRefIndex[0].get(iMBXY);
+            let (mv0, mv1) = (mvs[0], mvs[8]);
+            let (ref0, ref1) = (refs[0], refs[8]);
+            mc!(mb, ref0, iMBOffsetX, iMBOffsetY, 16, 8, mv0);
             mc!(
                 mb.blk(0, 8),
-                ref_mb[8],
+                ref1,
                 iMBOffsetX,
                 iMBOffsetY + 8,
                 16,
                 8,
-                mv_mb[8]
+                mv1
             );
         }
         MB_TYPE_8x16 => {
-            mc!(mb, ref_mb[0], iMBOffsetX, iMBOffsetY, 8, 16, mv_mb[0]);
+            let mvs = pDec.pMv[0].get(iMBXY);
+            let refs = pDec.pRefIndex[0].get(iMBXY);
+            let (mv0, mv1) = (mvs[0], mvs[2]);
+            let (ref0, ref1) = (refs[0], refs[2]);
+            mc!(mb, ref0, iMBOffsetX, iMBOffsetY, 8, 16, mv0);
             mc!(
                 mb.blk(8, 0),
-                ref_mb[2],
+                ref1,
                 iMBOffsetX + 8,
                 iMBOffsetY,
                 8,
                 16,
-                mv_mb[2]
+                mv1
             );
         }
         MB_TYPE_8x8 | MB_TYPE_8x8_REF0 => {
+            // Copied only in the 8x8 arm: the same picture is written below.
+            let mv_mb = *pDec.pMv[0].get(iMBXY);
+            let ref_mb = *pDec.pRefIndex[0].get(iMBXY);
             // One window borrow at the loop head.
             let pSubMbType = *pCurDqLayer.grid.sub_mb_type.get(iMBXY);
             for i in 0..4usize {
@@ -1554,51 +1719,30 @@ pub fn GetInterPred(
                 let iRefIndex = ref_mb[iIIdx];
                 let blk8 = mb.blk(iBlk8X as isize, iBlk8Y as isize);
 
-                match iSubMBType {
-                    SUB_MB_TYPE_8x8 => {
-                        mc!(blk8, iRefIndex, iXOffset, iYOffset, 8, 8, mv_mb[iIIdx]);
-                    }
-                    SUB_MB_TYPE_8x4 => {
-                        mc!(blk8, iRefIndex, iXOffset, iYOffset, 8, 4, mv_mb[iIIdx]);
-                        mc!(
-                            blk8.blk(0, 4),
-                            iRefIndex,
-                            iXOffset,
-                            iYOffset + 4,
-                            8,
-                            4,
-                            mv_mb[iIIdx + 4]
-                        );
-                    }
-                    SUB_MB_TYPE_4x8 => {
-                        mc!(blk8, iRefIndex, iXOffset, iYOffset, 4, 8, mv_mb[iIIdx]);
-                        mc!(
-                            blk8.blk(4, 0),
-                            iRefIndex,
-                            iXOffset + 4,
-                            iYOffset,
-                            4,
-                            8,
-                            mv_mb[iIIdx + 1]
-                        );
-                    }
-                    SUB_MB_TYPE_4x4 => {
-                        for j in 0..4usize {
-                            let iJIdx = ((j >> 1) << 2) + (j & 1);
-                            let iBlk4X = ((j & 1) << 2) as i32;
-                            let iBlk4Y = ((j >> 1) << 2) as i32;
-                            mc!(
-                                blk8.blk(iBlk4X as isize, iBlk4Y as isize),
-                                iRefIndex,
-                                iXOffset + iBlk4X,
-                                iYOffset + iBlk4Y,
-                                4,
-                                4,
-                                mv_mb[iIIdx + iJIdx]
-                            );
-                        }
-                    }
-                    _ => {}
+                if iSubMBType == SUB_MB_TYPE_8x8 {
+                    mc!(blk8, iRefIndex, iXOffset, iYOffset, 8, 8, mv_mb[iIIdx]);
+                } else if matches!(
+                    iSubMBType,
+                    SUB_MB_TYPE_8x4 | SUB_MB_TYPE_4x8 | SUB_MB_TYPE_4x4
+                ) {
+                    let src = match ref_for_current(pRefs, iRefIndex, LIST_0) {
+                        Ok(src) => src,
+                        Err(ret) => return ret,
+                    };
+                    inter_p_sub8x8_small(
+                        geom,
+                        &src,
+                        pDec,
+                        blk8,
+                        iXOffset,
+                        iYOffset,
+                        iSubMBType,
+                        &mv_mb,
+                        iIIdx,
+                        bWeight,
+                        pwt,
+                        iRefIndex,
+                    );
                 }
             }
         }
@@ -1607,11 +1751,210 @@ pub fn GetInterPred(
     ERR_NONE
 }
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn inter_b_sub8x8_small(
+    geom: (i32, i32),
+    pRefs: &SliceRefTable<'_>,
+    pDec: &mut SPicture,
+    scratch: &mut BiPredScratch,
+    bi_mode: &BiPredMode<'_>,
+    pwt: Option<&SPredWeightTable>,
+    bWeightedBipredIdcIs1: bool,
+    blk8: McDst,
+    iXOffset: i32,
+    iYOffset: i32,
+    iSubMBType: u32,
+    mv: &[[[i16; 2]; 16]; 2],
+    rf: &[[i8; 16]; 2],
+    iIIdx: usize,
+) -> i32 {
+    macro_rules! mc1_blend {
+        ($at:expr, $r0:expr, $r1:expr, $x:expr, $y:expr, $w:expr, $h:expr, $mvs:expr) => {{
+            let ret = BaseMcBiPred::<$w, $h, { $w >> 1 }, { $h >> 1 }>(
+                geom, pRefs, pDec, $at, scratch, bi_mode, $r0, $r1, $x, $y, $mvs,
+            );
+            if ret != ERR_NONE {
+                return ret;
+            }
+        }};
+    }
+
+    if IS_TYPE_L0(iSubMBType) && IS_TYPE_L1(iSubMBType) {
+        let iRefIndex0 = rf[LIST_0][iIIdx];
+        let iRefIndex1 = rf[LIST_1][iIIdx];
+        let src0 = match ref_for_current(pRefs, iRefIndex0, LIST_0) {
+            Ok(src) => src,
+            Err(ret) => return ret,
+        };
+        if IS_SUB_8x4(iSubMBType) {
+            BaseMC::<8, 4, 4, 2>(geom, &src0, pDec, blk8, iXOffset, iYOffset, mv[LIST_0][iIIdx]);
+            mc1_blend!(
+                blk8,
+                iRefIndex0,
+                iRefIndex1,
+                iXOffset,
+                iYOffset,
+                8,
+                4,
+                mv[LIST_1][iIIdx]
+            );
+            let lower = blk8.blk(0, 4);
+            BaseMC::<8, 4, 4, 2>(
+                geom,
+                &src0,
+                pDec,
+                lower,
+                iXOffset,
+                iYOffset + 4,
+                mv[LIST_0][iIIdx + 4],
+            );
+            mc1_blend!(
+                lower,
+                iRefIndex0,
+                iRefIndex1,
+                iXOffset,
+                iYOffset + 4,
+                8,
+                4,
+                mv[LIST_1][iIIdx + 4]
+            );
+        } else if IS_SUB_4x8(iSubMBType) {
+            BaseMC::<4, 8, 2, 4>(geom, &src0, pDec, blk8, iXOffset, iYOffset, mv[LIST_0][iIIdx]);
+            mc1_blend!(
+                blk8,
+                iRefIndex0,
+                iRefIndex1,
+                iXOffset,
+                iYOffset,
+                4,
+                8,
+                mv[LIST_1][iIIdx]
+            );
+            let right = blk8.blk(4, 0);
+            BaseMC::<4, 8, 2, 4>(
+                geom,
+                &src0,
+                pDec,
+                right,
+                iXOffset + 4,
+                iYOffset,
+                mv[LIST_0][iIIdx + 1],
+            );
+            mc1_blend!(
+                right,
+                iRefIndex0,
+                iRefIndex1,
+                iXOffset + 4,
+                iYOffset,
+                4,
+                8,
+                mv[LIST_1][iIIdx + 1]
+            );
+        } else if IS_SUB_4x4(iSubMBType) {
+            for j in 0..4usize {
+                let iJIdx = ((j >> 1) << 2) + (j & 1);
+                let iBlk4X = ((j & 1) << 2) as i32;
+                let iBlk4Y = ((j >> 1) << 2) as i32;
+                let at = blk8.blk(iBlk4X as isize, iBlk4Y as isize);
+                BaseMC::<4, 4, 2, 2>(
+                    geom,
+                    &src0,
+                    pDec,
+                    at,
+                    iXOffset + iBlk4X,
+                    iYOffset + iBlk4Y,
+                    mv[LIST_0][iIIdx + iJIdx],
+                );
+                mc1_blend!(
+                    at,
+                    iRefIndex0,
+                    iRefIndex1,
+                    iXOffset + iBlk4X,
+                    iYOffset + iBlk4Y,
+                    4,
+                    4,
+                    mv[LIST_1][iIIdx + iJIdx]
+                );
+            }
+        }
+    } else {
+        let listIdx = if IS_TYPE_L0(iSubMBType) {
+            LIST_0
+        } else {
+            LIST_1
+        };
+        let iRefIndex = rf[listIdx][iIIdx];
+        let src = match ref_for_current(pRefs, iRefIndex, listIdx) {
+            Ok(src) => src,
+            Err(ret) => return ret,
+        };
+        if IS_SUB_8x4(iSubMBType) {
+            BaseMC::<8, 4, 4, 2>(geom, &src, pDec, blk8, iXOffset, iYOffset, mv[listIdx][iIIdx]);
+            if bWeightedBipredIdcIs1 {
+                WeightPrediction::<8, 4, 4, 2>(pwt, pDec, blk8, listIdx, iRefIndex as i32);
+            }
+            let lower = blk8.blk(0, 4);
+            BaseMC::<8, 4, 4, 2>(
+                geom,
+                &src,
+                pDec,
+                lower,
+                iXOffset,
+                iYOffset + 4,
+                mv[listIdx][iIIdx + 4],
+            );
+            if bWeightedBipredIdcIs1 {
+                WeightPrediction::<8, 4, 4, 2>(pwt, pDec, lower, listIdx, iRefIndex as i32);
+            }
+        } else if IS_SUB_4x8(iSubMBType) {
+            BaseMC::<4, 8, 2, 4>(geom, &src, pDec, blk8, iXOffset, iYOffset, mv[listIdx][iIIdx]);
+            if bWeightedBipredIdcIs1 {
+                WeightPrediction::<4, 8, 2, 4>(pwt, pDec, blk8, listIdx, iRefIndex as i32);
+            }
+            let right = blk8.blk(4, 0);
+            BaseMC::<4, 8, 2, 4>(
+                geom,
+                &src,
+                pDec,
+                right,
+                iXOffset + 4,
+                iYOffset,
+                mv[listIdx][iIIdx + 1],
+            );
+            if bWeightedBipredIdcIs1 {
+                WeightPrediction::<4, 8, 2, 4>(pwt, pDec, right, listIdx, iRefIndex as i32);
+            }
+        } else if IS_SUB_4x4(iSubMBType) {
+            for j in 0..4usize {
+                let iJIdx = ((j >> 1) << 2) + (j & 1);
+                let iBlk4X = ((j & 1) << 2) as i32;
+                let iBlk4Y = ((j >> 1) << 2) as i32;
+                let at = blk8.blk(iBlk4X as isize, iBlk4Y as isize);
+                BaseMC::<4, 4, 2, 2>(
+                    geom,
+                    &src,
+                    pDec,
+                    at,
+                    iXOffset + iBlk4X,
+                    iYOffset + iBlk4Y,
+                    mv[listIdx][iIIdx + iJIdx],
+                );
+                if bWeightedBipredIdcIs1 {
+                    WeightPrediction::<4, 4, 2, 2>(pwt, pDec, at, listIdx, iRefIndex as i32);
+                }
+            }
+        }
+    }
+    ERR_NONE
+}
+
 /// Inter (motion-compensated) prediction of one B-slice macroblock.
 /// Matches `GetInterBPred` in `rec_mb.cpp`.
+#[inline(never)]
 pub fn GetInterBPred(
-    sRefPic: &SRefPic,
-    pRefs: PicRefs<'_>,
+    pRefs: &SliceRefTable<'_>,
     pDec: &mut SPicture,
     pCurDqLayer: &mut DqLayerState,
     bWeightedBipredIdcIs1: bool,
@@ -1619,13 +1962,6 @@ pub fn GetInterBPred(
     let iMBXY = pCurDqLayer.iMbXyIndex as usize;
 
     let iMBType = *pDec.pMbType.get(iMBXY);
-    let mv = [*pDec.pMv[LIST_0].get(iMBXY), *pDec.pMv[LIST_1].get(iMBXY)];
-    let rf = [
-        *pDec.pRefIndex[LIST_0].get(iMBXY),
-        *pDec.pRefIndex[LIST_1].get(iMBXY),
-    ];
-    let pMv = |list: usize, idx: usize| -> [i16; 2] { mv[list][idx] };
-    let pRef = |list: usize, idx: usize| -> i8 { rf[list][idx] };
 
     let iMBOffsetX = pCurDqLayer.iMbX << 4;
     let iMBOffsetY = pCurDqLayer.iMbY << 4;
@@ -1637,141 +1973,135 @@ pub fn GetInterBPred(
         .sSliceHeader;
     let geom = (sh.iMbWidth << 4, sh.iMbHeight << 4);
     let pwt = pCurDqLayer.sPredWeightTable.as_ref();
-    let bUseWeightedBiPredIdc = pCurDqLayer.bUseWeightedBiPredIdc;
+    let bi_mode = BiPredMode {
+        pwt,
+        use_weighted: pCurDqLayer.bUseWeightedBiPredIdc,
+        idc_is_1: bWeightedBipredIdcIs1,
+    };
     let mb = McDst::mb(pCurDqLayer.iMbX, pCurDqLayer.iMbY);
     let scratch = &mut pCurDqLayer.bi_pred_scratch;
-
-    let mut iMVs;
-    let mut iRefIndex0: i8 = 0;
-    let mut iRefIndex1: i8 = 0;
-    let mut iRefIndex: i8;
 
     /// LIST_0's hypothesis, into `pDec`.
     macro_rules! mc0 {
         ($at:expr, $list:expr, $iref:expr, $x:expr, $y:expr, $w:expr, $h:expr, $mvs:expr) => {{
-            let src = match ref_for_current(pRefs, sRefPic, $iref, $list) {
+            let src = match ref_for_current(pRefs, $iref, $list) {
                 Ok(src) => src,
                 Err(ret) => return ret,
             };
-            BaseMC::<$w, $h>(geom, &src, pDec, $at, $x, $y, $mvs);
+            BaseMC::<$w, $h, { $w >> 1 }, { $h >> 1 }>(geom, &src, pDec, $at, $x, $y, $mvs);
         }};
     }
-    /// LIST_1's hypothesis, into `scratch` at `(0, 0)` on the stack so it stays in L1 cache.
-    macro_rules! mc1 {
-        ($list:expr, $iref:expr, $x:expr, $y:expr, $w:expr, $h:expr, $mvs:expr) => {{
-            let pic = match ref_for_other(pRefs, sRefPic, $iref, $list, &*pDec) {
-                Ok(pic) => pic,
-                Err(ret) => return ret,
-            };
-            BaseMcToScratch::<$w, $h>(geom, pic, scratch, $x, $y, $mvs);
-        }};
-    }
-    macro_rules! blend {
-        ($at:expr, $r0:expr, $r1:expr, $w:expr, $h:expr) => {{
-            if bUseWeightedBiPredIdc {
-                BiWeightPrediction::<$w, $h, { $w >> 1 }, { $h >> 1 }>(
-                    pwt,
-                    pDec,
-                    $at,
-                    scratch,
-                    $r0 as i32,
-                    $r1 as i32,
-                    bWeightedBipredIdcIs1,
-                );
-            } else {
-                BiPrediction::<$w, $h, { $w >> 1 }, { $h >> 1 }>(pDec, $at, scratch);
+    /// LIST_1's hypothesis + blend into `pDec` for a bi-predicted partition.
+    macro_rules! mc1_blend {
+        ($at:expr, $r0:expr, $r1:expr, $x:expr, $y:expr, $w:expr, $h:expr, $mvs:expr) => {{
+            let ret = BaseMcBiPred::<$w, $h, { $w >> 1 }, { $h >> 1 }>(
+                geom, pRefs, pDec, $at, scratch, &bi_mode, $r0, $r1, $x, $y, $mvs,
+            );
+            if ret != ERR_NONE {
+                return ret;
             }
         }};
     }
 
     if IS_INTER_16x16(iMBType) {
         if IS_TYPE_L0(iMBType) && IS_TYPE_L1(iMBType) {
-            iMVs = pMv(LIST_0, 0);
-            iRefIndex0 = pRef(LIST_0, 0);
-            mc0!(mb, LIST_0, iRefIndex0, iMBOffsetX, iMBOffsetY, 16, 16, iMVs);
-
-            iMVs = pMv(LIST_1, 0);
-            iRefIndex1 = pRef(LIST_1, 0);
-            mc1!(LIST_1, iRefIndex1, iMBOffsetX, iMBOffsetY, 16, 16, iMVs);
-            blend!(mb, iRefIndex0, iRefIndex1, 16, 16);
+            let mv0 = pDec.pMv[LIST_0].get(iMBXY)[0];
+            let iRefIndex0 = pDec.pRefIndex[LIST_0].get(iMBXY)[0];
+            let mv1 = pDec.pMv[LIST_1].get(iMBXY)[0];
+            let iRefIndex1 = pDec.pRefIndex[LIST_1].get(iMBXY)[0];
+            mc0!(mb, LIST_0, iRefIndex0, iMBOffsetX, iMBOffsetY, 16, 16, mv0);
+            mc1_blend!(
+                mb, iRefIndex0, iRefIndex1, iMBOffsetX, iMBOffsetY, 16, 16, mv1
+            );
         } else {
             let listIdx = if (iMBType & MB_TYPE_P0L0) != 0 {
                 LIST_0
             } else {
                 LIST_1
             };
-            iMVs = pMv(listIdx, 0);
-            iRefIndex = pRef(listIdx, 0);
-            mc0!(mb, listIdx, iRefIndex, iMBOffsetX, iMBOffsetY, 16, 16, iMVs);
+            let mv0 = pDec.pMv[listIdx].get(iMBXY)[0];
+            let iRefIndex = pDec.pRefIndex[listIdx].get(iMBXY)[0];
+            mc0!(mb, listIdx, iRefIndex, iMBOffsetX, iMBOffsetY, 16, 16, mv0);
             if bWeightedBipredIdcIs1 {
                 WeightPrediction::<16, 16, 8, 8>(pwt, pDec, mb, listIdx, iRefIndex as i32);
             }
         }
     } else if IS_INTER_16x8(iMBType) {
-        // Each partition combines its own two hypotheses, at its own coordinate:
-        // Rec. 8.4.2.3 combines predPartL0 and predPartL1 of one partition
-        // (`rec_mb.cpp:737-786`). The LIST_1 pass therefore predicts into `BiPredScratch`
-        // rather than over the LIST_0 hypothesis, and the destination steps once per
-        // partition, not once per active list.
+        let mv0 = [pDec.pMv[LIST_0].get(iMBXY)[0], pDec.pMv[LIST_0].get(iMBXY)[8]];
+        let mv1 = [pDec.pMv[LIST_1].get(iMBXY)[0], pDec.pMv[LIST_1].get(iMBXY)[8]];
+        let rf0 = [
+            pDec.pRefIndex[LIST_0].get(iMBXY)[0],
+            pDec.pRefIndex[LIST_0].get(iMBXY)[8],
+        ];
+        let rf1 = [
+            pDec.pRefIndex[LIST_1].get(iMBXY)[0],
+            pDec.pRefIndex[LIST_1].get(iMBXY)[8],
+        ];
         for i in 0..2usize {
-            let iPartIdx = i << 3;
             let at = mb.blk(0, (i as isize) << 3);
-            let iYOffset = iMBOffsetY + iPartIdx as i32;
+            let iYOffset = iMBOffsetY + ((i as i32) << 3);
             let bL0 = IS_DIR(iMBType, i, LIST_0);
             let bL1 = IS_DIR(iMBType, i, LIST_1);
-            if bL0 {
-                iMVs = pMv(LIST_0, iPartIdx);
-                iRefIndex0 = pRef(LIST_0, iPartIdx);
-                mc0!(at, LIST_0, iRefIndex0, iMBOffsetX, iYOffset, 16, 8, iMVs);
-            }
-            if bL1 {
-                iMVs = pMv(LIST_1, iPartIdx);
-                iRefIndex1 = pRef(LIST_1, iPartIdx);
-                if bL0 {
-                    mc1!(LIST_1, iRefIndex1, iMBOffsetX, iYOffset, 16, 8, iMVs);
-                } else {
-                    mc0!(at, LIST_1, iRefIndex1, iMBOffsetX, iYOffset, 16, 8, iMVs);
-                }
-            }
+            let iRefIndex0 = rf0[i];
+            let iRefIndex1 = rf1[i];
             if bL0 && bL1 {
-                blend!(at, iRefIndex0, iRefIndex1, 16, 8);
-            } else if (bL0 || bL1) && bWeightedBipredIdcIs1 {
-                let listIdx = if bL0 { LIST_0 } else { LIST_1 };
-                iRefIndex = pRef(listIdx, iPartIdx);
-                WeightPrediction::<16, 8, 8, 4>(pwt, pDec, at, listIdx, iRefIndex as i32);
+                mc0!(at, LIST_0, iRefIndex0, iMBOffsetX, iYOffset, 16, 8, mv0[i]);
+                mc1_blend!(
+                    at, iRefIndex0, iRefIndex1, iMBOffsetX, iYOffset, 16, 8, mv1[i]
+                );
+            } else if bL0 {
+                mc0!(at, LIST_0, iRefIndex0, iMBOffsetX, iYOffset, 16, 8, mv0[i]);
+                if bWeightedBipredIdcIs1 {
+                    WeightPrediction::<16, 8, 8, 4>(pwt, pDec, at, LIST_0, iRefIndex0 as i32);
+                }
+            } else if bL1 {
+                mc0!(at, LIST_1, iRefIndex1, iMBOffsetX, iYOffset, 16, 8, mv1[i]);
+                if bWeightedBipredIdcIs1 {
+                    WeightPrediction::<16, 8, 8, 4>(pwt, pDec, at, LIST_1, iRefIndex1 as i32);
+                }
             }
         }
     } else if IS_INTER_8x16(iMBType) {
-        // The 8x16 arm, in columns (`rec_mb.cpp:787-831`).
+        let mv0 = [pDec.pMv[LIST_0].get(iMBXY)[0], pDec.pMv[LIST_0].get(iMBXY)[2]];
+        let mv1 = [pDec.pMv[LIST_1].get(iMBXY)[0], pDec.pMv[LIST_1].get(iMBXY)[2]];
+        let rf0 = [
+            pDec.pRefIndex[LIST_0].get(iMBXY)[0],
+            pDec.pRefIndex[LIST_0].get(iMBXY)[2],
+        ];
+        let rf1 = [
+            pDec.pRefIndex[LIST_1].get(iMBXY)[0],
+            pDec.pRefIndex[LIST_1].get(iMBXY)[2],
+        ];
         for i in 0..2usize {
-            let iPartIdx = i << 1;
             let at = mb.blk((i as isize) << 3, 0);
             let iXOffset = iMBOffsetX + if i != 0 { 8 } else { 0 };
             let bL0 = IS_DIR(iMBType, i, LIST_0);
             let bL1 = IS_DIR(iMBType, i, LIST_1);
-            if bL0 {
-                iMVs = pMv(LIST_0, iPartIdx);
-                iRefIndex0 = pRef(LIST_0, iPartIdx);
-                mc0!(at, LIST_0, iRefIndex0, iXOffset, iMBOffsetY, 8, 16, iMVs);
-            }
-            if bL1 {
-                iMVs = pMv(LIST_1, iPartIdx);
-                iRefIndex1 = pRef(LIST_1, iPartIdx);
-                if bL0 {
-                    mc1!(LIST_1, iRefIndex1, iXOffset, iMBOffsetY, 8, 16, iMVs);
-                } else {
-                    mc0!(at, LIST_1, iRefIndex1, iXOffset, iMBOffsetY, 8, 16, iMVs);
-                }
-            }
+            let iRefIndex0 = rf0[i];
+            let iRefIndex1 = rf1[i];
             if bL0 && bL1 {
-                blend!(at, iRefIndex0, iRefIndex1, 8, 16);
-            } else if (bL0 || bL1) && bWeightedBipredIdcIs1 {
-                let listIdx = if bL0 { LIST_0 } else { LIST_1 };
-                iRefIndex = pRef(listIdx, iPartIdx);
-                WeightPrediction::<8, 16, 4, 8>(pwt, pDec, at, listIdx, iRefIndex as i32);
+                mc0!(at, LIST_0, iRefIndex0, iXOffset, iMBOffsetY, 8, 16, mv0[i]);
+                mc1_blend!(
+                    at, iRefIndex0, iRefIndex1, iXOffset, iMBOffsetY, 8, 16, mv1[i]
+                );
+            } else if bL0 {
+                mc0!(at, LIST_0, iRefIndex0, iXOffset, iMBOffsetY, 8, 16, mv0[i]);
+                if bWeightedBipredIdcIs1 {
+                    WeightPrediction::<8, 16, 4, 8>(pwt, pDec, at, LIST_0, iRefIndex0 as i32);
+                }
+            } else if bL1 {
+                mc0!(at, LIST_1, iRefIndex1, iXOffset, iMBOffsetY, 8, 16, mv1[i]);
+                if bWeightedBipredIdcIs1 {
+                    WeightPrediction::<8, 16, 4, 8>(pwt, pDec, at, LIST_1, iRefIndex1 as i32);
+                }
             }
         }
     } else if IS_Inter_8x8(iMBType) {
+        let mv = [*pDec.pMv[LIST_0].get(iMBXY), *pDec.pMv[LIST_1].get(iMBXY)];
+        let rf = [
+            *pDec.pRefIndex[LIST_0].get(iMBXY),
+            *pDec.pRefIndex[LIST_1].get(iMBXY),
+        ];
         let pSubMbType = *pCurDqLayer.grid.sub_mb_type.get(iMBXY);
         for i in 0..4usize {
             let iSubMBType = pSubMbType[i];
@@ -1783,209 +2113,70 @@ pub fn GetInterBPred(
             let iIIdx = ((i >> 1) << 3) + ((i & 1) << 1);
             let blk8 = mb.blk(iBlk8X as isize, iBlk8Y as isize);
 
-            // Both destinations start at the sub-block, and diverge only in the 4x4
-            // arm below.
-            if IS_TYPE_L0(iSubMBType) && IS_TYPE_L1(iSubMBType) {
-                iRefIndex0 = pRef(LIST_0, iIIdx);
-                iRefIndex1 = pRef(LIST_1, iIIdx);
-            }
-
             if IS_SUB_8x8(iSubMBType) {
                 if IS_TYPE_L0(iSubMBType) && IS_TYPE_L1(iSubMBType) {
-                    iMVs = pMv(LIST_0, iIIdx);
-                    mc0!(blk8, LIST_0, iRefIndex0, iXOffset, iYOffset, 8, 8, iMVs);
-                    iMVs = pMv(LIST_1, iIIdx);
-                    mc1!(LIST_1, iRefIndex1, iXOffset, iYOffset, 8, 8, iMVs);
-                    blend!(blk8, iRefIndex0, iRefIndex1, 8, 8);
+                    let iRefIndex0 = rf[LIST_0][iIIdx];
+                    let iRefIndex1 = rf[LIST_1][iIIdx];
+                    mc0!(
+                        blk8,
+                        LIST_0,
+                        iRefIndex0,
+                        iXOffset,
+                        iYOffset,
+                        8,
+                        8,
+                        mv[LIST_0][iIIdx]
+                    );
+                    mc1_blend!(
+                        blk8,
+                        iRefIndex0,
+                        iRefIndex1,
+                        iXOffset,
+                        iYOffset,
+                        8,
+                        8,
+                        mv[LIST_1][iIIdx]
+                    );
                 } else {
                     let listIdx = if IS_TYPE_L0(iSubMBType) {
                         LIST_0
                     } else {
                         LIST_1
                     };
-                    iMVs = pMv(listIdx, iIIdx);
-                    iRefIndex = pRef(listIdx, iIIdx);
-                    mc0!(blk8, listIdx, iRefIndex, iXOffset, iYOffset, 8, 8, iMVs);
+                    let iRefIndex = rf[listIdx][iIIdx];
+                    mc0!(
+                        blk8,
+                        listIdx,
+                        iRefIndex,
+                        iXOffset,
+                        iYOffset,
+                        8,
+                        8,
+                        mv[listIdx][iIIdx]
+                    );
                     if bWeightedBipredIdcIs1 {
                         WeightPrediction::<8, 8, 4, 4>(pwt, pDec, blk8, listIdx, iRefIndex as i32);
                     }
                 }
-            } else if IS_SUB_8x4(iSubMBType) {
-                if IS_TYPE_L0(iSubMBType) && IS_TYPE_L1(iSubMBType) {
-                    // B_Bi_8x4
-                    iMVs = pMv(LIST_0, iIIdx);
-                    mc0!(blk8, LIST_0, iRefIndex0, iXOffset, iYOffset, 8, 4, iMVs);
-                    iMVs = pMv(LIST_1, iIIdx);
-                    mc1!(LIST_1, iRefIndex1, iXOffset, iYOffset, 8, 4, iMVs);
-                    blend!(blk8, iRefIndex0, iRefIndex1, 8, 4);
-
-                    let lower = blk8.blk(0, 4);
-                    iMVs = pMv(LIST_0, iIIdx + 4);
-                    mc0!(
-                        lower,
-                        LIST_0,
-                        iRefIndex0,
-                        iXOffset,
-                        iYOffset + 4,
-                        8,
-                        4,
-                        iMVs
-                    );
-                    iMVs = pMv(LIST_1, iIIdx + 4);
-                    mc1!(LIST_1, iRefIndex1, iXOffset, iYOffset + 4, 8, 4, iMVs);
-                    blend!(lower, iRefIndex0, iRefIndex1, 8, 4);
-                } else {
-                    // B_L0_8x4 B_L1_8x4
-                    let listIdx = if IS_TYPE_L0(iSubMBType) {
-                        LIST_0
-                    } else {
-                        LIST_1
-                    };
-                    iMVs = pMv(listIdx, iIIdx);
-                    iRefIndex = pRef(listIdx, iIIdx);
-                    mc0!(blk8, listIdx, iRefIndex, iXOffset, iYOffset, 8, 4, iMVs);
-                    // 8.4.2.3 applies weighted sample prediction to every
-                    // (sub-)macroblock partition, so the top 8x4 is weighted before the
-                    // destination advances (`rec_mb.cpp:940-944`).
-                    if bWeightedBipredIdcIs1 {
-                        WeightPrediction::<8, 4, 4, 2>(pwt, pDec, blk8, listIdx, iRefIndex as i32);
-                    }
-                    let lower = blk8.blk(0, 4);
-                    iMVs = pMv(listIdx, iIIdx + 4);
-                    mc0!(
-                        lower,
-                        listIdx,
-                        iRefIndex,
-                        iXOffset,
-                        iYOffset + 4,
-                        8,
-                        4,
-                        iMVs
-                    );
-                    if bWeightedBipredIdcIs1 {
-                        WeightPrediction::<8, 4, 4, 2>(pwt, pDec, lower, listIdx, iRefIndex as i32);
-                    }
-                }
-            } else if IS_SUB_4x8(iSubMBType) {
-                if IS_TYPE_L0(iSubMBType) && IS_TYPE_L1(iSubMBType) {
-                    // B_Bi_4x8
-                    iMVs = pMv(LIST_0, iIIdx);
-                    mc0!(blk8, LIST_0, iRefIndex0, iXOffset, iYOffset, 4, 8, iMVs);
-                    iMVs = pMv(LIST_1, iIIdx);
-                    mc1!(LIST_1, iRefIndex1, iXOffset, iYOffset, 4, 8, iMVs);
-                    blend!(blk8, iRefIndex0, iRefIndex1, 4, 8);
-
-                    let right = blk8.blk(4, 0);
-                    iMVs = pMv(LIST_0, iIIdx + 1);
-                    mc0!(
-                        right,
-                        LIST_0,
-                        iRefIndex0,
-                        iXOffset + 4,
-                        iYOffset,
-                        4,
-                        8,
-                        iMVs
-                    );
-                    iMVs = pMv(LIST_1, iIIdx + 1);
-                    mc1!(LIST_1, iRefIndex1, iXOffset + 4, iYOffset, 4, 8, iMVs);
-                    blend!(right, iRefIndex0, iRefIndex1, 4, 8);
-                } else {
-                    // B_L0_4x8 B_L1_4x8
-                    let listIdx = if IS_TYPE_L0(iSubMBType) {
-                        LIST_0
-                    } else {
-                        LIST_1
-                    };
-                    iMVs = pMv(listIdx, iIIdx);
-                    iRefIndex = pRef(listIdx, iIIdx);
-                    mc0!(blk8, listIdx, iRefIndex, iXOffset, iYOffset, 4, 8, iMVs);
-                    // The left 4x8 is weighted before the destination advances —
-                    // 8.4.2.3, as for B_L0_8x4 above (`rec_mb.cpp:994-998`).
-                    if bWeightedBipredIdcIs1 {
-                        WeightPrediction::<4, 8, 2, 4>(pwt, pDec, blk8, listIdx, iRefIndex as i32);
-                    }
-                    let right = blk8.blk(4, 0);
-                    iMVs = pMv(listIdx, iIIdx + 1);
-                    mc0!(
-                        right,
-                        listIdx,
-                        iRefIndex,
-                        iXOffset + 4,
-                        iYOffset,
-                        4,
-                        8,
-                        iMVs
-                    );
-                    if bWeightedBipredIdcIs1 {
-                        WeightPrediction::<4, 8, 2, 4>(pwt, pDec, right, listIdx, iRefIndex as i32);
-                    }
-                }
-            } else if IS_SUB_4x4(iSubMBType) {
-                if IS_TYPE_L0(iSubMBType) && IS_TYPE_L1(iSubMBType) {
-                    for j in 0..4usize {
-                        let iJIdx = ((j >> 1) << 2) + (j & 1);
-                        let iBlk4X = ((j & 1) << 2) as i32;
-                        let iBlk4Y = ((j >> 1) << 2) as i32;
-
-                        let at = blk8.blk(iBlk4X as isize, iBlk4Y as isize);
-
-                        iMVs = pMv(LIST_0, iIIdx + iJIdx);
-                        mc0!(
-                            at,
-                            LIST_0,
-                            iRefIndex0,
-                            iXOffset + iBlk4X,
-                            iYOffset + iBlk4Y,
-                            4,
-                            4,
-                            iMVs
-                        );
-                        iMVs = pMv(LIST_1, iIIdx + iJIdx);
-                        mc1!(
-                            LIST_1,
-                            iRefIndex1,
-                            iXOffset + iBlk4X,
-                            iYOffset + iBlk4Y,
-                            4,
-                            4,
-                            iMVs
-                        );
-                        blend!(at, iRefIndex0, iRefIndex1, 4, 4);
-                    }
-                } else {
-                    let listIdx = if IS_TYPE_L0(iSubMBType) {
-                        LIST_0
-                    } else {
-                        LIST_1
-                    };
-                    iRefIndex = pRef(listIdx, iIIdx);
-                    for j in 0..4usize {
-                        let iJIdx = ((j >> 1) << 2) + (j & 1);
-                        let iBlk4X = ((j & 1) << 2) as i32;
-                        let iBlk4Y = ((j >> 1) << 2) as i32;
-                        let at = blk8.blk(iBlk4X as isize, iBlk4Y as isize);
-                        iMVs = pMv(listIdx, iIIdx + iJIdx);
-                        mc0!(
-                            at,
-                            listIdx,
-                            iRefIndex,
-                            iXOffset + iBlk4X,
-                            iYOffset + iBlk4Y,
-                            4,
-                            4,
-                            iMVs
-                        );
-                        if bWeightedBipredIdcIs1 {
-                            WeightPrediction::<4, 4, 2, 2>(
-                                pwt,
-                                pDec,
-                                at,
-                                listIdx,
-                                iRefIndex as i32,
-                            );
-                        }
-                    }
+            } else if IS_SUB_8x4(iSubMBType) || IS_SUB_4x8(iSubMBType) || IS_SUB_4x4(iSubMBType) {
+                let ret = inter_b_sub8x8_small(
+                    geom,
+                    pRefs,
+                    pDec,
+                    scratch,
+                    &bi_mode,
+                    pwt,
+                    bWeightedBipredIdcIs1,
+                    blk8,
+                    iXOffset,
+                    iYOffset,
+                    iSubMBType,
+                    &mv,
+                    &rf,
+                    iIIdx,
+                );
+                if ret != ERR_NONE {
+                    return ret;
                 }
             }
         }
@@ -1993,14 +2184,40 @@ pub fn GetInterBPred(
     ERR_NONE
 }
 
-pub fn WelsMbInterConstruction(
+/// Pre-resolved slice-constant flags hoisted out of the per-MB reconstruction loop.
+#[derive(Clone, Copy)]
+struct SliceReconFlags {
+    is_p_slice: bool,
+    sps_ok: bool,
+    weighted_bipred_idc_is_1: bool,
+    ref_pics_ok: bool,
+}
+
+#[inline]
+fn inter_pred(
+    flags: SliceReconFlags,
+    pDec: &mut SPicture,
+    pRefs: &SliceRefTable<'_>,
+    pCurDqLayer: &mut DqLayerState,
+) -> i32 {
+    if flags.is_p_slice {
+        return GetInterPred(pRefs, pDec, pCurDqLayer);
+    }
+    if !flags.sps_ok {
+        return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_MB_RECON_FAIL);
+    }
+    GetInterBPred(pRefs, pDec, pCurDqLayer, flags.weighted_bipred_idc_is_1)
+}
+
+fn WelsMbInterConstruction(
     pCtx: &mut SliceCtx<'_>,
     pDec: &mut SPicture,
-    pRefs: PicRefs<'_>,
+    pRefs: &SliceRefTable<'_>,
     pCurDqLayer: &mut DqLayerState,
+    flags: SliceReconFlags,
     tcoeff: &[i16; 384],
 ) -> i32 {
-    let ret = inter_pred(pCtx, pDec, pRefs, pCurDqLayer);
+    let ret = inter_pred(flags, pDec, pRefs, pCurDqLayer);
     if ret != ERR_NONE {
         return ret;
     }
@@ -2015,35 +2232,13 @@ pub fn WelsMbInterConstruction(
 
 /// MC-only reconstruction for inter macroblocks with cbp == 0 (incl. skip).
 /// Matches `WelsMbInterPrediction` in `decode_slice.cpp`.
-pub fn WelsMbInterPrediction(
-    pCtx: &mut SliceCtx<'_>,
+fn WelsMbInterPrediction(
     pDec: &mut SPicture,
-    pRefs: PicRefs<'_>,
+    pRefs: &SliceRefTable<'_>,
     pCurDqLayer: &mut DqLayerState,
+    flags: SliceReconFlags,
 ) -> i32 {
-    inter_pred(pCtx, pDec, pRefs, pCurDqLayer)
-}
-
-/// The prediction step both of the two above open with, and the one place the
-/// P-slice and B-slice paths are told apart.
-#[inline]
-fn inter_pred(
-    pCtx: &mut SliceCtx<'_>,
-    pDec: &mut SPicture,
-    pRefs: PicRefs<'_>,
-    pCurDqLayer: &mut DqLayerState,
-) -> i32 {
-    let sRefPic: &SRefPic = pCtx.sRefPic;
-    if pCtx.eSliceType == EWelsSliceType::P_SLICE {
-        return GetInterPred(sRefPic, pRefs, pDec, pCurDqLayer);
-    }
-    if pCtx.active_sps().is_none() {
-        return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_MB_RECON_FAIL);
-    }
-    let bWeightedBipredIdcIs1 = pCtx
-        .pps_of(pCurDqLayer.sLayerInfo.pps_id)
-        .is_some_and(|p| p.uiWeightedBipredIdc == 1);
-    GetInterBPred(sRefPic, pRefs, pDec, pCurDqLayer, bWeightedBipredIdcIs1)
+    inter_pred(flags, pDec, pRefs, pCurDqLayer)
 }
 
 /// Sample coordinates of 4x4 block `i` inside its macroblock — `iDecBlockOffsetArray`
@@ -2288,11 +2483,12 @@ pub fn WelsMbIntraPredictionConstruction(
     ERR_NONE
 }
 
-pub fn WelsTargetMbConstruction(
+fn WelsTargetMbConstruction(
     pCtx: &mut SliceCtx<'_>,
     pCurDqLayer: &mut DqLayerState,
     pDec: Option<&mut SPicture>,
-    pRefs: PicRefs<'_>,
+    pRefs: &SliceRefTable<'_>,
+    flags: SliceReconFlags,
     tcoeff: &[i16; 384],
 ) -> i32 {
     let iMbXy = pCurDqLayer.iMbXyIndex as usize;
@@ -2314,12 +2510,12 @@ pub fn WelsTargetMbConstruction(
     } else if IS_INTER(mb_type) {
         let cbp = *pCurDqLayer.grid.cbp.get(iMbXy);
         if cbp == 0 {
-            if !CheckRefPics(pCtx) {
+            if !flags.ref_pics_ok {
                 return ERR_INFO_MB_RECON_FAIL;
             }
-            WelsMbInterPrediction(pCtx, pDec, pRefs, pCurDqLayer)
+            WelsMbInterPrediction(pDec, pRefs, pCurDqLayer, flags)
         } else {
-            WelsMbInterConstruction(pCtx, pDec, pRefs, pCurDqLayer, tcoeff);
+            WelsMbInterConstruction(pCtx, pDec, pRefs, pCurDqLayer, flags, tcoeff);
             ERR_NONE
         }
     } else {
@@ -2488,35 +2684,39 @@ pub fn WelsTargetSliceConstruction(
             return ERR_NONE;
         }
 
-        let disable_deblock = dq
+        let iFilterIdc = dq
             .sLayerInfo
             .sSliceInLayer
             .sSliceHeaderExt
             .sSliceHeader
-            .uiDisableDeblockingFilterIdc
-            == 1;
-        let need_record_ref_pics = should_record_ref_pics(
-            dq.sLayerInfo.sSliceInLayer.iTotalMbInCurSlice,
-            disable_deblock,
-            covers_whole_pic,
-            pCtx.bInstantDecFlag,
-            pCtx.access_unit.as_deref(),
-        );
-        if need_record_ref_pics {
+            .uiDisableDeblockingFilterIdc;
+        let disable_deblock = iFilterIdc == 1;
+        if (iFilterIdc == 0 || iFilterIdc == 2)
+            && dq.sLayerInfo.sSliceInLayer.iTotalMbInCurSlice > 0
+        {
+            // Fused path: `WelsDeblockingFilterSlice` records each macroblock's per-8x8
+            // reference pictures in L1 right before deblocking it (for non-FMO slices), or
+            // runs `WelsRecordRefPicturesSlice` upfront when FMO is active.
             let (pDec, view) = pic_split(pCtx);
             if let Some(pDec) = pDec {
-                WelsRecordRefPicturesSlice(&view, dq, &mut *pDec);
+                WelsDeblockingFilterSlice(&view, dq, &mut *pDec);
             }
-        }
-
-        if disable_deblock || dq.sLayerInfo.sSliceInLayer.iTotalMbInCurSlice <= 0 {
-            return ERR_NONE;
         } else {
-            // `None` is no pool or no current picture, and the family below has
-            // nothing to filter then.
-            let (pDec, view) = pic_split(pCtx);
-            if let Some(pDec) = pDec {
-                WelsDeblockingFilterSlice(&view, dq, &mut *pDec, Some(WelsDeblockingMb));
+            // Even when deblocking is disabled (`uiDisableDeblockingFilterIdc == 1`), record
+            // this slice's per-8x8 reference pictures if a neighbouring slice may deblock
+            // across slice boundaries (8.7.2.1).
+            let need_record_ref_pics = should_record_ref_pics(
+                dq.sLayerInfo.sSliceInLayer.iTotalMbInCurSlice,
+                disable_deblock,
+                covers_whole_pic,
+                pCtx.bInstantDecFlag,
+                pCtx.access_unit.as_deref(),
+            );
+            if need_record_ref_pics {
+                let (pDec, view) = pic_split(pCtx);
+                if let Some(pDec) = pDec {
+                    WelsRecordRefPicturesSlice(&view, dq, &mut *pDec);
+                }
             }
         }
 
@@ -2877,9 +3077,8 @@ pub fn WelsActualDecodeMbCavlcISlice(
     let iMbXy = dq.iMbXyIndex as usize;
     let mut uiCode = 0u32;
 
-    let mut sNeighAvail = SWelsNeighAvail::default();
+    let mut sNeighAvail = compute_neighbor_avail(dq, pDec);
     let mut pNonZeroCount = [0u8; 48];
-    GetNeighborAvailMbType(&mut sNeighAvail, Some(&*dq), &*pDec);
 
     reset_mb_8x8_flags(dq, iMbXy);
 
@@ -3190,7 +3389,7 @@ pub fn WelsDecodeMbCavlcISlice(
     pCtx: &mut SliceCtx<'_>,
     dq: &mut DqLayerState,
     pDec: &mut SPicture,
-    _pRefs: PicRefs<'_>,
+    _pRefs: &SliceRefTable<'_>,
     pNalCur: &mut SNalUnit,
     uiEosFlag: &mut u32,
     scaled_tcoeff: &mut [i16; 384],
@@ -3244,7 +3443,7 @@ fn decode_b_direct_16x16(
     pCtx: &mut SliceCtx<'_>,
     dq: &mut DqLayerState,
     pDec: &mut SPicture,
-    pRefs: PicRefs<'_>,
+    pRefs: &SliceRefTable<'_>,
     pNeighAvail: &SWelsNeighAvail,
     pNonZeroCount: &mut [u8; 48],
 ) -> i32 {
@@ -3292,7 +3491,7 @@ fn WelsActualDecodeMbCavlcInterSlice<const IS_B: bool>(
     pBs: &mut BsCursor,
     dq: &mut DqLayerState,
     pDec: &mut SPicture,
-    pRefs: PicRefs<'_>,
+    pRefs: &SliceRefTable<'_>,
     scaled_tcoeff_mb: &mut [i16; 384],
 ) -> i32 {
     let inter_limit: u32 = if IS_B { 23 } else { 5 };
@@ -3302,9 +3501,8 @@ fn WelsActualDecodeMbCavlcInterSlice<const IS_B: bool>(
     let mut uiCbpC = 0u32;
     let mut uiCbpL = 0u32;
 
-    let mut sNeighAvail = SWelsNeighAvail::default();
+    let mut sNeighAvail = compute_neighbor_avail(dq, pDec);
     let mut pNonZeroCount = [0u8; 48];
-    GetNeighborAvailMbType(&mut sNeighAvail, Some(&*dq), &*pDec);
 
     let ret = BsGetUe(buf, pBs, &mut uiCode);
     if ret != 0 {
@@ -3466,7 +3664,7 @@ pub fn WelsDecodeMbCavlcPSlice(
     pCtx: &mut SliceCtx<'_>,
     dq: &mut DqLayerState,
     pDec: &mut SPicture,
-    pRefs: PicRefs<'_>,
+    pRefs: &SliceRefTable<'_>,
     pNalCur: &mut SNalUnit,
     uiEosFlag: &mut u32,
     scaled_tcoeff: &mut [i16; 384],
@@ -3564,7 +3762,7 @@ pub fn WelsDecodeMbCavlcBSlice(
     pCtx: &mut SliceCtx<'_>,
     dq: &mut DqLayerState,
     pDec: &mut SPicture,
-    pRefs: PicRefs<'_>,
+    pRefs: &SliceRefTable<'_>,
     pNalCur: &mut SNalUnit,
     uiEosFlag: &mut u32,
     scaled_tcoeff: &mut [i16; 384],
@@ -3607,10 +3805,10 @@ pub fn WelsDecodeMbCavlcBSlice(
 
             let bIsPending = pCtx.iThreadCount > 1;
             let is_complete0 = pRefs
-                .resolve(pCtx.ref_id(LIST_0, 0), Some(&*pDec))
+                .resolve_list(LIST_0, 0, Some(&*pDec))
                 .is_some_and(|p| p.bIsComplete || bIsPending);
             let is_complete1 = pRefs
-                .resolve(pCtx.ref_id(LIST_1, 0), Some(&*pDec))
+                .resolve_list(LIST_1, 0, Some(&*pDec))
                 .is_some_and(|p| p.bIsComplete || bIsPending);
             *pCtx.bMbRefConcealed =
                 pCtx.bRPLRError || *pCtx.bMbRefConcealed || !is_complete0 || !is_complete1;
@@ -4095,7 +4293,6 @@ fn WelsDecodeMbCabacResidualHelper(
     pNonZeroCount: &mut [u8; 48],
     scaled_tcoeff_mb: &mut [i16; 384],
     iScanIdxStart: usize,
-    iScanIdxEnd: usize,
 ) -> i32 {
     {
         let pps_layer_transform8x8 = pCtx
@@ -4108,19 +4305,6 @@ fn WelsDecodeMbCabacResidualHelper(
         let mut uiCbp = 0u32;
         let uiCbpLuma;
         let uiCbpChroma;
-
-        // The cache is a `[u8; 48]` and the grid's row is an `[i8; 24]`, so a store is
-        // a four- or two-element copy between arrays that differ only in signedness.
-        let copy4 = |dst: &mut [i8], at: usize, src: &[u8; 48], from: usize| {
-            for k in 0..4 {
-                dst[at + k] = src[from + k] as i8;
-            }
-        };
-        let copy2 = |dst: &mut [i8], at: usize, src: &[u8; 48], from: usize| {
-            for k in 0..2 {
-                dst[at + k] = src[from + k] as i8;
-            }
-        };
 
         if mb_type != MB_TYPE_INTRA16x16 {
             let ret = ParseCbpInfoCabac(pCtx, pNeighAvail, &mut uiCbp);
@@ -4186,6 +4370,12 @@ fn WelsDecodeMbCabacResidualHelper(
             set_mb_luma_and_chroma_qp(pCtx, dq, iMbXy, new_qp);
             let iLumaQp = new_qp as u8;
 
+            let default_cbf = IS_INTRA(mb_type) as u8;
+            let top_is_pcm = pNeighAvail.iTopAvail != 0
+                && *pDec.pMbType.get(iMbXy - iMbWidth as usize) == MB_TYPE_INTRA_PCM;
+            let left_is_pcm = pNeighAvail.iLeftAvail != 0
+                && *pDec.pMbType.get(iMbXy - 1) == MB_TYPE_INTRA_PCM;
+
             if mb_type == MB_TYPE_INTRA16x16 {
                 scaled_tcoeff_mb[..256].fill(0);
                 let ret = ParseResidualBlockCabac(
@@ -4207,130 +4397,71 @@ fn WelsDecodeMbCabacResidualHelper(
                     return ret;
                 }
                 if uiCbpLuma != 0 {
-                    for i in 0..16 {
-                        let max_idx = std::cmp::max(iScanIdxStart, 1);
-                        let len = (iScanIdxEnd as isize - max_idx as isize + 1) as i32;
-                        let scan_ptr = &g_kuiZigzagScan[max_idx..];
-                        let coeff_ptr = &mut scaled_tcoeff_mb[i * 16..];
-                        let ret = ParseResidualBlockCabac(
-                            pNeighAvail,
-                            pNonZeroCount,
-                            i as i32,
-                            len,
-                            scan_ptr,
-                            I16_LUMA_AC,
-                            coeff_ptr,
-                            iLumaQp,
-                            pCtx,
-                            iMbXyIndex,
-                            iMbWidth,
-                            &mut dq.grid.cbf_dc,
-                            &pDec.pMbType,
-                        );
-                        if ret != ERR_NONE {
-                            return ret;
-                        }
+                    let max_idx = std::cmp::max(iScanIdxStart, 1);
+                    let ret = ParseResidual4x4GroupCabac(
+                        pCtx,
+                        pNonZeroCount,
+                        dq.grid.nzc.get_mut(iMbXy),
+                        &mut scaled_tcoeff_mb[..256],
+                        &g_kuiZigzagScan[max_idx..],
+                        14,
+                        false,
+                        0,
+                        4,
+                        0x0F,
+                        I16_LUMA_AC,
+                        iLumaQp,
+                        default_cbf,
+                        top_is_pcm,
+                        left_is_pcm,
+                    );
+                    if ret != ERR_NONE {
+                        return ret;
                     }
-                    // `ST32 (&pNzc[iMbXy][n], LD32 (&pNonZeroCount[1 + 8 * k]))`: each store
-                    // copies a whole row of four 4x4 counts, not a single one.
-                    let nzc_mb = dq.grid.nzc.get_mut(iMbXy);
-                    copy4(nzc_mb, 0, pNonZeroCount, 1 + 8);
-                    copy4(nzc_mb, 4, pNonZeroCount, 1 + 8 * 2);
-                    copy4(nzc_mb, 8, pNonZeroCount, 1 + 8 * 3);
-                    copy4(nzc_mb, 12, pNonZeroCount, 1 + 8 * 4);
-                } else {
-                    // `ST32 (&pNzc[iMbXy][n], 0)` clears four counts per store.
-                    let nzc_mb = dq.grid.nzc.get_mut(iMbXy);
-                    nzc_mb[0..16].fill(0);
                 }
             } else {
                 let is_intra = IS_INTRA(mb_type);
                 if *dq.grid.transform_size8x8_flag.get(iMbXy) {
-                    for iId8x8 in 0..4 {
-                        if (uiCbpLuma & (1 << iId8x8)) != 0 {
-                            scaled_tcoeff_mb[iId8x8 * 64..(iId8x8 + 1) * 64].fill(0);
-                            let iIdx = iId8x8 * 4;
-                            let len = (iScanIdxEnd as isize - iScanIdxStart as isize + 1) as i32;
-                            let scan_ptr = &g_kuiZigzagScan8x8[iScanIdxStart..];
-                            let res_prop = if is_intra {
-                                LUMA_DC_AC_INTRA_8
-                            } else {
-                                LUMA_DC_AC_INTER_8
-                            };
-                            let coeff_ptr = &mut scaled_tcoeff_mb[iId8x8 * 64..];
-                            let ret = ParseResidualBlockCabac8x8(
-                                pNeighAvail,
-                                pNonZeroCount,
-                                iIdx as i32,
-                                len,
-                                scan_ptr,
-                                res_prop,
-                                coeff_ptr,
-                                iLumaQp,
-                                pCtx,
-                            );
-                            if ret != ERR_NONE {
-                                return ret;
-                            }
-                        } else {
-                            pNonZeroCount[g_kCacheNzcScanIdx[iId8x8 * 4] as usize] = 0;
-                            pNonZeroCount[g_kCacheNzcScanIdx[iId8x8 * 4 + 2] as usize] = 0;
-                        }
+                    let luma_tcoeff: &mut [i16; 256] =
+                        scaled_tcoeff_mb.first_chunk_mut::<256>().unwrap();
+                    let ret = ParseResidual8x8GroupCabac(
+                        pCtx,
+                        dq.grid.nzc.get_mut(iMbXy),
+                        luma_tcoeff,
+                        &g_kuiZigzagScan8x8[iScanIdxStart..],
+                        uiCbpLuma as u8,
+                        is_intra,
+                        iLumaQp,
+                    );
+                    if ret != ERR_NONE {
+                        return ret;
                     }
-                    // `ST32 (&pNzc[iMbXy][n], LD32 (&pNonZeroCount[1 + 8 * k]))`: each store
-                    // copies a whole row of four 4x4 counts, not a single one.
-                    let nzc_mb = dq.grid.nzc.get_mut(iMbXy);
-                    copy4(nzc_mb, 0, pNonZeroCount, 1 + 8);
-                    copy4(nzc_mb, 4, pNonZeroCount, 1 + 8 * 2);
-                    copy4(nzc_mb, 8, pNonZeroCount, 1 + 8 * 3);
-                    copy4(nzc_mb, 12, pNonZeroCount, 1 + 8 * 4);
                 } else {
                     let res_prop = if is_intra {
                         LUMA_DC_AC_INTRA
                     } else {
                         LUMA_DC_AC_INTER
                     };
-                    for iId8x8 in 0..4 {
-                        if (uiCbpLuma & (1 << iId8x8)) != 0 {
-                            scaled_tcoeff_mb[iId8x8 * 64..(iId8x8 + 1) * 64].fill(0);
-                            let mut iIdx = iId8x8 * 4;
-                            for _ in 0..4 {
-                                let len =
-                                    (iScanIdxEnd as isize - iScanIdxStart as isize + 1) as i32;
-                                let scan_ptr = &g_kuiZigzagScan[iScanIdxStart..];
-                                let coeff_ptr = &mut scaled_tcoeff_mb[iIdx * 16..];
-                                let ret = ParseResidualBlockCabac(
-                                    pNeighAvail,
-                                    pNonZeroCount,
-                                    iIdx as i32,
-                                    len,
-                                    scan_ptr,
-                                    res_prop,
-                                    coeff_ptr,
-                                    iLumaQp,
-                                    pCtx,
-                                    iMbXyIndex,
-                                    iMbWidth,
-                                    &mut dq.grid.cbf_dc,
-                                    &pDec.pMbType,
-                                );
-                                if ret != ERR_NONE {
-                                    return ret;
-                                }
-                                iIdx += 1;
-                            }
-                        } else {
-                            pNonZeroCount[g_kCacheNzcScanIdx[iId8x8 * 4] as usize] = 0;
-                            pNonZeroCount[g_kCacheNzcScanIdx[iId8x8 * 4 + 2] as usize] = 0;
-                        }
+                    let ret = ParseResidual4x4GroupCabac(
+                        pCtx,
+                        pNonZeroCount,
+                        dq.grid.nzc.get_mut(iMbXy),
+                        &mut scaled_tcoeff_mb[..256],
+                        &g_kuiZigzagScan[iScanIdxStart..],
+                        15,
+                        true,
+                        0,
+                        4,
+                        uiCbpLuma as u8,
+                        res_prop,
+                        iLumaQp,
+                        default_cbf,
+                        top_is_pcm,
+                        left_is_pcm,
+                    );
+                    if ret != ERR_NONE {
+                        return ret;
                     }
-                    // `ST32 (&pNzc[iMbXy][n], LD32 (&pNonZeroCount[1 + 8 * k]))`: each store
-                    // copies a whole row of four 4x4 counts, not a single one.
-                    let nzc_mb = dq.grid.nzc.get_mut(iMbXy);
-                    copy4(nzc_mb, 0, pNonZeroCount, 1 + 8);
-                    copy4(nzc_mb, 4, pNonZeroCount, 1 + 8 * 2);
-                    copy4(nzc_mb, 8, pNonZeroCount, 1 + 8 * 3);
-                    copy4(nzc_mb, 12, pNonZeroCount, 1 + 8 * 4);
                 }
             }
 
@@ -4369,53 +4500,38 @@ fn WelsDecodeMbCabacResidualHelper(
             }
 
             if uiCbpChroma == 2 {
+                let max_idx = std::cmp::max(iScanIdxStart, 1);
+                let chroma_qp = *dq.grid.chroma_qp.get(iMbXy);
                 for i in 0..2 {
                     let res_prop = if IS_INTRA(mb_type) {
                         if i != 0 { CHROMA_AC_V } else { CHROMA_AC_U }
+                    } else if i != 0 {
+                        CHROMA_AC_V_INTER
                     } else {
-                        if i != 0 {
-                            CHROMA_AC_V_INTER
-                        } else {
-                            CHROMA_AC_U_INTER
-                        }
+                        CHROMA_AC_U_INTER
                     };
-                    let mut index = 16 + (i * 4);
-                    for _ in 0..4 {
-                        let max_idx = std::cmp::max(iScanIdxStart, 1);
-                        let len = (iScanIdxEnd as isize - max_idx as isize + 1) as i32;
-                        let scan_ptr = &g_kuiZigzagScan[max_idx..];
-                        let coeff_ptr = &mut scaled_tcoeff_mb[index * 16..];
-                        let ret = ParseResidualBlockCabac(
-                            pNeighAvail,
-                            pNonZeroCount,
-                            index as i32,
-                            len,
-                            scan_ptr,
-                            res_prop,
-                            coeff_ptr,
-                            dq.grid.chroma_qp.get_mut(iMbXy)[i] as u8,
-                            pCtx,
-                            iMbXyIndex,
-                            iMbWidth,
-                            &mut dq.grid.cbf_dc,
-                            &pDec.pMbType,
-                        );
-                        if ret != ERR_NONE {
-                            return ret;
-                        }
-                        index += 1;
+                    let start_idx = 16 + (i * 4);
+                    let ret = ParseResidual4x4GroupCabac(
+                        pCtx,
+                        pNonZeroCount,
+                        dq.grid.nzc.get_mut(iMbXy),
+                        &mut scaled_tcoeff_mb[start_idx * 16..(start_idx + 4) * 16],
+                        &g_kuiZigzagScan[max_idx..],
+                        14,
+                        false,
+                        start_idx,
+                        1,
+                        0x01,
+                        res_prop,
+                        chroma_qp[i] as u8,
+                        default_cbf,
+                        top_is_pcm,
+                        left_is_pcm,
+                    );
+                    if ret != ERR_NONE {
+                        return ret;
                     }
                 }
-                // `ST16 (&pNzc[iMbXy][n], LD16 (&pNonZeroCount[6 + 8 * k]))`: two counts each.
-                let nzc_mb = dq.grid.nzc.get_mut(iMbXy);
-                copy2(nzc_mb, 16, pNonZeroCount, 6 + 8);
-                copy2(nzc_mb, 20, pNonZeroCount, 6 + 8 * 2);
-                copy2(nzc_mb, 18, pNonZeroCount, 6 + 8 * 4);
-                copy2(nzc_mb, 22, pNonZeroCount, 6 + 8 * 5);
-            } else {
-                // `ST16 (&pNzc[iMbXy][n], 0)` clears two counts per store.
-                let nzc_mb = dq.grid.nzc.get_mut(iMbXy);
-                nzc_mb[16..24].fill(0);
             }
         } else {
             let last_qp = dq.sLayerInfo.sSliceInLayer.iLastMbQp;
@@ -4513,7 +4629,6 @@ fn decode_cabac_residual_and_eos(
     uiEosFlag: &mut u32,
 ) -> i32 {
     let iScanIdxStart = dq.sLayerInfo.sSliceInLayer.sSliceHeaderExt.uiScanIdxStart as usize;
-    let iScanIdxEnd = dq.sLayerInfo.sSliceInLayer.sSliceHeaderExt.uiScanIdxEnd as usize;
     let iMbXy = dq.iMbXyIndex as usize;
 
     dq.grid.nzc.get_mut(iMbXy).fill(0);
@@ -4527,7 +4642,6 @@ fn decode_cabac_residual_and_eos(
         pNonZeroCount,
         scaled_tcoeff_mb,
         iScanIdxStart,
-        iScanIdxEnd,
     );
     if ret != ERR_NONE {
         return ret;
@@ -4540,19 +4654,18 @@ pub fn WelsDecodeMbCabacISliceBaseMode0(
     pNalCur: &mut SNalUnit,
     dq: &mut DqLayerState,
     pDec: &mut SPicture,
-    _pRefs: PicRefs<'_>,
+    _pRefs: &SliceRefTable<'_>,
     uiEosFlag: &mut u32,
     scaled_tcoeff: &mut [i16; 384],
 ) -> i32 {
     let iMbXy = dq.iMbXyIndex as usize;
-    let mut sNeighAvail = SWelsNeighAvail::default();
+    let mut sNeighAvail = compute_neighbor_avail(dq, pDec);
     let mut pNonZeroCount = [0u8; 48];
     let mut pIntraPredMode = [0i8; 48];
     let mut uiMbType = 0u32;
 
     reset_mb_8x8_flags(dq, iMbXy);
 
-    GetNeighborAvailMbType(&mut sNeighAvail, Some(&*dq), &*pDec);
     let ret = ParseMBTypeISliceCabac(pCtx, &sNeighAvail, &mut uiMbType);
     if ret != ERR_NONE {
         return ret;
@@ -4589,7 +4702,7 @@ pub fn WelsDecodeMbCabacISlice(
     pCtx: &mut SliceCtx<'_>,
     dq: &mut DqLayerState,
     pDec: &mut SPicture,
-    pRefs: PicRefs<'_>,
+    pRefs: &SliceRefTable<'_>,
     pNalCur: &mut SNalUnit,
     uiEosFlag: &mut u32,
     scaled_tcoeff: &mut [i16; 384],
@@ -4619,8 +4732,8 @@ fn WelsDecodeMbCabacInterSliceBaseMode0<const IS_B: bool>(
     pNalCur: &mut SNalUnit,
     dq: &mut DqLayerState,
     pDec: &mut SPicture,
-    pRefs: PicRefs<'_>,
-    pNeighAvail: &mut SWelsNeighAvail,
+    pRefs: &SliceRefTable<'_>,
+    skip_avail: (i32, u32, i32, u32),
     uiEosFlag: &mut u32,
     scaled_tcoeff: &mut [i16; 384],
 ) -> i32 {
@@ -4633,13 +4746,23 @@ fn WelsDecodeMbCabacInterSliceBaseMode0<const IS_B: bool>(
     let mut uiMbType = 0u32;
 
     let ret = if IS_B {
-        ParseMBTypeBSliceCabac(pCtx, pNeighAvail, &mut uiMbType)
+        ParseMBTypeBSliceCabac(
+            pCtx,
+            skip_avail.0,
+            skip_avail.1,
+            skip_avail.2,
+            skip_avail.3,
+            &mut uiMbType,
+        )
     } else {
-        ParseMBTypePSliceCabac(pCtx, pNeighAvail, &mut uiMbType)
+        ParseMBTypePSliceCabac(pCtx, &mut uiMbType)
     };
     if ret != ERR_NONE {
         return ret;
     }
+
+    let mut sNeighAvail = compute_neighbor_avail(dq, pDec);
+    let pNeighAvail = &mut sNeighAvail;
 
     if uiMbType < inter_limit {
         let ret = if IS_B && uiMbType == 0 {
@@ -4727,14 +4850,13 @@ pub fn WelsDecodeMbCabacPSlice(
     pCtx: &mut SliceCtx<'_>,
     dq: &mut DqLayerState,
     pDec: &mut SPicture,
-    pRefs: PicRefs<'_>,
+    pRefs: &SliceRefTable<'_>,
     pNalCur: &mut SNalUnit,
     uiEosFlag: &mut u32,
     scaled_tcoeff: &mut [i16; 384],
 ) -> i32 {
     {
         let iMbXy = dq.iMbXyIndex as usize;
-        let mut sNeighAvail = SWelsNeighAvail::default();
         let mut uiCode = 0u32;
 
         *dq.grid.cbp.get_mut(iMbXy) = 0;
@@ -4751,8 +4873,15 @@ pub fn WelsDecodeMbCabacPSlice(
         pDec.pRefIndex[LIST_1].get_mut(iMbXy).fill(REF_NOT_IN_LIST);
         pDec.pMv[LIST_1].get_mut(iMbXy).fill([0; MV_A]);
 
-        GetNeighborAvailMbType(&mut sNeighAvail, Some(&*dq), &*pDec);
-        let mut ret = ParseSkipFlagCabac(pCtx, &sNeighAvail, &mut uiCode);
+        let skip_avail = compute_skip_avail(dq, pDec);
+        let mut ret = ParseSkipFlagCabac(
+            pCtx,
+            skip_avail.0,
+            skip_avail.1,
+            skip_avail.2,
+            skip_avail.3,
+            &mut uiCode,
+        );
         if ret != ERR_NONE {
             return ret;
         }
@@ -4768,7 +4897,7 @@ pub fn WelsDecodeMbCabacPSlice(
             let bIsPending = pCtx.iThreadCount > 1;
             // Resolve and take the flag in one expression.
             let is_complete0 = pRefs
-                .resolve(pCtx.ref_id(LIST_0, 0), Some(&*pDec))
+                .resolve_list(LIST_0, 0, Some(&*pDec))
                 .is_some_and(|p| p.bIsComplete || bIsPending);
             *pCtx.bMbRefConcealed = pCtx.bRPLRError || *pCtx.bMbRefConcealed || !is_complete0;
 
@@ -4798,7 +4927,7 @@ pub fn WelsDecodeMbCabacPSlice(
             dq,
             pDec,
             pRefs,
-            &mut sNeighAvail,
+            skip_avail,
             uiEosFlag,
             scaled_tcoeff,
         )
@@ -4808,14 +4937,13 @@ pub fn WelsDecodeMbCabacBSlice(
     pCtx: &mut SliceCtx<'_>,
     dq: &mut DqLayerState,
     pDec: &mut SPicture,
-    pRefs: PicRefs<'_>,
+    pRefs: &SliceRefTable<'_>,
     pNalCur: &mut SNalUnit,
     uiEosFlag: &mut u32,
     scaled_tcoeff: &mut [i16; 384],
 ) -> i32 {
     {
         let iMbXy = dq.iMbXyIndex as usize;
-        let mut sNeighAvail = SWelsNeighAvail::default();
         let mut uiCode = 0u32;
 
         *dq.grid.cbp.get_mut(iMbXy) = 0;
@@ -4823,8 +4951,15 @@ pub fn WelsDecodeMbCabacBSlice(
         *dq.grid.chroma_pred_mode.get_mut(iMbXy) = C_PRED_DC as i8;
         reset_mb_8x8_flags(dq, iMbXy);
 
-        GetNeighborAvailMbType(&mut sNeighAvail, Some(&*dq), &*pDec);
-        let mut ret = ParseSkipFlagCabac(pCtx, &sNeighAvail, &mut uiCode);
+        let skip_avail = compute_skip_avail(dq, pDec);
+        let mut ret = ParseSkipFlagCabac(
+            pCtx,
+            skip_avail.0,
+            skip_avail.1,
+            skip_avail.2,
+            skip_avail.3,
+            &mut uiCode,
+        );
         if ret != ERR_NONE {
             return ret;
         }
@@ -4847,10 +4982,10 @@ pub fn WelsDecodeMbCabacBSlice(
             pDec.pRefIndex[LIST_1].get_mut(iMbXy).fill(0);
 
             let is_complete0 = pRefs
-                .resolve(pCtx.ref_id(LIST_0, 0), Some(&*pDec))
+                .resolve_list(LIST_0, 0, Some(&*pDec))
                 .is_some_and(|p| p.bIsComplete || bIsPending);
             let is_complete1 = pRefs
-                .resolve(pCtx.ref_id(LIST_1, 0), Some(&*pDec))
+                .resolve_list(LIST_1, 0, Some(&*pDec))
                 .is_some_and(|p| p.bIsComplete || bIsPending);
             *pCtx.bMbRefConcealed =
                 pCtx.bRPLRError || *pCtx.bMbRefConcealed || !is_complete0 || !is_complete1;
@@ -4912,7 +5047,7 @@ pub fn WelsDecodeMbCabacBSlice(
             dq,
             pDec,
             pRefs,
-            &mut sNeighAvail,
+            skip_avail,
             uiEosFlag,
             scaled_tcoeff,
         )
@@ -5047,6 +5182,17 @@ pub fn WelsDecodeSlice(
         return GENERATE_ERROR_NO(ERR_LEVEL_SLICE_DATA, ERR_INFO_REF_COUNT_OVERFLOW);
     };
     let pCtx = &mut view;
+    let slice_refs = SliceRefTable::new(
+        pRefs,
+        &pCtx.sRefPic.pRefList,
+        pCtx.eSliceType,
+        pCurDqLayer
+            .sLayerInfo
+            .sSliceInLayer
+            .sSliceHeaderExt
+            .sSliceHeader
+            .uiRefCount,
+    );
 
     let mut iNextMbXyIndex = pCurDqLayer
         .sLayerInfo
@@ -5087,6 +5233,14 @@ pub fn WelsDecodeSlice(
         && !pCtx.bParseOnly
         && (pCtx.sSpsPpsCtx.bAvcBasedFlag
             || (pCurDqLayer.iMbWidth << 4) == pCtx.iCurSeqIntervalMaxPicWidth);
+    let recon_flags = SliceReconFlags {
+        is_p_slice: pCtx.eSliceType == EWelsSliceType::P_SLICE,
+        sps_ok: pCtx.active_sps().is_some(),
+        weighted_bipred_idc_is_1: pCtx
+            .pps_of(pCurDqLayer.sLayerInfo.pps_id)
+            .is_some_and(|p| p.uiWeightedBipredIdc == 1),
+        ref_pics_ok: CheckRefPics(pCtx),
+    };
 
     // Micro-batch entropy decoding and sample reconstruction in bursts of up to
     // 512 MBs / 128 coded-MB coefficient blocks (96 KiB, L2-resident). Zero-CBP
@@ -5133,7 +5287,14 @@ pub fn WelsDecodeSlice(
             } else {
                 &EMPTY_TCOEFF
             };
-            let recon_ret = WelsTargetMbConstruction(pCtx, dq, Some(&mut *pDec), pRefs, tc);
+            let recon_ret = WelsTargetMbConstruction(
+                pCtx,
+                dq,
+                Some(&mut *pDec),
+                &slice_refs,
+                recon_flags,
+                tc,
+            );
             if recon_ret != ERR_NONE {
                 dq.sLayerInfo.sSliceInLayer.iReconFailMbCount = item.mb_count;
                 break;
@@ -5156,7 +5317,7 @@ pub fn WelsDecodeSlice(
             pCtx,
             pCurDqLayer,
             &mut *pDec,
-            pRefs,
+            &slice_refs,
             pNalCur,
             &mut uiEosFlag,
             &mut coeff_buf[slot_idx],
@@ -5241,9 +5402,7 @@ pub fn WelsDecodeSlice(
 use crate::decoder::cabac_decoder::{
     InitCabacDecEngineFromBS, RestoreCabacDecEngineToBS, WelsCabacContextInit,
 };
-use crate::decoder::deblocking::{
-    WelsDeblockingFilterSlice, WelsDeblockingMb, WelsRecordRefPicturesSlice,
-};
+use crate::decoder::deblocking::{WelsDeblockingFilterSlice, WelsRecordRefPicturesSlice};
 use crate::decoder::dec_golomb::{
     BsGetBits, BsGetOneBit, BsGetSe, BsGetUe, g_kuiInterCbpTable, g_kuiInterCbpTable400,
 };
@@ -5257,15 +5416,15 @@ use crate::decoder::parse_mb_syn_cabac::{
     ParseCbpInfoCabac, ParseDeltaQpCabac, ParseEndOfSliceCabac, ParseIPCMInfoCabac,
     ParseInterBMotionInfoCabac, ParseInterPMotionInfoCabac, ParseIntraPredModeChromaCabac,
     ParseIntraPredModeLumaCabac, ParseMBTypeBSliceCabac, ParseMBTypeISliceCabac,
-    ParseMBTypePSliceCabac, ParseResidualBlockCabac, ParseResidualBlockCabac8x8,
-    ParseSkipFlagCabac, ParseTransformSize8x8FlagCabac,
+    ParseMBTypePSliceCabac, ParseResidual4x4GroupCabac, ParseResidual8x8GroupCabac,
+    ParseResidualBlockCabac, ParseSkipFlagCabac, ParseTransformSize8x8FlagCabac,
 };
 use crate::decoder::parse_mb_syn_cavlc::{
-    CheckIntra16x16PredMode, CheckIntraChromaPredMode, CheckIntraNxNPredMode,
-    GetNeighborAvailMbType, ParseInterBInfo, ParseInterInfo, PredIntra4x4Mode, SVlcTable,
-    WelsFillCacheConstrain1IntraNxN, WelsFillCacheInter, WelsFillCacheInterCabac,
-    WelsFillCacheNonZeroCount, WelsFillDirectCacheCabac, WelsResidualBlockCavlc,
-    WelsResidualBlockCavlc8x8,
+    CheckIntra16x16PredMode, CheckIntraChromaPredMode, CheckIntraNxNPredMode, ParseInterBInfo,
+    ParseInterInfo, PredIntra4x4Mode, SVlcTable, WelsFillCacheConstrain1IntraNxN,
+    WelsFillCacheInter, WelsFillCacheInterCabac, WelsFillCacheNonZeroCount,
+    WelsFillDirectCacheCabac, WelsResidualBlockCavlc, WelsResidualBlockCavlc8x8,
+    compute_neighbor_avail, compute_skip_avail,
 };
 
 #[cfg(test)]

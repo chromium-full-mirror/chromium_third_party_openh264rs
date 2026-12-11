@@ -146,7 +146,7 @@ impl<'a> PicRefs<'a> {
     ///
     /// `cur` is an `Option` because a bracket can open on an empty slot: the view still
     /// knows the slot's identity.
-    #[inline]
+    #[inline(always)]
     pub fn resolve<'s>(
         &self,
         slot: Option<PicId>,
@@ -169,7 +169,7 @@ impl<'a> PicRefs<'a> {
     /// and skip a reference that is also their destination. Motion compensation takes
     /// the `Current` arm to `mc_luma_same` (`common/mc.rs`), where source and
     /// destination are one allocation and there is no second cursor to build.
-    #[inline]
+    #[inline(always)]
     pub fn classify(&self, slot: Option<PicId>) -> RefSlot<'a> {
         let Some(id) = slot else {
             return RefSlot::Empty;
@@ -182,6 +182,7 @@ impl<'a> PicRefs<'a> {
             },
             PicView::Split { rest, cur } => {
                 if id == cur {
+                    id.debug_assert_same_slot(cur);
                     RefSlot::Current // never `rest.get(cur)`, which panics.
                 } else {
                     match rest.get(id) {
@@ -195,7 +196,7 @@ impl<'a> PicRefs<'a> {
 }
 
 /// [`PicRefs::classify`]'s answer.
-#[derive(Debug)]
+#[derive(Copy, Clone, Debug)]
 pub enum RefSlot<'a> {
     /// No pool, no handle, or an empty slot.
     Empty,
@@ -203,6 +204,111 @@ pub enum RefSlot<'a> {
     Current,
     /// A reference picture, disjoint from the bracket's mutable half.
     Other(&'a SPicture),
+}
+
+/// Pre-resolved per-slice reference lists (`L0` and `L1`) built once at slice entry.
+///
+/// Slice reference lists are immutable across all macroblocks of a slice; resolving
+/// `PicId`s once avoids per-MB/partition `PicRefs::classify` + `PoolRest::get` lookups
+/// and 48-byte by-value `PicRefs` copies.
+pub struct SliceRefTable<'a> {
+    refs: PicRefs<'a>,
+    list: [[RefSlot<'a>; 17]; LIST_A],
+    planes_ok: [[bool; 17]; LIST_A],
+}
+
+impl<'a> SliceRefTable<'a> {
+    /// Resolves active reference-list entries in `ref_lists` (`SRefPic::pRefList`)
+    /// once for the slice: neither list on I/SI slices, `LIST_0[..ref_counts[0]]` on
+    /// P/SP slices, and `LIST_0[..ref_counts[0]]` + `LIST_1[..ref_counts[1]]` on B
+    /// slices. Bounding by the slice header's `uiRefCount` avoids ever dereferencing
+    /// unused tail entries.
+    pub fn new(
+        refs: PicRefs<'a>,
+        ref_lists: &[[Option<PicId>; 17]; LIST_A],
+        slice_type: crate::common::wels_common_defs::EWelsSliceType,
+        ref_counts: [i32; LIST_A],
+    ) -> Self {
+        use crate::common::wels_common_defs::EWelsSliceType;
+        let active_lists = match slice_type {
+            EWelsSliceType::B_SLICE => LIST_A,
+            EWelsSliceType::P_SLICE | EWelsSliceType::SP_SLICE => 1,
+            EWelsSliceType::I_SLICE | EWelsSliceType::SI_SLICE | EWelsSliceType::UNKNOWN_SLICE => {
+                0
+            }
+        };
+        let mut list = [[RefSlot::Empty; 17]; LIST_A];
+        let mut planes_ok = [[false; 17]; LIST_A];
+        for l in 0..active_lists {
+            let count = (ref_counts[l].max(0) as usize).min(17);
+            for i in 0..count {
+                let slot = refs.classify(ref_lists[l][i]);
+                planes_ok[l][i] = match slot {
+                    RefSlot::Other(pic) => {
+                        !pic.plane(0).is_empty()
+                            && !pic.plane(1).is_empty()
+                            && !pic.plane(2).is_empty()
+                    }
+                    RefSlot::Current => true,
+                    RefSlot::Empty => false,
+                };
+                list[l][i] = slot;
+            }
+        }
+        Self {
+            refs,
+            list,
+            planes_ok,
+        }
+    }
+
+    /// Underlying pool view for rare lookups outside the slice's reference lists.
+    #[inline(always)]
+    pub fn refs(&self) -> PicRefs<'a> {
+        self.refs
+    }
+
+    /// Classifies `list_idx[ref_idx]` in O(1) without touching the pool.
+    #[inline(always)]
+    pub fn classify_list(&self, list_idx: usize, ref_idx: usize) -> RefSlot<'a> {
+        self.list[list_idx]
+            .get(ref_idx)
+            .copied()
+            .unwrap_or(RefSlot::Empty)
+    }
+
+    /// Classifies `list_idx[ref_idx]` for motion compensation, returning `RefSlot::Empty`
+    /// if the resolved `Other` picture has unallocated planes.
+    #[inline(always)]
+    pub fn classify_mc(&self, list_idx: usize, ref_idx: i8) -> RefSlot<'a> {
+        if ref_idx < 0 {
+            return RefSlot::Empty;
+        }
+        let idx = ref_idx as usize;
+        if idx < 17 && self.planes_ok[list_idx][idx] {
+            self.list[list_idx][idx]
+        } else {
+            RefSlot::Empty
+        }
+    }
+
+    /// Resolves `list_idx[ref_idx]` against `cur` in O(1).
+    #[inline(always)]
+    pub fn resolve_list<'s>(
+        &self,
+        list_idx: usize,
+        ref_idx: usize,
+        cur: Option<&'s SPicture>,
+    ) -> Option<&'s SPicture>
+    where
+        'a: 's,
+    {
+        match self.classify_list(list_idx, ref_idx) {
+            RefSlot::Empty => None,
+            RefSlot::Current => cur,
+            RefSlot::Other(pic) => Some(pic),
+        }
+    }
 }
 
 impl RefSlot<'_> {
@@ -616,6 +722,8 @@ pub fn DecreasePicBuff(
         );
     }
     pCtx.last_output_pic = None;
+    pCtx.sRefPic.pRefList = [[None; crate::decoder::decoder_context::MAX_DPB_COUNT]; LIST_A];
+    pCtx.sRefPic.uiRefCount = [0; LIST_A];
 
     let old_size = kiOldSize as usize;
     let new_size = kiNewSize as usize;
@@ -706,6 +814,8 @@ pub fn DestroyPicBuff(pCtx: &mut SWelsDecoderContext, pool: Option<Box<PicPool>>
         false,
     );
     pCtx.last_output_pic = None;
+    pCtx.sRefPic.pRefList = [[None; crate::decoder::decoder_context::MAX_DPB_COUNT]; LIST_A];
+    pCtx.sRefPic.uiRefCount = [0; LIST_A];
 
     drop(pool);
 }
@@ -1086,5 +1196,80 @@ mod tests {
             assert_eq!(pic.iPicBuffIdx, i as i32, "slot {i} iPicBuffIdx must match");
         }
         assert_eq!(pool.slot(front).unwrap().iFramePoc, 42);
+    }
+
+    #[test]
+    fn test_slice_ref_table_ignores_inactive_lists_with_stale_handles() {
+        use crate::common::wels_common_defs::EWelsSliceType;
+
+        // Simulate stale B-slice handles from a larger DPB (slot 7 > new pool capacity 3).
+        let big_pool = CreatePicBuff(false, 8, 64, 64).expect("big pool");
+        let stale_hi = big_pool.id(7);
+        let stale_lo = big_pool.id(5);
+        drop(big_pool);
+
+        let mut small_pool = CreatePicBuff(false, 3, 64, 64).expect("small pool");
+        let cur = small_pool.id(0);
+        let valid_ref = small_pool.id(1);
+        let (_cur_pic, refs) = small_pool.cur_and_rest_mut(cur);
+
+        // I-slice: both lists may carry stale handles without dereferencing the pool.
+        let mut stale_lists = [[None; 17]; LIST_A];
+        stale_lists[0][0] = Some(stale_hi);
+        stale_lists[1][0] = Some(stale_hi);
+        stale_lists[1][1] = Some(stale_lo);
+        let i_tbl = SliceRefTable::new(refs, &stale_lists, EWelsSliceType::I_SLICE, [1, 1]);
+        assert!(matches!(i_tbl.classify_list(0, 0), RefSlot::Empty));
+        assert!(matches!(i_tbl.classify_list(1, 0), RefSlot::Empty));
+
+        // P-slice: resolves LIST_0[..uiRefCount[0]] only and ignores both LIST_1 and
+        // any stale tail entries at or beyond `uiRefCount[0]`.
+        let mut p_lists = [[None; 17]; LIST_A];
+        p_lists[0][0] = Some(valid_ref);
+        p_lists[0][1] = Some(stale_lo);
+        p_lists[1][0] = Some(stale_hi);
+        let p_tbl = SliceRefTable::new(refs, &p_lists, EWelsSliceType::P_SLICE, [1, 1]);
+        assert!(matches!(p_tbl.classify_list(0, 0), RefSlot::Other(_)));
+        assert!(matches!(p_tbl.classify_list(0, 1), RefSlot::Empty));
+        assert!(matches!(p_tbl.classify_list(1, 0), RefSlot::Empty));
+
+        // B-slice: resolves both active prefixes and ignores stale tail entries beyond
+        // each list's header `uiRefCount`.
+        let mut b_lists = [[None; 17]; LIST_A];
+        b_lists[0][0] = Some(valid_ref);
+        b_lists[0][1] = Some(stale_lo);
+        b_lists[1][0] = Some(valid_ref);
+        b_lists[1][1] = Some(stale_hi);
+        let b_tbl = SliceRefTable::new(refs, &b_lists, EWelsSliceType::B_SLICE, [1, 1]);
+        assert!(matches!(b_tbl.classify_list(0, 0), RefSlot::Other(_)));
+        assert!(matches!(b_tbl.classify_list(0, 1), RefSlot::Empty));
+        assert!(matches!(b_tbl.classify_list(1, 0), RefSlot::Other(_)));
+        assert!(matches!(b_tbl.classify_list(1, 1), RefSlot::Empty));
+    }
+
+    #[test]
+    fn test_decrease_and_destroy_pic_buff_clear_ref_lists() {
+        let mut ctx = SWelsDecoderContext::new_boxed();
+        let pool = CreatePicBuff(false, 8, 64, 64).expect("pool");
+        let id7 = pool.id(7);
+        ctx.sRefPic.pRefList[0][0] = Some(id7);
+        ctx.sRefPic.pRefList[1][0] = Some(id7);
+        ctx.sRefPic.uiRefCount = [1, 1];
+        ctx.pPicBuff = Some(pool);
+
+        assert_eq!(DecreasePicBuff(&mut ctx, 8, 64, 64, 3), ERR_NONE);
+        assert!(ctx.sRefPic.pRefList[0].iter().all(Option::is_none));
+        assert!(ctx.sRefPic.pRefList[1].iter().all(Option::is_none));
+        assert_eq!(ctx.sRefPic.uiRefCount, [0, 0]);
+
+        let id2 = ctx.pPicBuff.as_ref().unwrap().id(2);
+        ctx.sRefPic.pRefList[0][0] = Some(id2);
+        ctx.sRefPic.pRefList[1][0] = Some(id2);
+        ctx.sRefPic.uiRefCount = [1, 1];
+        let pool = ctx.pPicBuff.take();
+        DestroyPicBuff(&mut ctx, pool);
+        assert!(ctx.sRefPic.pRefList[0].iter().all(Option::is_none));
+        assert!(ctx.sRefPic.pRefList[1].iter().all(Option::is_none));
+        assert_eq!(ctx.sRefPic.uiRefCount, [0, 0]);
     }
 }

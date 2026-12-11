@@ -19,6 +19,11 @@
 //! `PicId` is an alias over [`Id`] (`pic_queue.rs`).
 
 use std::num::NonZeroU32;
+#[cfg(debug_assertions)]
+use std::sync::atomic::{AtomicU32, Ordering};
+
+#[cfg(debug_assertions)]
+static NEXT_POOL_ID: AtomicU32 = AtomicU32::new(1);
 
 // ---------------------------------------------------------------------------
 // Handles
@@ -30,8 +35,9 @@ use std::num::NonZeroU32;
 ///
 /// Recycling can hand out a slot that an old handle still names, and in a release
 /// build the handle keeps working — it names the new occupant. In a debug build each
-/// slot carries a generation counter that [`Pool::reorder_and_shrink`] bumps
-/// and every accessor checks, so stale use panics there.
+/// pool carries a unique `pool_id` and each slot carries a generation counter that
+/// [`Pool::reorder_and_shrink`] bumps; every accessor checks both, so cross-pool or
+/// reordered stale handles panic immediately there.
 ///
 /// Equality never consults the generation, in either profile: a handle names a slot,
 /// and two handles to one slot are equal.
@@ -46,6 +52,8 @@ pub struct Id {
     /// `slot + 1`. Never read directly — [`Id::index`] subtracts the bias.
     index: NonZeroU32,
     #[cfg(debug_assertions)]
+    pool_id: u32,
+    #[cfg(debug_assertions)]
     generation: u32,
 }
 
@@ -54,6 +62,36 @@ impl Id {
     #[inline]
     pub fn index(self) -> usize {
         self.index.get() as usize - 1
+    }
+
+    /// Raw non-zero representation (`slot + 1`) for compact reference-slot tagging.
+    #[inline(always)]
+    pub fn raw_u32(self) -> u32 {
+        self.index.get()
+    }
+
+    /// Debug-only check that two handles with equal slot indices also come from the
+    /// same [`Pool`] instance and slot generation.
+    #[inline(always)]
+    pub fn debug_assert_same_slot(self, other: Self) {
+        #[cfg(debug_assertions)]
+        {
+            assert_eq!(
+                self.pool_id, other.pool_id,
+                "handle from pool {} used against pool {}",
+                self.pool_id, other.pool_id
+            );
+            assert_eq!(
+                self.generation,
+                other.generation,
+                "stale handle to slot {} (gen {} vs {})",
+                self.index(),
+                self.generation,
+                other.generation
+            );
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = other;
     }
 }
 
@@ -81,6 +119,8 @@ impl std::hash::Hash for Id {
 pub struct Pool<T> {
     slots: Vec<T>,
     #[cfg(debug_assertions)]
+    pool_id: u32,
+    #[cfg(debug_assertions)]
     generations: Vec<u32>,
 }
 
@@ -89,9 +129,13 @@ impl<T> Pool<T> {
     /// recycled thereafter; see [`grow`](Self::grow) for the one exception.
     pub fn new(slots: Vec<T>) -> Self {
         #[cfg(debug_assertions)]
+        let pool_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
+        #[cfg(debug_assertions)]
         let generations = vec![0u32; slots.len()];
         Self {
             slots,
+            #[cfg(debug_assertions)]
+            pool_id,
             #[cfg(debug_assertions)]
             generations,
         }
@@ -130,6 +174,8 @@ impl<T> Pool<T> {
         Id {
             index: NonZeroU32::new(index as u32 + 1).expect("slot index + 1 is non-zero"),
             #[cfg(debug_assertions)]
+            pool_id: self.pool_id,
+            #[cfg(debug_assertions)]
             generation: self.generations[index],
         }
     }
@@ -151,6 +197,11 @@ impl<T> Pool<T> {
     #[cfg(debug_assertions)]
     #[inline]
     fn check(&self, id: Id) {
+        assert_eq!(
+            self.pool_id, id.pool_id,
+            "handle from pool {} used on pool {}",
+            id.pool_id, self.pool_id
+        );
         assert!(
             id.index() < self.slots.len(),
             "handle {} outside a pool of {}",
@@ -162,7 +213,7 @@ impl<T> Pool<T> {
             id.generation,
             "stale handle to slot {}: it has been recycled {} time(s) since",
             id.index(),
-            self.generations[id.index()] - id.generation
+            self.generations[id.index()].wrapping_sub(id.generation)
         );
     }
 
@@ -217,6 +268,8 @@ impl<T> Pool<T> {
                 lo,
                 hi,
                 cur: index,
+                #[cfg(debug_assertions)]
+                pool_id: self.pool_id,
                 #[cfg(debug_assertions)]
                 generations: &self.generations,
             },
@@ -320,6 +373,8 @@ pub struct PoolRest<'a, T> {
     hi: &'a [T],
     cur: usize,
     #[cfg(debug_assertions)]
+    pool_id: u32,
+    #[cfg(debug_assertions)]
     generations: &'a [u32],
 }
 
@@ -346,6 +401,12 @@ impl<'a, T> PoolRest<'a, T> {
     /// builds only — is stale.
     #[inline]
     pub fn get(&self, id: Id) -> &'a T {
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            self.pool_id, id.pool_id,
+            "handle from pool {} used on pool {}",
+            id.pool_id, self.pool_id
+        );
         let index = id.index();
         assert_ne!(
             index, self.cur,
@@ -455,15 +516,11 @@ mod tests {
     #[test]
     fn mut_and_rest_maps_both_sides_of_the_split() {
         let mut p = pool_of(5);
-        let cur = p.id(2);
+        let ids: Vec<Id> = p.ids().collect();
+        let cur = ids[2];
         let (_slot, rest) = p.mut_and_rest(cur);
         for i in [0usize, 1, 3, 4] {
-            let id = Id {
-                index: NonZeroU32::new(i as u32 + 1).unwrap(),
-                #[cfg(debug_assertions)]
-                generation: 0,
-            };
-            assert_eq!(*rest.get(id), i as i32 * 10, "slot {i}");
+            assert_eq!(*rest.get(ids[i]), i as i32 * 10, "slot {i}");
         }
     }
 
@@ -574,5 +631,32 @@ mod tests {
     #[should_panic(expected = "outside a pool")]
     fn shrink_rejects_an_out_of_range_index() {
         pool_of(4).reorder_and_shrink(&[0, 9]);
+    }
+
+    /// A handle from a dropped pool must not silently validate against a freshly
+    /// constructed pool, even when its slot index is in bounds and both start at
+    /// generation 0.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "handle from pool")]
+    fn a_handle_from_a_dropped_pool_is_rejected_by_a_new_pool() {
+        let old = pool_of(4);
+        let stale = old.id(0);
+        drop(old);
+        let fresh = pool_of(4);
+        let _ = fresh.get(stale);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "handle from pool")]
+    fn a_handle_from_another_pool_is_rejected_by_pool_rest() {
+        let old = pool_of(4);
+        let stale = old.id(1);
+        drop(old);
+        let mut fresh = pool_of(4);
+        let cur = fresh.id(0);
+        let (_cur_val, rest) = fresh.mut_and_rest(cur);
+        let _ = rest.get(stale);
     }
 }

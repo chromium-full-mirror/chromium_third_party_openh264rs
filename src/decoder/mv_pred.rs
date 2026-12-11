@@ -123,8 +123,7 @@ pub use crate::decoder::decoder_core::DqLayerState;
 
 pub use crate::decoder::decode_slice::g_ksInterBSubMbTypeInfo;
 pub use crate::decoder::decode_slice::{g_kuiCache30ScanIdx, g_kuiScan4};
-pub use crate::decoder::decoder_context::PicRefs;
-use crate::decoder::decoder_context::SliceCtx;
+use crate::decoder::decoder_context::{SliceCtx, SliceRefTable};
 
 // ============================================================================
 // Block Fill/Copy Primitives, in the grid's own units
@@ -349,16 +348,18 @@ pub fn PredPSkipMvFromNeighbor(
     }
 }
 
-/// General median motion vector prediction kernel for 4x4, 8x8, or 16x16 block partitions.
-pub fn PredMv(
+/// General median motion vector prediction kernel returning the predicted MV by value
+/// in registers (`eax` on x86_64) while staying out-of-line to keep
+/// `ParseInter{P,B}MotionInfoCabac` compact in L1I.
+#[inline(never)]
+pub fn pred_mv(
     iMotionVector: &[[[i16; 2]; 30]; 2],
     iRefIndex: &[[i8; 30]; 2],
     listIdx: usize,
     iPartIdx: usize,
     iPartWidth: usize,
     iRef: i8,
-    iMVP: &mut [i16; 2],
-) {
+) -> [i16; 2] {
     let kuiLeftIdx = (g_kuiCache30ScanIdx[iPartIdx] - 1) as usize;
     let kuiTopIdx = (g_kuiCache30ScanIdx[iPartIdx] - 6) as usize;
     let kuiRightTopIdx = kuiTopIdx + iPartWidth;
@@ -383,38 +384,52 @@ pub fn PredMv(
         (iRef == kiLeftRef) as i32 + (iRef == kiTopRef) as i32 + (iRef == iDiagonalRef) as i32;
 
     if REF_NOT_AVAIL == kiTopRef && REF_NOT_AVAIL == iDiagonalRef && kiLeftRef >= REF_NOT_IN_LIST {
-        *iMVP = iAMV;
-        return;
+        return iAMV;
     }
 
     if 1 == iMatchRef {
         if iRef == kiLeftRef {
-            *iMVP = iAMV;
+            iAMV
         } else if iRef == kiTopRef {
-            *iMVP = iBMV;
+            iBMV
         } else {
-            *iMVP = iCMV;
+            iCMV
         }
     } else {
-        iMVP[0] = WelsMedian(iAMV[0], iBMV[0], iCMV[0]);
-        iMVP[1] = WelsMedian(iAMV[1], iBMV[1], iCMV[1]);
+        [
+            WelsMedian(iAMV[0], iBMV[0], iCMV[0]),
+            WelsMedian(iAMV[1], iBMV[1], iCMV[1]),
+        ]
     }
 }
 
-/// Motion vector predictor for 8x16 macroblock partitions.
-pub fn PredInter8x16Mv(
+/// General median motion vector prediction kernel for 4x4, 8x8, or 16x16 block partitions.
+#[inline]
+pub fn PredMv(
+    iMotionVector: &[[[i16; 2]; 30]; 2],
+    iRefIndex: &[[i8; 30]; 2],
+    listIdx: usize,
+    iPartIdx: usize,
+    iPartWidth: usize,
+    iRef: i8,
+    iMVP: &mut [i16; 2],
+) {
+    *iMVP = pred_mv(iMotionVector, iRefIndex, listIdx, iPartIdx, iPartWidth, iRef);
+}
+
+/// Motion vector predictor for 8x16 macroblock partitions, returning by value.
+#[inline]
+pub fn pred_inter_8x16_mv(
     iMotionVector: &[[[i16; 2]; 30]; 2],
     iRefIndex: &[[i8; 30]; 2],
     listIdx: usize,
     iPartIdx: usize,
     iRef: i8,
-    iMVP: &mut [i16; 2],
-) {
+) -> [i16; 2] {
     if 0 == iPartIdx {
         let kiLeftRef = iRefIndex[listIdx][6];
         if iRef == kiLeftRef {
-            *iMVP = iMotionVector[listIdx][6];
-            return;
+            return iMotionVector[listIdx][6];
         }
     } else {
         let mut iDiagonalRef = iRefIndex[listIdx][5];
@@ -424,15 +439,52 @@ pub fn PredInter8x16Mv(
             index = 2;
         }
         if iRef == iDiagonalRef {
-            *iMVP = iMotionVector[listIdx][index];
-            return;
+            return iMotionVector[listIdx][index];
         }
     }
 
-    PredMv(iMotionVector, iRefIndex, listIdx, iPartIdx, 2, iRef, iMVP);
+    pred_mv(iMotionVector, iRefIndex, listIdx, iPartIdx, 2, iRef)
+}
+
+/// Motion vector predictor for 8x16 macroblock partitions.
+#[inline]
+pub fn PredInter8x16Mv(
+    iMotionVector: &[[[i16; 2]; 30]; 2],
+    iRefIndex: &[[i8; 30]; 2],
+    listIdx: usize,
+    iPartIdx: usize,
+    iRef: i8,
+    iMVP: &mut [i16; 2],
+) {
+    *iMVP = pred_inter_8x16_mv(iMotionVector, iRefIndex, listIdx, iPartIdx, iRef);
+}
+
+/// Motion vector predictor for 16x8 macroblock partitions, returning by value.
+#[inline]
+pub fn pred_inter_16x8_mv(
+    iMotionVector: &[[[i16; 2]; 30]; 2],
+    iRefIndex: &[[i8; 30]; 2],
+    listIdx: usize,
+    iPartIdx: usize,
+    iRef: i8,
+) -> [i16; 2] {
+    if 0 == iPartIdx {
+        let kiTopRef = iRefIndex[listIdx][1];
+        if iRef == kiTopRef {
+            return iMotionVector[listIdx][1];
+        }
+    } else {
+        let kiLeftRef = iRefIndex[listIdx][18];
+        if iRef == kiLeftRef {
+            return iMotionVector[listIdx][18];
+        }
+    }
+
+    pred_mv(iMotionVector, iRefIndex, listIdx, iPartIdx, 4, iRef)
 }
 
 /// Motion vector predictor for 16x8 macroblock partitions.
+#[inline]
 pub fn PredInter16x8Mv(
     iMotionVector: &[[[i16; 2]; 30]; 2],
     iRefIndex: &[[i8; 30]; 2],
@@ -441,21 +493,7 @@ pub fn PredInter16x8Mv(
     iRef: i8,
     iMVP: &mut [i16; 2],
 ) {
-    if 0 == iPartIdx {
-        let kiTopRef = iRefIndex[listIdx][1];
-        if iRef == kiTopRef {
-            *iMVP = iMotionVector[listIdx][1];
-            return;
-        }
-    } else {
-        let kiLeftRef = iRefIndex[listIdx][18];
-        if iRef == kiLeftRef {
-            *iMVP = iMotionVector[listIdx][18];
-            return;
-        }
-    }
-
-    PredMv(iMotionVector, iRefIndex, listIdx, iPartIdx, 4, iRef, iMVP);
+    *iMVP = pred_inter_16x8_mv(iMotionVector, iRefIndex, listIdx, iPartIdx, iRef);
 }
 
 // ============================================================================
@@ -547,7 +585,7 @@ pub fn GetColocatedMb(
                     0
                 });
             for listIdx in 0..maxList {
-                let colocMvPtr = *colocPic.pMv[listIdx].get(iMbXy);
+                let colocMvPtr = colocPic.pMv[listIdx].get(iMbXy);
                 set_rect_mv(&mut pCurDqLayer.iColocMv[listIdx], 0, colocMvPtr[0]);
                 set_rect_mv(&mut pCurDqLayer.iColocMv[listIdx], 2, colocMvPtr[3]);
                 set_rect_mv(&mut pCurDqLayer.iColocMv[listIdx], 8, colocMvPtr[12]);
@@ -555,7 +593,7 @@ pub fn GetColocatedMb(
 
                 // Sign-extending fill: a negative ref index writes {-1, -2}, not
                 // {-1, -1}. See [`set_rect_ref`].
-                let colocRefPtr = *colocPic.pRefIndex[listIdx].get(iMbXy);
+                let colocRefPtr = colocPic.pRefIndex[listIdx].get(iMbXy);
                 set_rect_ref(&mut pCurDqLayer.iColocRefIndex[listIdx], 0, colocRefPtr[0]);
                 set_rect_ref(&mut pCurDqLayer.iColocRefIndex[listIdx], 2, colocRefPtr[3]);
                 set_rect_ref(&mut pCurDqLayer.iColocRefIndex[listIdx], 8, colocRefPtr[12]);
@@ -579,7 +617,7 @@ pub fn PredMvBDirectSpatial(
     pCtx: &mut SliceCtx<'_>,
     pCurDqLayer: &mut DqLayerState,
     pDec: &mut SPicture,
-    pRefs: PicRefs<'_>,
+    pRefs: &SliceRefTable<'_>,
     iMvp: &mut [[i16; 2]; 2],
     ref_idx: &mut [i8; 2],
     subMbType: &mut SubMbType,
@@ -589,159 +627,129 @@ pub fn PredMvBDirectSpatial(
     let bSkipOrDirect = IS_SKIP(curMbType) || IS_DIRECT(curMbType);
 
     let mut mbType: MbType = 0;
-    let colocPic = pRefs.resolve(pCtx.ref_id(LIST_1, 0), Some(&*pDec));
-    let ret = GetColocatedMb(pCtx, pCurDqLayer, &*pDec, colocPic, &mut mbType, subMbType);
+    let mut sub_mb_type = *subMbType;
+    let colocPic = pRefs.resolve_list(LIST_1, 0, Some(&*pDec));
+    let bIsLongRef = colocPic.is_some_and(|p| p.bIsLongRef);
+    let ret = GetColocatedMb(
+        pCtx,
+        pCurDqLayer,
+        &*pDec,
+        colocPic,
+        &mut mbType,
+        &mut sub_mb_type,
+    );
     if ret != ERR_NONE {
+        *subMbType = sub_mb_type;
         return ret;
     }
 
-    let mut bTopAvail = false;
-    let mut bLeftTopAvail = false;
-    let mut bRightTopAvail = false;
-    let mut bLeftAvail = false;
+    let slice_idc = pCurDqLayer.grid.slice_idc.as_slice();
+    let mb_types = pDec.pMbType.as_slice();
 
     let iCurXy = pCurDqLayer.iMbXyIndex;
     let iCurX = pCurDqLayer.iMbX;
     let iCurY = pCurDqLayer.iMbY;
-    let iCurSliceIdc = *pCurDqLayer.grid.slice_idc.get(iCurXy as usize);
+    let iCurSliceIdc = slice_idc[iCurXy as usize];
 
-    let mut iLeftXy = 0;
-    let mut iTopXy = 0;
-    let mut iLeftTopXy = 0;
-    let mut iRightTopXy = 0;
+    let iLeftXy = iCurXy.wrapping_sub(1) as usize;
+    let iTopXy = iCurXy.wrapping_sub(pCurDqLayer.iMbWidth) as usize;
+    let iRightTopXy = iTopXy.wrapping_add(1);
+    let iLeftTopXy = iTopXy.wrapping_sub(1);
 
-    if iCurX != 0 {
-        iLeftXy = iCurXy - 1;
-        let iLeftSliceIdc = *pCurDqLayer.grid.slice_idc.get(iLeftXy as usize);
-        bLeftAvail = iLeftSliceIdc == iCurSliceIdc;
-    }
+    let bLeftAvail = iCurX != 0 && slice_idc[iLeftXy] == iCurSliceIdc;
+    let bTopAvail = iCurY != 0 && slice_idc[iTopXy] == iCurSliceIdc;
+    let bRightTopAvail =
+        iCurY != 0 && iCurX != (pCurDqLayer.iMbWidth - 1) && slice_idc[iRightTopXy] == iCurSliceIdc;
 
-    if iCurY != 0 {
-        iTopXy = iCurXy - pCurDqLayer.iMbWidth;
-        let iTopSliceIdc = *pCurDqLayer.grid.slice_idc.get(iTopXy as usize);
-        bTopAvail = iTopSliceIdc == iCurSliceIdc;
-        if iCurX != 0 {
-            iLeftTopXy = iTopXy - 1;
-            let iLeftTopSliceIdc = *pCurDqLayer.grid.slice_idc.get(iLeftTopXy as usize);
-            bLeftTopAvail = iLeftTopSliceIdc == iCurSliceIdc;
-        }
-        if iCurX != (pCurDqLayer.iMbWidth - 1) {
-            iRightTopXy = iTopXy + 1;
-            let iRightTopSliceIdc = *pCurDqLayer.grid.slice_idc.get(iRightTopXy as usize);
-            bRightTopAvail = iRightTopSliceIdc == iCurSliceIdc;
-        }
-    }
+    let left_inter = bLeftAvail && IS_INTER(mb_types[iLeftXy]);
+    let top_inter = bTopAvail && IS_INTER(mb_types[iTopXy]);
+    let rt_inter = bRightTopAvail && IS_INTER(mb_types[iRightTopXy]);
 
-    let pMbTypePtr = &pDec.pMbType;
-    let iLeftType = if iCurX != 0 && bLeftAvail {
-        *pMbTypePtr.get(iLeftXy as usize)
-    } else {
-        0
-    };
-    let iTopType = if iCurY != 0 && bTopAvail {
-        *pMbTypePtr.get(iTopXy as usize)
-    } else {
-        0
-    };
-    let iLeftTopType = if iCurX != 0 && iCurY != 0 && bLeftTopAvail {
-        *pMbTypePtr.get(iLeftTopXy as usize)
-    } else {
-        0
-    };
-    let iRightTopType = if iCurX != (pCurDqLayer.iMbWidth - 1) && iCurY != 0 && bRightTopAvail {
-        *pMbTypePtr.get(iRightTopXy as usize)
-    } else {
-        0
-    };
-
-    let mut iLeftRef = [0i8; 2];
-    let mut iTopRef = [0i8; 2];
-    let mut iRightTopRef = [0i8; 2];
-    let mut iLeftTopRef = [0i8; 2];
-    let mut iDiagonalRef = [0i8; 2];
-    let mut iMvA = [[0i16; 2]; 2];
-    let mut iMvB = [[0i16; 2]; 2];
-    let mut iMvC = [[0i16; 2]; 2];
-    let mut iMvD = [[0i16; 2]; 2];
+    let mut mvp = [[0i16; 2]; 2];
+    let mut ridx = [0i8; 2];
 
     for listIdx in 0..2 {
-        if bLeftAvail && IS_INTER(iLeftType) {
-            iMvA[listIdx] = pDec.pMv[listIdx].get(iLeftXy as usize)[3];
-            iLeftRef[listIdx] = pDec.pRefIndex[listIdx].get(iLeftXy as usize)[3];
+        let mv_slice = pDec.pMv[listIdx].as_slice();
+        let ref_slice = pDec.pRefIndex[listIdx].as_slice();
+
+        let (iMvA, iLeftRef) = if left_inter {
+            (mv_slice[iLeftXy][3], ref_slice[iLeftXy][3])
         } else {
-            iMvA[listIdx] = [0, 0];
-            iLeftRef[listIdx] = if !bLeftAvail {
-                REF_NOT_AVAIL
-            } else {
-                REF_NOT_IN_LIST
-            };
-        }
-
-        if bTopAvail && IS_INTER(iTopType) {
-            iMvB[listIdx] = pDec.pMv[listIdx].get(iTopXy as usize)[12];
-            iTopRef[listIdx] = pDec.pRefIndex[listIdx].get(iTopXy as usize)[12];
-        } else {
-            iMvB[listIdx] = [0, 0];
-            iTopRef[listIdx] = if !bTopAvail {
-                REF_NOT_AVAIL
-            } else {
-                REF_NOT_IN_LIST
-            };
-        }
-
-        if bRightTopAvail && IS_INTER(iRightTopType) {
-            iMvC[listIdx] = pDec.pMv[listIdx].get(iRightTopXy as usize)[12];
-            iRightTopRef[listIdx] = pDec.pRefIndex[listIdx].get(iRightTopXy as usize)[12];
-        } else {
-            iMvC[listIdx] = [0, 0];
-            iRightTopRef[listIdx] = if !bRightTopAvail {
-                REF_NOT_AVAIL
-            } else {
-                REF_NOT_IN_LIST
-            };
-        }
-
-        if bLeftTopAvail && IS_INTER(iLeftTopType) {
-            iMvD[listIdx] = pDec.pMv[listIdx].get(iLeftTopXy as usize)[15];
-            iLeftTopRef[listIdx] = pDec.pRefIndex[listIdx].get(iLeftTopXy as usize)[15];
-        } else {
-            iMvD[listIdx] = [0, 0];
-            iLeftTopRef[listIdx] = if !bLeftTopAvail {
-                REF_NOT_AVAIL
-            } else {
-                REF_NOT_IN_LIST
-            };
-        }
-
-        iDiagonalRef[listIdx] = iRightTopRef[listIdx];
-        if REF_NOT_AVAIL == iDiagonalRef[listIdx] {
-            iDiagonalRef[listIdx] = iLeftTopRef[listIdx];
-            iMvC[listIdx] = iMvD[listIdx];
-        }
-
-        let ref_temp = WELS_MIN_POSITIVE(iTopRef[listIdx], iDiagonalRef[listIdx]);
-        ref_idx[listIdx] = WELS_MIN_POSITIVE(iLeftRef[listIdx], ref_temp);
-
-        if ref_idx[listIdx] >= 0 {
-            let match_count = (iLeftRef[listIdx] == ref_idx[listIdx]) as u32
-                + (iTopRef[listIdx] == ref_idx[listIdx]) as u32
-                + (iDiagonalRef[listIdx] == ref_idx[listIdx]) as u32;
-            if match_count == 1 {
-                if iLeftRef[listIdx] == ref_idx[listIdx] {
-                    iMvp[listIdx] = iMvA[listIdx];
-                } else if iTopRef[listIdx] == ref_idx[listIdx] {
-                    iMvp[listIdx] = iMvB[listIdx];
+            (
+                [0, 0],
+                if !bLeftAvail {
+                    REF_NOT_AVAIL
                 } else {
-                    iMvp[listIdx] = iMvC[listIdx];
-                }
+                    REF_NOT_IN_LIST
+                },
+            )
+        };
+
+        let (iMvB, iTopRef) = if top_inter {
+            (mv_slice[iTopXy][12], ref_slice[iTopXy][12])
+        } else {
+            (
+                [0, 0],
+                if !bTopAvail {
+                    REF_NOT_AVAIL
+                } else {
+                    REF_NOT_IN_LIST
+                },
+            )
+        };
+
+        let (mut iMvC, mut iDiagonalRef) = if rt_inter {
+            (mv_slice[iRightTopXy][12], ref_slice[iRightTopXy][12])
+        } else {
+            (
+                [0, 0],
+                if !bRightTopAvail {
+                    REF_NOT_AVAIL
+                } else {
+                    REF_NOT_IN_LIST
+                },
+            )
+        };
+
+        if REF_NOT_AVAIL == iDiagonalRef {
+            let bLeftTopAvail = iCurY != 0 && iCurX != 0 && slice_idc[iLeftTopXy] == iCurSliceIdc;
+            if bLeftTopAvail && IS_INTER(mb_types[iLeftTopXy]) {
+                iMvC = mv_slice[iLeftTopXy][15];
+                iDiagonalRef = ref_slice[iLeftTopXy][15];
             } else {
-                iMvp[listIdx][0] = WelsMedian(iMvA[listIdx][0], iMvB[listIdx][0], iMvC[listIdx][0]);
-                iMvp[listIdx][1] = WelsMedian(iMvA[listIdx][1], iMvB[listIdx][1], iMvC[listIdx][1]);
+                iMvC = [0, 0];
+                iDiagonalRef = if !bLeftTopAvail {
+                    REF_NOT_AVAIL
+                } else {
+                    REF_NOT_IN_LIST
+                };
+            }
+        }
+
+        let ref_temp = WELS_MIN_POSITIVE(iTopRef, iDiagonalRef);
+        let r = WELS_MIN_POSITIVE(iLeftRef, ref_temp);
+
+        if r >= 0 {
+            ridx[listIdx] = r;
+            let match_count =
+                (iLeftRef == r) as u32 + (iTopRef == r) as u32 + (iDiagonalRef == r) as u32;
+            if match_count == 1 {
+                mvp[listIdx] = if iLeftRef == r {
+                    iMvA
+                } else if iTopRef == r {
+                    iMvB
+                } else {
+                    iMvC
+                };
+            } else {
+                mvp[listIdx] = [
+                    WelsMedian(iMvA[0], iMvB[0], iMvC[0]),
+                    WelsMedian(iMvA[1], iMvB[1], iMvC[1]),
+                ];
             }
         } else {
-            iMvp[listIdx][0] = 0;
-            iMvp[listIdx][1] = 0;
-            ref_idx[listIdx] = REF_NOT_IN_LIST;
+            mvp[listIdx] = [0, 0];
+            ridx[listIdx] = REF_NOT_IN_LIST;
         }
     }
 
@@ -759,29 +767,26 @@ pub fn PredMvBDirectSpatial(
     // B_Direct_16x16 over an 8x8-partitioned co-located macroblock carries MB_TYPE_8x8 here
     // too. The subMbType clears are unconditional: that word is what the direct sub-blocks
     // themselves get.
-    if ref_idx[LIST_0] <= REF_NOT_IN_LIST && ref_idx[LIST_1] <= REF_NOT_IN_LIST {
-        ref_idx[LIST_0] = 0;
-        ref_idx[LIST_1] = 0;
-    } else if ref_idx[LIST_1] < 0 {
+    if ridx[LIST_0] <= REF_NOT_IN_LIST && ridx[LIST_1] <= REF_NOT_IN_LIST {
+        ridx[LIST_0] = 0;
+        ridx[LIST_1] = 0;
+    } else if ridx[LIST_1] < 0 {
         if bSkipOrDirect {
             mbType &= !MB_TYPE_L1;
         }
-        *subMbType &= !MB_TYPE_L1;
-    } else if ref_idx[LIST_0] < 0 {
+        sub_mb_type &= !MB_TYPE_L1;
+    } else if ridx[LIST_0] < 0 {
         if bSkipOrDirect {
             mbType &= !MB_TYPE_L0;
         }
-        *subMbType &= !MB_TYPE_L0;
+        sub_mb_type &= !MB_TYPE_L0;
     }
     *pDec.pMbType.get_mut(iMbXy) = mbType;
 
     let pMvd = [0i16; 2];
-    let bIsLongRef = pRefs
-        .resolve(pCtx.ref_id(LIST_1, 0), Some(&*pDec))
-        .is_some_and(|p| p.bIsLongRef);
 
     if IS_INTER_16x16(mbType) {
-        if iMvp[LIST_0] != [0, 0] || iMvp[LIST_1] != [0, 0] {
+        if mvp[LIST_0] != [0, 0] || mvp[LIST_1] != [0, 0] {
             if 0 == pCurDqLayer.iColocIntra[0]
                 && !bIsLongRef
                 && ((pCurDqLayer.iColocRefIndex[LIST_0][0] == 0
@@ -792,11 +797,11 @@ pub fn PredMvBDirectSpatial(
                         && (pCurDqLayer.iColocMv[LIST_1][0][0] as i32 + 1) as u32 <= 2
                         && (pCurDqLayer.iColocMv[LIST_1][0][1] as i32 + 1) as u32 <= 2))
             {
-                if 0 >= ref_idx[0] {
-                    iMvp[LIST_0] = [0, 0];
+                if 0 >= ridx[0] {
+                    mvp[LIST_0] = [0, 0];
                 }
-                if 0 >= ref_idx[1] {
-                    iMvp[LIST_1] = [0, 0];
+                if 0 >= ridx[1] {
+                    mvp[LIST_1] = [0, 0];
                 }
             }
         }
@@ -806,57 +811,59 @@ pub fn PredMvBDirectSpatial(
                 pCurDqLayer,
                 &mut *pDec,
                 listIdx,
-                ref_idx[listIdx],
-                &iMvp[listIdx],
+                ridx[listIdx],
+                &mvp[listIdx],
             );
             UpdateP16x16MvdCabac(pCurDqLayer, &pMvd, listIdx as i32);
         }
-    } else {
-        if bSkipOrDirect {
-            let mut pSubPartCount = [0i8; 4];
-            let mut pPartW = [0i8; 4];
-            for i in 0..4 {
-                let iIdx8 = (i << 2) as i16;
-                pCurDqLayer.grid.sub_mb_type.get_mut(iMbXy)[i as usize] = *subMbType;
-                UpdateP8x8RefIdxCabac(
-                    pCurDqLayer,
-                    &mut *pDec,
-                    iIdx8 as i32,
-                    ref_idx[LIST_0],
-                    LIST_0 as i8,
-                );
-                UpdateP8x8RefIdxCabac(
-                    pCurDqLayer,
-                    &mut *pDec,
-                    iIdx8 as i32,
-                    ref_idx[LIST_1],
-                    LIST_1 as i8,
-                );
-                UpdateP8x8DirectCabac(pCurDqLayer, iIdx8 as i32);
+    } else if bSkipOrDirect {
+        let mut pSubPartCount = [0i8; 4];
+        let mut pPartW = [0i8; 4];
+        for i in 0..4 {
+            let iIdx8 = (i << 2) as i16;
+            pCurDqLayer.grid.sub_mb_type.get_mut(iMbXy)[i as usize] = sub_mb_type;
+            UpdateP8x8RefIdxCabac(
+                pCurDqLayer,
+                &mut *pDec,
+                iIdx8 as i32,
+                ridx[LIST_0],
+                LIST_0 as i8,
+            );
+            UpdateP8x8RefIdxCabac(
+                pCurDqLayer,
+                &mut *pDec,
+                iIdx8 as i32,
+                ridx[LIST_1],
+                LIST_1 as i8,
+            );
+            UpdateP8x8DirectCabac(pCurDqLayer, iIdx8 as i32);
 
-                pSubPartCount[i as usize] = g_ksInterBSubMbTypeInfo[0].iPartCount;
-                pPartW[i as usize] = g_ksInterBSubMbTypeInfo[0].iPartWidth;
+            pSubPartCount[i as usize] = g_ksInterBSubMbTypeInfo[0].iPartCount;
+            pPartW[i as usize] = g_ksInterBSubMbTypeInfo[0].iPartWidth;
 
-                if IS_SUB_4x4(*subMbType) {
-                    pSubPartCount[i as usize] = 4;
-                    pPartW[i as usize] = 1;
-                }
-                FillSpatialDirect8x8Mv(
-                    pCurDqLayer,
-                    &mut *pDec,
-                    iIdx8,
-                    pSubPartCount[i as usize],
-                    pPartW[i as usize],
-                    *subMbType,
-                    bIsLongRef,
-                    iMvp,
-                    ref_idx,
-                    None,
-                    None,
-                );
+            if IS_SUB_4x4(sub_mb_type) {
+                pSubPartCount[i as usize] = 4;
+                pPartW[i as usize] = 1;
             }
+            FillSpatialDirect8x8Mv(
+                pCurDqLayer,
+                &mut *pDec,
+                iIdx8,
+                pSubPartCount[i as usize],
+                pPartW[i as usize],
+                sub_mb_type,
+                bIsLongRef,
+                &mvp,
+                &ridx,
+                None,
+                None,
+            );
         }
     }
+
+    *iMvp = mvp;
+    *ref_idx = ridx;
+    *subMbType = sub_mb_type;
 
     ret
 }
@@ -866,7 +873,7 @@ pub fn PredBDirectTemporal(
     pCtx: &mut SliceCtx<'_>,
     pCurDqLayer: &mut DqLayerState,
     pDec: &mut SPicture,
-    pRefs: PicRefs<'_>,
+    pRefs: &SliceRefTable<'_>,
     iMvp: &mut [[i16; 2]; 2],
     ref_idx: &mut [i8; 2],
     subMbType: &mut SubMbType,
@@ -876,7 +883,7 @@ pub fn PredBDirectTemporal(
     let bSkipOrDirect = IS_SKIP(curMbType) || IS_DIRECT(curMbType);
 
     let mut mbType: MbType = 0;
-    let colocPicForMb = pRefs.resolve(pCtx.ref_id(LIST_1, 0), Some(&*pDec));
+    let colocPicForMb = pRefs.resolve_list(LIST_1, 0, Some(&*pDec));
     let ret = GetColocatedMb(
         pCtx,
         pCurDqLayer,
@@ -1010,7 +1017,7 @@ pub fn PredBDirectTemporal(
 /// Maps collocated reference picture list 0 index into the current picture's List 0 reference list.
 pub fn MapColToList0(
     pCtx: &mut SliceCtx<'_>,
-    pRefs: PicRefs<'_>,
+    pRefs: &SliceRefTable<'_>,
     pDec: Option<&SPicture>,
     colocRefIndexL0: i8,
     ref0Count: i32,
@@ -1018,15 +1025,17 @@ pub fn MapColToList0(
     if (*pCtx.iErrorCode & dsRefLost) == dsRefLost {
         return 0;
     }
-    let pic1 = pRefs.resolve(pCtx.ref_id(LIST_1, 0), pDec);
+    let pic1 = pRefs.resolve_list(LIST_1, 0, pDec);
     if let Some(pic1) = pic1.filter(|_| (colocRefIndexL0 as usize) < 17) {
         // The one resolution in the decode path whose handle comes out of another
         // picture rather than out of the context: the colocated picture's own list-0 entry.
-        let ref_pic = pRefs.resolve(pic1.pRefPic[LIST_0][colocRefIndexL0 as usize], pDec);
+        let ref_pic = pRefs
+            .refs()
+            .resolve(pic1.pRefPic[LIST_0][colocRefIndexL0 as usize], pDec);
         if let Some(ref_pic) = ref_pic {
             let iFramePoc = ref_pic.iFramePoc;
             for i in 0..ref0Count {
-                let ref0 = pRefs.resolve(pCtx.ref_id(LIST_0, i as usize), pDec);
+                let ref0 = pRefs.resolve_list(LIST_0, i as usize, pDec);
                 if ref0.is_some_and(|r| r.iFramePoc == iFramePoc) {
                     return i as i8;
                 }

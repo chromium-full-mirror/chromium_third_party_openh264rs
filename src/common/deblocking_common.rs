@@ -192,6 +192,7 @@ use crate::simd::kernels;
 /// read at `j * step_x`; `p1..q1` may be written; lines advance by `step_y`.
 /// `tc[i >> 2]` gates each line: negative means the line's 4-sample group is not
 /// filtered at all.
+#[inline(always)]
 pub fn deblock_luma_lt4(
     pix: &mut PlaneCursorMut<'_>,
     step_x: isize,
@@ -253,6 +254,7 @@ pub fn deblock_luma_lt4_scalar(
 /// `pix` is anchored at the first line's `q0`. Taps `j ∈ [-4, 3]` (`p3..q3`) may
 /// be read at `j * step_x` (`p3`/`q3` only on the strong-filter branch); `p2..q2`
 /// may be written; lines advance by `step_y`.
+#[inline(always)]
 pub fn deblock_luma_eq4(
     pix: &mut PlaneCursorMut<'_>,
     step_x: isize,
@@ -376,6 +378,7 @@ fn chroma_eq4_line(pix: &mut PlaneCursorMut<'_>, b: isize, step_x: isize, alpha:
 /// `j ∈ [-2, 1]` are read at `j * step_x`; `p0`/`q0` may be written; lines
 /// advance by `step_y`. `tc[i >> 1]` gates each line: `> 0` here, where the luma
 /// gate is `>= 0`.
+#[inline(always)]
 pub fn deblock_chroma_lt4(
     cb: &mut PlaneCursorMut<'_>,
     cr: &mut PlaneCursorMut<'_>,
@@ -409,6 +412,7 @@ pub fn deblock_chroma_lt4_scalar(
 
 /// C++: `DeblockChromaEq4_c` — the strong (bS == 4) chroma filter across 8 lines, on
 /// separate Cb and Cr planes. Reach as [`deblock_chroma_lt4`].
+#[inline(always)]
 pub fn deblock_chroma_eq4(
     cb: &mut PlaneCursorMut<'_>,
     cr: &mut PlaneCursorMut<'_>,
@@ -443,6 +447,7 @@ pub fn deblock_chroma_eq4_scalar(
 /// own. Upstream leaves that path in C, but the two-plane kernels are already per-half —
 /// Cb in the low eight lanes, Cr in the high eight, `tc[i >> 1]` repeating over each
 /// half — so one plane's eight lines run through the same vector kernel.
+#[inline(always)]
 pub fn deblock_chroma_lt42(
     cbcr: &mut PlaneCursorMut<'_>,
     step_x: isize,
@@ -473,6 +478,7 @@ pub fn deblock_chroma_lt42_scalar(
 
 /// C++: `DeblockChromaEq42_c` — the strong chroma filter on a single plane (8 lines).
 /// Reached under the same split-QP condition as [`deblock_chroma_lt42`].
+#[inline(always)]
 pub fn deblock_chroma_eq42(
     cbcr: &mut PlaneCursorMut<'_>,
     step_x: isize,

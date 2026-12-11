@@ -288,6 +288,66 @@ impl PaddedPlane {
         }
     }
 
+    /// Two read cursors at the same logical `(x, y)` on two planes, sharing the
+    /// `y * stride` multiply when both planes have the same stride and origin
+    /// (the invariant for Cb/Cr planes in 4:2:0 pictures).
+    #[inline(always)]
+    pub fn cursor_pair<'a>(
+        a: &'a PaddedPlane,
+        b: &'a PaddedPlane,
+        x: isize,
+        y: isize,
+    ) -> (PlaneCursor<'a>, PlaneCursor<'a>) {
+        debug_assert!(a.stride <= u32::MAX as usize && b.stride <= u32::MAX as usize);
+        let ca = idx(a.origin, x, y, a.stride);
+        let cb = if a.stride == b.stride && a.origin == b.origin {
+            ca
+        } else {
+            idx(b.origin, x, y, b.stride)
+        };
+        (
+            PlaneCursor {
+                buf: &a.buf,
+                center: ca,
+                stride: a.stride,
+            },
+            PlaneCursor {
+                buf: &b.buf,
+                center: cb,
+                stride: b.stride,
+            },
+        )
+    }
+
+    /// Mutable twin of [`cursor_pair`](Self::cursor_pair).
+    #[inline(always)]
+    pub fn cursor_mut_pair<'a>(
+        a: &'a mut PaddedPlane,
+        b: &'a mut PaddedPlane,
+        x: isize,
+        y: isize,
+    ) -> (PlaneCursorMut<'a>, PlaneCursorMut<'a>) {
+        debug_assert!(a.stride <= u32::MAX as usize && b.stride <= u32::MAX as usize);
+        let ca = idx(a.origin, x, y, a.stride);
+        let cb = if a.stride == b.stride && a.origin == b.origin {
+            ca
+        } else {
+            idx(b.origin, x, y, b.stride)
+        };
+        (
+            PlaneCursorMut {
+                buf: &mut a.buf,
+                center: ca,
+                stride: a.stride,
+            },
+            PlaneCursorMut {
+                buf: &mut b.buf,
+                center: cb,
+                stride: b.stride,
+            },
+        )
+    }
+
     /// A read-only horizontal band covering logical rows `[y_start, y_end)` (including
     /// left and right padding on every row in the band).
     ///
@@ -1249,7 +1309,7 @@ impl<'a> PlaneCursor<'a> {
     /// If `stride == 0`, `stride > u32::MAX`, or `center >= buf.len()`. Deeper bounds
     /// enforcement is the slice indexing in the accessors — this only rejects an
     /// anchor that could not address its own sample.
-    #[inline]
+    #[inline(always)]
     pub fn new(buf: &'a [u8], center: usize, stride: usize) -> Self {
         assert!(stride > 0, "stride must be non-zero");
         assert!(stride <= u32::MAX as usize, "stride {stride} exceeds u32");
@@ -1331,7 +1391,7 @@ impl<'a> PlaneCursorMut<'a> {
     ///
     /// # Panics
     /// As [`PlaneCursor::new`], including the `u32` stride bound.
-    #[inline]
+    #[inline(always)]
     pub fn new(buf: &'a mut [u8], center: usize, stride: usize) -> Self {
         assert!(stride > 0, "stride must be non-zero");
         assert!(stride <= u32::MAX as usize, "stride {stride} exceeds u32");

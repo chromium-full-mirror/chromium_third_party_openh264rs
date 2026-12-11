@@ -205,11 +205,12 @@ pub struct SPicture {
     /// coded the macroblock.
     ///
     /// 8.7.2.1 derives an edge's boundary strength from which pictures are referenced, and an
-    /// index names a picture only together with its own slice's lists. Four entries per
-    /// macroblock in 8x8 raster order (0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right);
-    /// `None` where that list is unused. Written by
+    /// index names a picture only together with its own slice's lists. Four compact DPB-slot
+    /// tags per macroblock in 8x8 raster order (`0` where that list is unused, `slot + 1`
+    /// otherwise — 4× smaller than `Option<PicId>` and directly packable into SIMD/SWAR lanes).
+    /// Written by
     /// [`WelsRecordRefPicturesSlice`](crate::decoder::deblocking::WelsRecordRefPicturesSlice).
-    pub pRefPicture: [MbArray<[Option<PicId>; 4]>; LIST_A],
+    pub pRefPicture: [MbArray<[u8; 4]>; LIST_A],
 
     /// Set when a failing slice already flushed a mid-slice reconstruction batch
     /// into this picture's sample planes under `ERROR_CON_DISABLE`, so subsequent
@@ -301,7 +302,7 @@ impl SPicture {
                 MbArray::new(dims, [0; MB_BLOCK4x4_NUM]),
             ],
             // `pic_queue.cpp:128-131`.
-            pRefPicture: [MbArray::new(dims, [None; 4]), MbArray::new(dims, [None; 4])],
+            pRefPicture: [MbArray::new(dims, [0; 4]), MbArray::new(dims, [0; 4])],
             ..Default::default()
         }
     }
@@ -328,6 +329,34 @@ impl SPicture {
     #[inline]
     pub fn planes_mut(&mut self) -> &mut [PaddedPlane; 3] {
         &mut self.planes
+    }
+
+    /// Read cursors at logical `(x, y)` for Cb and Cr, sharing coordinate arithmetic when
+    /// both planes have identical stride and origin.
+    #[inline(always)]
+    pub fn chroma_cursors(
+        &self,
+        x: isize,
+        y: isize,
+    ) -> (
+        crate::safe::plane::PlaneCursor<'_>,
+        crate::safe::plane::PlaneCursor<'_>,
+    ) {
+        PaddedPlane::cursor_pair(&self.planes[1], &self.planes[2], x, y)
+    }
+
+    /// Mutable twin of [`chroma_cursors`](Self::chroma_cursors).
+    #[inline(always)]
+    pub fn chroma_cursors_mut(
+        &mut self,
+        x: isize,
+        y: isize,
+    ) -> (
+        crate::safe::plane::PlaneCursorMut<'_>,
+        crate::safe::plane::PlaneCursorMut<'_>,
+    ) {
+        let [_, pu, pv] = &mut self.planes;
+        PaddedPlane::cursor_mut_pair(pu, pv, x, y)
     }
 
     /// Checks if the picture buffer is free and available for recycling in the DPB pool.
