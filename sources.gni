@@ -37,7 +37,6 @@ openh264rs_sources = [
   "src/decoder/decoder_core.rs",
   "src/decoder/error_code.rs",
   "src/decoder/error_concealment.rs",
-  "src/decoder/fmo.rs",
   "src/decoder/get_intra_predictor.rs",
   "src/decoder/manage_dec_ref.rs",
   "src/decoder/mod.rs",

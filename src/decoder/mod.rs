@@ -16,7 +16,6 @@ pub mod decoder_context;
 pub(crate) mod decoder_core;
 pub(crate) mod error_code;
 pub mod error_concealment;
-pub mod fmo;
 pub mod get_intra_predictor;
 pub mod manage_dec_ref;
 pub mod mv_pred;

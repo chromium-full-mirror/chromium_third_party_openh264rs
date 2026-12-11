@@ -225,7 +225,6 @@ pub struct TagSliceHeaders {
     pub uiDisableDeblockingFilterIdc: u32,
     pub iSliceAlphaC0Offset: i32,
     pub iSliceBetaOffset: i32,
-    pub iSliceGroupChangeCycle: i32,
 
     /// The active parameter sets as ids, resolved by `sps_of`/`pps_of` at each use.
     /// `None` until `ParseSliceHeaderSyntaxs` fills them.
@@ -273,7 +272,6 @@ impl Default for TagSliceHeaders {
             uiDisableDeblockingFilterIdc: 0,
             iSliceAlphaC0Offset: 0,
             iSliceBetaOffset: 0,
-            iSliceGroupChangeCycle: 0,
             sps_ref: None,
             pps_id: None,
             iSpsId: 0,

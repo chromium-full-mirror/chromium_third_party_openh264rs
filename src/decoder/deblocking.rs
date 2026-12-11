@@ -84,7 +84,7 @@ pub use crate::decoder::decoder_core::DqLayerState;
 pub use crate::decoder::picture::SPicture;
 pub use crate::decoder::slice::EWelsSliceType;
 
-use crate::decoder::decoder_context::{SliceCtx, active_fmo};
+use crate::decoder::decoder_context::SliceCtx;
 use crate::safe::plane::{PaddedPlane, PlaneCursorMut};
 use crate::simd::kernels;
 
@@ -1786,7 +1786,6 @@ fn record_mb_ref_pics(
 #[inline(always)]
 fn prepare_slice_ref_pic_state(
     eSliceType: u8,
-    use_fmo: bool,
     first_mb: i32,
     total_mb_in_slice: i32,
     total_mb_count: i32,
@@ -1804,8 +1803,7 @@ fn prepare_slice_ref_pic_state(
     }
 
     let pic_len = pDec.pRefPicture[LIST_0].as_slice().len();
-    let covers_all = !use_fmo
-        && first_mb == 0
+    let covers_all = first_mb == 0
         && (total_mb_in_slice as usize) >= pic_len
         && pic_len <= total_mb_count as usize;
 
@@ -1834,8 +1832,8 @@ fn prepare_slice_ref_pic_state(
 /// resolved through the slice's reference lists (8.7.2.1), walking the slice as
 /// [`WelsDeblockingFilterSlice`] below does.
 ///
-/// Called when deblocking is disabled or when FMO is active, so a slice that does not filter
-/// its own edges still leaves behind what a neighbouring slice reads across the boundary.
+/// Called when deblocking is disabled, so a slice that does not filter its own edges still
+/// leaves behind what a neighbouring slice reads across the boundary.
 pub fn WelsRecordRefPicturesSlice(
     pCtx: &SliceCtx<'_>,
     pCurDqLayer: &DqLayerState,
@@ -1845,24 +1843,18 @@ pub fn WelsRecordRefPicturesSlice(
     let iTotalMbCount = pCtx
         .sps_of(pSliceHeaderExt.sSliceHeader.sps_ref)
         .map_or(0, |sps| sps.uiTotalMbCount as i32);
-    let fmo_id = pCtx.fmo_id;
     let iTotalNumMb = pCurDqLayer.sLayerInfo.sSliceInLayer.iTotalMbInCurSlice;
     let mut iCountNumMb = 0i32;
     let mut iNextMbXyIndex = pSliceHeaderExt.sSliceHeader.iFirstMbInSlice;
-    let pps_id = pSliceHeaderExt.sSliceHeader.pps_id;
 
     if iTotalNumMb <= 0 || iNextMbXyIndex < 0 || iNextMbXyIndex >= iTotalMbCount {
         return;
     }
 
     let eSliceType = pCurDqLayer.sLayerInfo.sSliceInLayer.eSliceType;
-    let use_fmo = pCtx
-        .pps_of(pps_id)
-        .is_some_and(|pps| pps.uiNumSliceGroups > 1);
 
     let (is_p, is_b, clear_l0, clear_l1, need_record) = prepare_slice_ref_pic_state(
         eSliceType,
-        use_fmo,
         iNextMbXyIndex,
         iTotalNumMb,
         iTotalMbCount,
@@ -1892,13 +1884,8 @@ pub fn WelsRecordRefPicturesSlice(
             break;
         }
 
-        if use_fmo {
-            // Flexible Macroblock Ordering slice group transition
-            iNextMbXyIndex = FmoNextMb(active_fmo(pCtx.sFmoList, fmo_id), iNextMbXyIndex);
-        } else {
-            iNextMbXyIndex += 1;
-        }
-        if iNextMbXyIndex == -1 || iNextMbXyIndex >= iTotalMbCount {
+        iNextMbXyIndex += 1;
+        if iNextMbXyIndex >= iTotalMbCount {
             break;
         }
     }
@@ -1916,7 +1903,6 @@ pub fn WelsDeblockingFilterSlice(
         .map_or(0, |sps| sps.uiTotalMbCount as i32);
 
     let mut pFilter = SDeblockingFilter::default();
-    let fmo_id = pCtx.fmo_id;
     let mut iNextMbXyIndex: i32;
     let iTotalNumMb = pCurDqLayer.sLayerInfo.sSliceInLayer.iTotalMbInCurSlice;
     let mut iCountNumMb = 0i32;
@@ -1929,29 +1915,18 @@ pub fn WelsDeblockingFilterSlice(
     pFilter.iSliceAlphaC0Offset = pSliceHeaderExt.sSliceHeader.iSliceAlphaC0Offset as i8;
     pFilter.iSliceBetaOffset = pSliceHeaderExt.sSliceHeader.iSliceBetaOffset as i8;
 
-    let pps_id = pSliceHeaderExt.sSliceHeader.pps_id;
-    let use_fmo = pCtx
-        .pps_of(pps_id)
-        .is_some_and(|pps| pps.uiNumSliceGroups > 1);
-
     if iFilterIdc == 0 || iFilterIdc == 2 {
         iNextMbXyIndex = pSliceHeaderExt.sSliceHeader.iFirstMbInSlice;
         if iTotalNumMb <= 0 || iNextMbXyIndex < 0 || iNextMbXyIndex >= iTotalMbCount {
             return;
         }
-        let (is_p, is_b, clear_l0, clear_l1, record_fused) = if use_fmo {
-            WelsRecordRefPicturesSlice(pCtx, pCurDqLayer, pDec);
-            (false, false, false, false, false)
-        } else {
-            prepare_slice_ref_pic_state(
-                eSliceType,
-                false,
-                iNextMbXyIndex,
-                iTotalNumMb,
-                iTotalMbCount,
-                pDec,
-            )
-        };
+        let (is_p, is_b, clear_l0, clear_l1, record_fused) = prepare_slice_ref_pic_state(
+            eSliceType,
+            iNextMbXyIndex,
+            iTotalNumMb,
+            iTotalMbCount,
+            pDec,
+        );
         let ref_tags0 = build_ref_tag_lut(&pCtx.sRefPic.pRefList[LIST_0]);
         let ref_tags1 = build_ref_tag_lut(&pCtx.sRefPic.pRefList[LIST_1]);
 
@@ -1981,31 +1956,19 @@ pub fn WelsDeblockingFilterSlice(
                 break;
             }
 
-            if use_fmo {
-                // Flexible Macroblock Ordering slice group transition
-                iNextMbXyIndex = FmoNextMb(active_fmo(pCtx.sFmoList, fmo_id), iNextMbXyIndex);
-                if iNextMbXyIndex == -1 || iNextMbXyIndex >= iTotalMbCount {
-                    break;
-                }
-                pCurDqLayer.iMbX = iNextMbXyIndex % iMbWidth;
-                pCurDqLayer.iMbY = iNextMbXyIndex / iMbWidth;
-            } else {
-                iNextMbXyIndex += 1;
-                if iNextMbXyIndex >= iTotalMbCount {
-                    break;
-                }
-                pCurDqLayer.iMbX += 1;
-                if pCurDqLayer.iMbX >= iMbWidth {
-                    pCurDqLayer.iMbX = 0;
-                    pCurDqLayer.iMbY += 1;
-                }
+            iNextMbXyIndex += 1;
+            if iNextMbXyIndex >= iTotalMbCount {
+                break;
+            }
+            pCurDqLayer.iMbX += 1;
+            if pCurDqLayer.iMbX >= iMbWidth {
+                pCurDqLayer.iMbX = 0;
+                pCurDqLayer.iMbY += 1;
             }
             pCurDqLayer.iMbXyIndex = iNextMbXyIndex;
         }
     }
 }
-
-use crate::decoder::fmo::FmoNextMb;
 
 #[cfg(test)]
 mod tests {

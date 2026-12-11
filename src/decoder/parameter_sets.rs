@@ -35,7 +35,6 @@
 //!
 //! C++: `codec/decoder/core/inc/parameter_sets.h`.
 
-pub const MAX_SLICEGROUP_IDS: usize = 8;
 pub const MAX_SPS_COUNT: usize = 32;
 pub const MAX_PPS_COUNT: usize = 256;
 pub const MAX_MB_SIZE: u32 = 36864;
@@ -384,19 +383,6 @@ pub struct TagPps {
     pub iSpsId: i32,
     pub iPpsId: i32,
 
-    pub uiNumSliceGroups: u32,
-    pub uiSliceGroupMapType: u32,
-    /* slice_group_map_type = 0 */
-    pub uiRunLength: [u32; MAX_SLICEGROUP_IDS],
-    /* slice_group_map_type = 2 */
-    pub uiTopLeft: [u32; MAX_SLICEGROUP_IDS],
-    pub uiBottomRight: [u32; MAX_SLICEGROUP_IDS],
-    /* slice_group_map_type = 3, 4 or 5 */
-    pub uiSliceGroupChangeRate: u32,
-    /* slice_group_map_type = 6 */
-    pub uiPicSizeInMapUnits: u32,
-    pub uiSliceGroupId: [u32; MAX_SLICEGROUP_IDS],
-
     pub uiNumRefIdxL0Active: u32,
     pub uiNumRefIdxL1Active: u32,
 
@@ -406,8 +392,6 @@ pub struct TagPps {
 
     pub bEntropyCodingModeFlag: bool,
     pub bPicOrderPresentFlag: bool,
-    /* slice_group_map_type = 3, 4 or 5 */
-    pub bSliceGroupChangeDirectionFlag: bool,
     pub bDeblockingFilterControlPresentFlag: bool,
 
     pub bConstainedIntraPredFlag: bool,
@@ -431,14 +415,6 @@ impl Default for TagPps {
         Self {
             iSpsId: 0,
             iPpsId: 0,
-            uiNumSliceGroups: 1,
-            uiSliceGroupMapType: 0,
-            uiRunLength: [0; MAX_SLICEGROUP_IDS],
-            uiTopLeft: [0; MAX_SLICEGROUP_IDS],
-            uiBottomRight: [0; MAX_SLICEGROUP_IDS],
-            uiSliceGroupChangeRate: 0,
-            uiPicSizeInMapUnits: 0,
-            uiSliceGroupId: [0; MAX_SLICEGROUP_IDS],
             uiNumRefIdxL0Active: 1,
             uiNumRefIdxL1Active: 1,
             iPicInitQp: 26,
@@ -446,7 +422,6 @@ impl Default for TagPps {
             iChromaQpIndexOffset: [0; 2],
             bEntropyCodingModeFlag: false,
             bPicOrderPresentFlag: false,
-            bSliceGroupChangeDirectionFlag: false,
             bDeblockingFilterControlPresentFlag: false,
             bConstainedIntraPredFlag: false,
             bRedundantPicCntPresentFlag: false,
@@ -478,7 +453,6 @@ mod tests {
     #[test]
     fn test_pps_defaults() {
         let pps = SPps::default();
-        assert_eq!(pps.uiNumSliceGroups, 1);
         assert_eq!(pps.iPicInitQp, 26);
         assert_eq!(pps.iPicInitQs, 26);
         assert_eq!(pps.uiNumRefIdxL0Active, 1);

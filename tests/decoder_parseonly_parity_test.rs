@@ -42,12 +42,6 @@ const EXPECTED_PARSEONLY: &[(&str, usize, usize, &str)] = &[
         "effba4ac9db56bf676edd01732bea75f60de1197",
     ),
     (
-        "fmo_2groups_64x64",
-        5,
-        1,
-        "f56770379754860404223a4f49ff08845cb78e59",
-    ),
-    (
         "sps_subsetsps_bothVUI",
         6,
         1,

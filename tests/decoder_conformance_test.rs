@@ -625,25 +625,6 @@ pub(crate) fn test_asset_ba_mw_d_p_lost() {
 }
 
 // ---------------------------------------------------------------------------
-// Flexible macroblock ordering
-//
-// 64x64, two slice groups interleaved 1-1 (`slice_group_map_type` 0), one slice per
-// group, every macroblock I_PCM with a distinct flat luma value. Slice 0 walks
-// macroblocks 0, 2, 4, … and slice 1 walks 1, 3, 5, …; a raster-order `FmoNextMb`
-// walks 0, 1, 2, … instead, so every macroblock after each slice's first lands in
-// the wrong place. I_PCM makes the frame be the coded values, so a failure is
-// legible rather than a diffuse hash change.
-#[test]
-#[cfg_attr(not(has_test_data), ignore = "test input files not found")]
-pub(crate) fn test_asset_fmo_2groups_64x64() {
-    test_single_bitstream_asset_ex(
-        "res/fmo_2groups_64x64.264",
-        "6420bae4a88f86a0f3f54c94aee59b2c1e7b7319",
-        false,
-    );
-}
-
-// ---------------------------------------------------------------------------
 // Custom 8x8 scaling lists
 //
 // `WelsCalcDeqCoeffScalingList` (`decode_slice.cpp:1486`) is the decoder's only

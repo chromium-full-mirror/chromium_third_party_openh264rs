@@ -37,6 +37,8 @@
 pub use crate::decoder::error_code::{ERR_INFO_OUT_OF_MEMORY, ERR_INVALID_PARAMETERS, ERR_NONE};
 
 use crate::safe::bits::BsCursor;
+#[cfg(test)]
+use crate::safe::bits::BsWriter;
 
 /// The reader's slop, in bytes past the logical end of the RBSP.
 ///
@@ -364,6 +366,80 @@ pub fn rbsp_to_ebsp(src: &[u8], dst: &mut [u8]) -> usize {
         }
     }
     dst_idx
+}
+
+/// Growable RBSP/Annex B bitstream writer for decoder unit tests, backed by
+/// [`BsWriter`] and [`rbsp_to_ebsp`].
+#[cfg(test)]
+pub(crate) struct TestBitWriter {
+    buf: Vec<u8>,
+    writer: BsWriter,
+}
+
+#[cfg(test)]
+impl TestBitWriter {
+    pub(crate) fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            writer: BsWriter::new(),
+        }
+    }
+
+    fn reserve(&mut self, extra_bytes: usize) {
+        let needed = self.writer.pos() + extra_bytes;
+        if self.buf.len() < needed {
+            self.buf.resize(needed, 0);
+        }
+    }
+
+    pub(crate) fn write_bit(&mut self, bit: u32) {
+        self.reserve(8);
+        self.writer.write_one_bit(&mut self.buf, bit);
+    }
+
+    pub(crate) fn write_bits(&mut self, n: i32, value: u32) {
+        self.reserve(8);
+        self.writer.write_bits(&mut self.buf, n, value);
+    }
+
+    pub(crate) fn write_ue(&mut self, value: u32) {
+        self.reserve(16);
+        self.writer.write_ue(&mut self.buf, value);
+    }
+
+    pub(crate) fn write_se(&mut self, value: i32) {
+        self.reserve(16);
+        self.writer.write_se(&mut self.buf, value);
+    }
+
+    /// Appends `rbsp_stop_one_bit`, byte-aligns, escapes `00 00 {00..=03}`, and
+    /// prepends a 4-byte Annex B start code plus `nal_hdr`.
+    pub(crate) fn into_annexb(mut self, nal_hdr: u8) -> Vec<u8> {
+        self.reserve(8);
+        self.writer.rbsp_trailing_bits(&mut self.buf);
+        assert!(!self.writer.is_overflow());
+        let rbsp = &self.buf[..self.writer.pos()];
+        let mut out = vec![0u8; 5 + rbsp.len() * 2];
+        out[3] = 1;
+        out[4] = nal_hdr;
+        let written = rbsp_to_ebsp(rbsp, &mut out[5..]);
+        out.truncate(5 + written);
+        out
+    }
+
+    /// Flushes without appending a stop bit, loads the RBSP plus
+    /// [`RESERVED_NAL_BYTES`] of zero guard slop into `raw`, and returns a
+    /// [`BsCursor`] spanning the exact written bit length.
+    pub(crate) fn into_cursor(mut self, raw: &mut RawDataBuffer) -> BsCursor {
+        let bit_len = self.writer.bits_pos();
+        self.reserve(8);
+        self.writer.flush(&mut self.buf);
+        assert!(!self.writer.is_overflow());
+        self.buf.truncate(self.writer.pos());
+        self.buf.extend_from_slice(&[0u8; RESERVED_NAL_BYTES]);
+        *raw = RawDataBuffer::from_vec(self.buf);
+        BsCursor::init(raw.window_from(0), bit_len).unwrap()
+    }
 }
 
 #[cfg(test)]

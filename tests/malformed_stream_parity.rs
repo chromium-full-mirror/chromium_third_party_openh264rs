@@ -817,3 +817,20 @@ pub(crate) fn mid_au_sps_dimension_increase_before_need_error_con_does_not_panic
         decoder.uninitialize();
     }
 }
+
+/// A CABAC residual error mid-macroblock in an earlier slice must not leave partial
+/// non-zero counts in `dq.grid.nzc` for the next slice's cross-boundary deblocking filter
+/// to read (`bS` would otherwise elevate from 1 to 2 along the top edge of MB `(6, 9)`).
+#[test]
+#[cfg_attr(not(has_test_data), ignore = "test input files not found")]
+pub(crate) fn corrupted_multislice_cabac_residual_clears_partial_nzc_on_error() {
+    let mut data = common::read_stream("high_8x8_multislice_176x144.264");
+    assert_eq!(data[7665], 0x46);
+    data[7665] = 0x00;
+
+    let aus = common::split_access_units(&data);
+    let res = common::decode_access_units(&aus, "corrupted_multislice_cabac_nzc", true);
+    assert_eq!(res.frames, 5);
+    assert_eq!(res.state_union.0, 0x24);
+    assert_eq!(res.sha1, "051c65594fe5fa28cbbc0e737007713b1b5f848c");
+}

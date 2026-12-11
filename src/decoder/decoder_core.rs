@@ -140,9 +140,8 @@ use crate::safe::bits::BsCursor;
 pub use crate::safe::mb_grid::{MbDims, MbGrid};
 
 use crate::decoder::decoder_context::{
-    SpsRef, active_fmo, active_pps, active_sps, au_has_nals, cur_and_refs, cur_au, dec_pic,
-    fmo_of_mut, parser_bs, pic_pool_mut, pps_of, ref_id, ref_pic, sps_of, sps_ref_of,
-    subset_sps_of,
+    SpsRef, active_pps, active_sps, au_has_nals, cur_and_refs, cur_au, dec_pic, parser_bs,
+    pic_pool_mut, pps_of, ref_id, ref_pic, sps_of, sps_ref_of, subset_sps_of,
 };
 pub use crate::decoder::nalu::SAccessUnit;
 
@@ -889,8 +888,6 @@ pub fn GetVclNalTemporalId(pCtx: &mut SWelsDecoderContext) {
     pCtx.iFeedbackNalRefIdc = i32::from(uiNalRefIdc);
 }
 
-use crate::decoder::fmo::{FmoNextMb, FmoParamUpdate};
-
 use crate::common::cpu_core::WELS_CPU_SSE2;
 use crate::decoder::decode_mb_aux::{
     idct_four_res_add_pred_c, idct_res_add_pred_c, idct_res_add_pred8x8_c,
@@ -908,9 +905,7 @@ use crate::decoder::get_intra_predictor::{
     i8x8_luma_pred_vr, i16x16_luma_pred_dc, i16x16_luma_pred_dc_left, i16x16_luma_pred_dc_na,
     i16x16_luma_pred_dc_top, i16x16_luma_pred_h, i16x16_luma_pred_plane, i16x16_luma_pred_v,
 };
-use crate::decoder::nalu::{
-    CheckAccessUnitBoundaryExt, IS_PARAM_SETS_NALS, ParseNonVclNal, ResetFmoList,
-};
+use crate::decoder::nalu::{CheckAccessUnitBoundaryExt, IS_PARAM_SETS_NALS, ParseNonVclNal};
 use crate::decoder::parse_mb_syn_cavlc::InitVlcTable;
 use crate::decoder::pic_queue::{CreatePicBuff, DecreasePicBuff, IncreasePicBuff};
 /// The kernel set the dispatch sites below call: `simd::x86_64` or `simd::aarch64` by
@@ -1692,10 +1687,14 @@ pub fn ParseDecRefPicMarking(
                         if BsGetUe(buf, pBs, &mut uiCode) != ERR_NONE {
                             return ERR_INFO_INVALID_ACCESS;
                         }
-                        kpRefMarking.sMmcoRef[iIdx].iDiffOfPicNum = 1 + (uiCode as i32);
+                        // Mask `difference_of_pic_nums_minus1` modulo `MaxFrameNum` so
+                        // `iDiffOfPicNum` stays in `1..=MaxFrameNum` and
+                        // `iFrameNum - iDiffOfPicNum` cannot overflow.
+                        let mask = (1u32 << uiLog2MaxFrameNum) - 1;
+                        kpRefMarking.sMmcoRef[iIdx].iDiffOfPicNum = ((uiCode & mask) + 1) as i32;
                         kpRefMarking.sMmcoRef[iIdx].iShortFrameNum = (pSh.iFrameNum
                             - kpRefMarking.sMmcoRef[iIdx].iDiffOfPicNum)
-                            & ((1 << uiLog2MaxFrameNum) - 1);
+                            & (mask as i32);
                     } else if kuiMmco == MMCO_LONG2UNUSED {
                         bAllowMmco5 = false;
                         if BsGetUe(buf, pBs, &mut uiCode) != ERR_NONE {
@@ -1713,7 +1712,8 @@ pub fn ParseDecRefPicMarking(
                         if BsGetUe(buf, pBs, &mut uiCode) != ERR_NONE {
                             return ERR_INFO_INVALID_ACCESS;
                         }
-                        kpRefMarking.sMmcoRef[iIdx].iLongTermFrameIdx = uiCode as i32;
+                        kpRefMarking.sMmcoRef[iIdx].iLongTermFrameIdx =
+                            uiCode.min(i32::MAX as u32) as i32;
                     } else if kuiMmco == MMCO_SET_MAX_LONG {
                         if bMmco4Exist {
                             return -1;
@@ -1722,14 +1722,15 @@ pub fn ParseDecRefPicMarking(
                         if BsGetUe(buf, pBs, &mut uiCode) != ERR_NONE {
                             return ERR_INFO_INVALID_ACCESS;
                         }
-                        let iMaxLongTermFrameIdx = -1 + (uiCode as i32);
-                        if iMaxLongTermFrameIdx > iNumRefFrames {
+                        let iMaxLongTermFrameIdx = (uiCode as i64) - 1;
+                        if iMaxLongTermFrameIdx > iNumRefFrames as i64 {
                             return GENERATE_ERROR_NO(
                                 ERR_LEVEL_SLICE_HEADER,
                                 ERR_INFO_INVALID_REF_MARKING,
                             );
                         }
-                        kpRefMarking.sMmcoRef[iIdx].iMaxLongTermFrameIdx = iMaxLongTermFrameIdx;
+                        kpRefMarking.sMmcoRef[iIdx].iMaxLongTermFrameIdx =
+                            iMaxLongTermFrameIdx as i32;
                     } else if kuiMmco == MMCO_RESET {
                         if !bAllowMmco5 || bMmco5Exist {
                             return -1;
@@ -1968,7 +1969,6 @@ pub fn WelsDecoderDefaults(pCtx: &mut SWelsDecoderContext, pLogCtx: Option<&SLog
     pCtx.pDec = None;
     pCtx.last_output_pic = None;
     WelsResetRefPic(pCtx);
-    pCtx.iActiveFmoNum = 0;
     pCtx.pPicBuff = None;
     {
         let info = &mut pCtx.pLastDecPicInfo;
@@ -2148,11 +2148,10 @@ pub fn WelsOpenDecoder(pCtx: &mut SWelsDecoderContext) -> i32 {
     ERR_NONE
 }
 
-/// Frees dynamically-grown decoder memory (DQ layers, FMO, reference pictures,
+/// Frees dynamically-grown decoder memory (DQ layers, reference pictures,
 /// picture buffer, CABAC engine). `WelsFreeDynamicMemory` in `decoder.cpp`.
 pub fn WelsFreeDynamicMemory(pCtx: &mut SWelsDecoderContext) {
     UninitialDqLayersContext(pCtx);
-    ResetFmoList(pCtx);
     WelsResetRefPic(pCtx);
 
     if pCtx.pPicBuff.is_some() {
@@ -2333,10 +2332,6 @@ fn parse_slice_header_into(
             () => {
                 pCtx.sSpsPpsCtx.sPpsBuffer[pps_idx]
             };
-        }
-        if pps!().uiNumSliceGroups == 0 {
-            pCtx.iErrorCode |= dsNoParamSets;
-            return GENERATE_ERROR_NO(ERR_LEVEL_SLICE_HEADER, ERR_INFO_NO_PARAM_SETS);
         }
 
         let sps_ref = Some(SpsRef {
@@ -2589,11 +2584,13 @@ fn parse_slice_header_into(
             return ERR_INFO_INVALID_ACCESS;
         }
         pSliceHeadExt.sSliceHeader.iSliceQpDelta = iCode;
-        pSliceHeadExt.sSliceHeader.iSliceQp =
-            pps!().iPicInitQp + pSliceHeadExt.sSliceHeader.iSliceQpDelta;
-        if pSliceHeadExt.sSliceHeader.iSliceQp < 0 || pSliceHeadExt.sSliceHeader.iSliceQp > 51 {
+        let Some(slice_qp) = pps!().iPicInitQp.checked_add(iCode) else {
+            return GENERATE_ERROR_NO(ERR_LEVEL_SLICE_HEADER, ERR_INFO_INVALID_QP);
+        };
+        if !(0..=51).contains(&slice_qp) {
             return GENERATE_ERROR_NO(ERR_LEVEL_SLICE_HEADER, ERR_INFO_INVALID_QP);
         }
+        pSliceHeadExt.sSliceHeader.iSliceQp = slice_qp;
 
         pSliceHeadExt.sSliceHeader.uiDisableDeblockingFilterIdc = 0;
         pSliceHeadExt.sSliceHeader.iSliceAlphaC0Offset = 0;
@@ -2610,53 +2607,27 @@ fn parse_slice_header_into(
                 if BsGetSe(win!(), pBs, &mut iCode) != ERR_NONE {
                     return ERR_INFO_INVALID_ACCESS;
                 }
-                pSliceHeadExt.sSliceHeader.iSliceAlphaC0Offset = iCode * 2;
-                if pSliceHeadExt.sSliceHeader.iSliceAlphaC0Offset
-                    < SLICE_HEADER_ALPHAC0_BETA_OFFSET_MIN
-                    || pSliceHeadExt.sSliceHeader.iSliceAlphaC0Offset
-                        > SLICE_HEADER_ALPHAC0_BETA_OFFSET_MAX
+                if iCode < SLICE_HEADER_ALPHAC0_BETA_OFFSET_MIN / 2
+                    || iCode > SLICE_HEADER_ALPHAC0_BETA_OFFSET_MAX / 2
                 {
                     return GENERATE_ERROR_NO(
                         ERR_LEVEL_SLICE_HEADER,
                         ERR_INFO_INVALID_SLICE_ALPHA_C0_OFFSET_DIV2,
                     );
                 }
+                pSliceHeadExt.sSliceHeader.iSliceAlphaC0Offset = iCode * 2;
                 if BsGetSe(win!(), pBs, &mut iCode) != ERR_NONE {
                     return ERR_INFO_INVALID_ACCESS;
                 }
-                pSliceHeadExt.sSliceHeader.iSliceBetaOffset = iCode * 2;
-                if pSliceHeadExt.sSliceHeader.iSliceBetaOffset
-                    < SLICE_HEADER_ALPHAC0_BETA_OFFSET_MIN
-                    || pSliceHeadExt.sSliceHeader.iSliceBetaOffset
-                        > SLICE_HEADER_ALPHAC0_BETA_OFFSET_MAX
+                if iCode < SLICE_HEADER_ALPHAC0_BETA_OFFSET_MIN / 2
+                    || iCode > SLICE_HEADER_ALPHAC0_BETA_OFFSET_MAX / 2
                 {
                     return GENERATE_ERROR_NO(
                         ERR_LEVEL_SLICE_HEADER,
                         ERR_INFO_INVALID_SLICE_BETA_OFFSET_DIV2,
                     );
                 }
-            }
-        }
-
-        let mut bSgChangeCycleInvolved = pps!().uiNumSliceGroups > 1
-            && pps!().uiSliceGroupMapType >= 3
-            && pps!().uiSliceGroupMapType <= 5;
-        if kbExtensionFlag && bSgChangeCycleInvolved {
-            bSgChangeCycleInvolved =
-                bSgChangeCycleInvolved && (pNalHeaderExt.uiQualityId == BASE_QUALITY_ID);
-        }
-        if bSgChangeCycleInvolved {
-            if pps!().uiSliceGroupChangeRate > 0 {
-                let kiNumBits = ((1 + pps!().uiPicSizeInMapUnits / pps!().uiSliceGroupChangeRate)
-                    as f64)
-                    .log2()
-                    .ceil() as u32;
-                if BsGetBits(win!(), pBs, kiNumBits, &mut uiCode) != ERR_NONE {
-                    return ERR_INFO_INVALID_ACCESS;
-                }
-                pSliceHeadExt.sSliceHeader.iSliceGroupChangeCycle = uiCode as i32;
-            } else {
-                pSliceHeadExt.sSliceHeader.iSliceGroupChangeCycle = 0;
+                pSliceHeadExt.sSliceHeader.iSliceBetaOffset = iCode * 2;
             }
         }
 
@@ -2699,32 +2670,28 @@ fn parse_slice_header_into(
                             return ERR_INFO_INVALID_ACCESS;
                         }
                         //inter_layer_slice_alpha_c0_offset_div2
-                        pSliceHeadExt.iInterLayerSliceAlphaC0Offset = iCode * 2;
-                        if pSliceHeadExt.iInterLayerSliceAlphaC0Offset
-                            < SLICE_HEADER_INTER_LAYER_ALPHAC0_BETA_OFFSET_MIN
-                            || pSliceHeadExt.iInterLayerSliceAlphaC0Offset
-                                > SLICE_HEADER_INTER_LAYER_ALPHAC0_BETA_OFFSET_MAX
+                        if iCode < SLICE_HEADER_INTER_LAYER_ALPHAC0_BETA_OFFSET_MIN / 2
+                            || iCode > SLICE_HEADER_INTER_LAYER_ALPHAC0_BETA_OFFSET_MAX / 2
                         {
                             return GENERATE_ERROR_NO(
                                 ERR_LEVEL_SLICE_HEADER,
                                 ERR_INFO_INVALID_SLICE_ALPHA_C0_OFFSET_DIV2,
                             );
                         }
+                        pSliceHeadExt.iInterLayerSliceAlphaC0Offset = iCode * 2;
                         if BsGetSe(win!(), pBs, &mut iCode) != ERR_NONE {
                             return ERR_INFO_INVALID_ACCESS;
                         }
                         //inter_layer_slice_beta_offset_div2
-                        pSliceHeadExt.iInterLayerSliceBetaOffset = iCode * 2;
-                        if pSliceHeadExt.iInterLayerSliceBetaOffset
-                            < SLICE_HEADER_INTER_LAYER_ALPHAC0_BETA_OFFSET_MIN
-                            || pSliceHeadExt.iInterLayerSliceBetaOffset
-                                > SLICE_HEADER_INTER_LAYER_ALPHAC0_BETA_OFFSET_MAX
+                        if iCode < SLICE_HEADER_INTER_LAYER_ALPHAC0_BETA_OFFSET_MIN / 2
+                            || iCode > SLICE_HEADER_INTER_LAYER_ALPHAC0_BETA_OFFSET_MAX / 2
                         {
                             return GENERATE_ERROR_NO(
                                 ERR_LEVEL_SLICE_HEADER,
                                 ERR_INFO_INVALID_SLICE_BETA_OFFSET_DIV2,
                             );
                         }
+                        pSliceHeadExt.iInterLayerSliceBetaOffset = iCode * 2;
                     }
                 }
 
@@ -4079,47 +4046,9 @@ pub fn DecodeCurrentAccessUnit(
                 pLayerInfo.sSliceInLayer.iLastMbQp = pSh.iSliceQp;
 
                 pCtx.uiNalRefIdc = hdr_ext.sNalUnitHeader.uiNalRefIdc;
-                let iPpsId = pSh.iPpsId;
                 pLayerInfo.pps_id = pSh.pps_id;
                 pLayerInfo.sps_ref = pSh.sps_ref;
                 pLayerInfo.subset_sps_id = pShExt.subset_sps_id;
-
-                // FMO activation. The id indexes `sFmoList`; the slice header parse
-                // has already rejected `iPpsId >= MAX_PPS_COUNT`, so the entry exists.
-                // `FmoParamUpdate` rebuilds the map only when the PPS's slice-group
-                // parameters changed, so the state is per-PPS and kept across access
-                // units rather than per slice.
-                pCtx.fmo_id = Some(iPpsId);
-                let SWelsDecoderContext {
-                    sFmoList,
-                    sSpsPpsCtx,
-                    iActiveFmoNum,
-                    ..
-                } = &mut *pCtx;
-                iRet = FmoParamUpdate(
-                    fmo_of_mut(sFmoList, Some(iPpsId)),
-                    sps_of(sSpsPpsCtx, pLayerInfo.sps_ref),
-                    pps_of(sSpsPpsCtx, pLayerInfo.pps_id),
-                    iActiveFmoNum,
-                );
-                if iRet != ERR_NONE {
-                    if iRet == ERR_INFO_OUT_OF_MEMORY {
-                        pCtx.iErrorCode |= dsOutOfMemory;
-                        WelsLog(
-                            pCtx.sLogCtx,
-                            WELS_LOG_ERROR,
-                            "DecodeCurrentAccessUnit(), Fmo param alloc failed",
-                        );
-                    } else {
-                        pCtx.iErrorCode |= dsBitstreamError;
-                        WelsLog(
-                            pCtx.sLogCtx,
-                            WELS_LOG_WARNING,
-                            "DecodeCurrentAccessUnit(), FmoParamUpdate failed",
-                        );
-                    }
-                    break 'au GENERATE_ERROR_NO(ERR_LEVEL_SLICE_HEADER, ERR_INFO_FMO_INIT_FAIL);
-                }
 
                 bFreshSliceAvailable = iCurrIdD != iLastIdD || iCurrIdQ != iLastIdQ;
                 WelsDqLayerDecodeStart(pCtx, pNalCur, pLayerInfo.sps_ref, pLayerInfo.pps_id);
@@ -4594,25 +4523,22 @@ pub fn CheckRefPicturesComplete(
         if pDec.pMbType.as_slice().is_empty() {
             return true;
         }
-        let use_fmo = active_pps(&pCtx.sSpsPpsCtx, pCtx.active_pps)
-            .is_some_and(|pps| pps.uiNumSliceGroups > 1);
-        if !use_fmo {
-            let all_list0_complete = (0..MAX_REF_PIC_COUNT).all(|refIdx| {
-                pRefs
-                    .resolve(ref_id(&pCtx.sRefPic, LIST_0, refIdx), Some(pDec))
-                    .is_none_or(|pRef| pRef.bIsComplete)
-            });
-            if all_list0_complete {
-                return true;
-            }
+        let all_list0_complete = (0..MAX_REF_PIC_COUNT).all(|refIdx| {
+            pRefs
+                .resolve(ref_id(&pCtx.sRefPic, LIST_0, refIdx), Some(pDec))
+                .is_none_or(|pRef| pRef.bIsComplete)
+        });
+        if all_list0_complete {
+            return true;
         }
         let mut bAllRefComplete = true;
-        let mut iRealMbIdx = pCurDqLayer
+        let first_mb = pCurDqLayer
             .sLayerInfo
             .sSliceInLayer
             .sSliceHeaderExt
             .sSliceHeader
             .iFirstMbInSlice;
+        let mut iRealMbIdx = first_mb;
         let totalMb = pCurDqLayer.sLayerInfo.sSliceInLayer.iTotalMbInCurSlice;
 
         for iMbIdx in 0..totalMb {
@@ -4688,21 +4614,7 @@ pub fn CheckRefPicturesComplete(
             if !bAllRefComplete {
                 break;
             }
-            iRealMbIdx = if use_fmo {
-                FmoNextMb(active_fmo(&pCtx.sFmoList, pCtx.fmo_id), iRealMbIdx)
-            } else {
-                pCurDqLayer
-                    .sLayerInfo
-                    .sSliceInLayer
-                    .sSliceHeaderExt
-                    .sSliceHeader
-                    .iFirstMbInSlice
-                    + iMbIdx
-                    + 1
-            };
-            if iRealMbIdx == -1 {
-                return false;
-            }
+            iRealMbIdx = first_mb + iMbIdx + 1;
         }
         bAllRefComplete
     }
@@ -5558,5 +5470,185 @@ mod tests {
         assert_eq!(pool_ref.slot(id2).unwrap().iFramePoc, 4);
         assert_eq!(pool_ref.slot(id3).unwrap().iFramePoc, 6);
         assert_ne!(ctx.pLastDecPicInfo.iCurFramePoc, 999);
+    }
+
+    #[test]
+    fn slice_header_and_mmco_extreme_values_do_not_overflow() {
+        let mut ctx = SWelsDecoderContext::new_boxed();
+        let sps = &mut ctx.sSpsPpsCtx.sSpsBuffer[0];
+        sps.uiLog2MaxFrameNum = 4;
+        sps.uiPocType = 2;
+        sps.iNumRefFrames = 4;
+        sps.iMbWidth = 2;
+        sps.iMbHeight = 2;
+        sps.uiTotalMbCount = 4;
+        sps.bFrameMbsOnlyFlag = true;
+        ctx.sSpsPpsCtx.bSpsAvailFlags[0] = true;
+        let pps = &mut ctx.sSpsPpsCtx.sPpsBuffer[0];
+        pps.iPicInitQp = 26;
+        pps.bDeblockingFilterControlPresentFlag = true;
+        ctx.sSpsPpsCtx.bPpsAvailFlags[0] = true;
+
+        use crate::decoder::bit_stream::TestBitWriter;
+
+        let mut parse_i = |qp_delta: i32, alpha_div2: i32, beta_div2: i32| -> i32 {
+            let mut bs = TestBitWriter::new();
+            bs.write_ue(0); // first_mb_in_slice
+            bs.write_ue(2); // slice_type = I
+            bs.write_ue(0); // pps_id
+            bs.write_bits(4, 0); // frame_num
+            bs.write_ue(0); // idr_pic_id
+            bs.write_bits(2, 0); // no_output_of_prior_pics, long_term_ref
+            bs.write_se(qp_delta);
+            bs.write_ue(0); // disable_deblocking_filter_idc
+            bs.write_se(alpha_div2);
+            bs.write_se(beta_div2);
+            bs.write_bit(1);
+            let mut cur = bs.into_cursor(&mut ctx.sRawData);
+            let (mut ext, mut hdr) = (SSliceHeaderExt::default(), SNalUnitHeaderExt::default());
+            hdr.sNalUnitHeader.eNalUnitType = NAL_UNIT_CODED_SLICE_IDR;
+            hdr.sNalUnitHeader.uiNalRefIdc = 3;
+            hdr.bIdrFlag = true;
+            parse_slice_header_into(&mut ctx, 0, &mut cur, false, &mut ext, &mut hdr)
+        };
+
+        // `iPicInitQp + iSliceQpDelta` and `slice_{alpha_c0,beta}_offset_div2` validate before
+        // computing instead of overflowing or wrapping back into range.
+        assert_eq!(
+            parse_i(i32::MAX, 0, 0),
+            GENERATE_ERROR_NO(ERR_LEVEL_SLICE_HEADER, ERR_INFO_INVALID_QP)
+        );
+        for bad in [-i32::MAX, -1_073_741_825, -7, 7, 1_073_741_824, i32::MAX] {
+            assert_eq!(
+                parse_i(0, bad, 0),
+                GENERATE_ERROR_NO(
+                    ERR_LEVEL_SLICE_HEADER,
+                    ERR_INFO_INVALID_SLICE_ALPHA_C0_OFFSET_DIV2
+                )
+            );
+            assert_eq!(
+                parse_i(0, 0, bad),
+                GENERATE_ERROR_NO(
+                    ERR_LEVEL_SLICE_HEADER,
+                    ERR_INFO_INVALID_SLICE_BETA_OFFSET_DIV2
+                )
+            );
+        }
+
+        // Same validate-before-scale check for SVC inter-layer deblocking offsets.
+        let subset = &mut ctx.sSpsPpsCtx.sSubsetSpsBuffer[0];
+        subset.sSps.uiLog2MaxFrameNum = 4;
+        subset.sSps.uiPocType = 2;
+        subset.sSps.iNumRefFrames = 4;
+        subset.sSps.iMbWidth = 2;
+        subset.sSps.iMbHeight = 2;
+        subset.sSps.uiTotalMbCount = 4;
+        subset.sSps.bFrameMbsOnlyFlag = true;
+        subset.sSpsSvcExt.bInterLayerDeblockingFilterCtrlPresentFlag = true;
+        subset.sSpsSvcExt.bSliceHeaderRestrictionFlag = true;
+        ctx.sSpsPpsCtx.bSubspsAvailFlags[0] = true;
+
+        let mut parse_svc_ext = |il_alpha_div2: i32, il_beta_div2: i32| -> (i32, SSliceHeaderExt) {
+            let mut bs = TestBitWriter::new();
+            bs.write_ue(0); // first_mb_in_slice
+            bs.write_ue(2); // slice_type = I
+            bs.write_ue(0); // pps_id
+            bs.write_bits(4, 0); // frame_num
+            bs.write_ue(0); // idr_pic_id
+            bs.write_bits(2, 0); // no_output_of_prior_pics, long_term_ref
+            bs.write_se(0); // slice_qp_delta
+            bs.write_ue(0); // disable_deblocking_filter_idc
+            bs.write_se(0); // slice_alpha_c0_offset_div2
+            bs.write_se(0); // slice_beta_offset_div2
+            bs.write_ue(0); // ref_layer_dq_id
+            bs.write_ue(0); // disable_inter_layer_deblocking_filter_idc
+            bs.write_se(il_alpha_div2);
+            bs.write_se(il_beta_div2);
+            // constrained_intra_resampling, slice_skip, adaptive/default base/motion/residual flags
+            bs.write_bits(8, 0);
+            bs.write_bit(1);
+            let mut cur = bs.into_cursor(&mut ctx.sRawData);
+            let (mut ext, mut hdr) = (SSliceHeaderExt::default(), SNalUnitHeaderExt::default());
+            hdr.sNalUnitHeader.eNalUnitType = NAL_UNIT_CODED_SLICE_EXT;
+            hdr.sNalUnitHeader.uiNalRefIdc = 3;
+            hdr.bIdrFlag = true;
+            let ret = parse_slice_header_into(&mut ctx, 0, &mut cur, true, &mut ext, &mut hdr);
+            (ret, ext)
+        };
+        for bad in [-i32::MAX, -1_073_741_825, -7, 7, 1_073_741_824, i32::MAX] {
+            assert_eq!(
+                parse_svc_ext(bad, 0).0,
+                GENERATE_ERROR_NO(
+                    ERR_LEVEL_SLICE_HEADER,
+                    ERR_INFO_INVALID_SLICE_ALPHA_C0_OFFSET_DIV2
+                )
+            );
+            assert_eq!(
+                parse_svc_ext(0, bad).0,
+                GENERATE_ERROR_NO(
+                    ERR_LEVEL_SLICE_HEADER,
+                    ERR_INFO_INVALID_SLICE_BETA_OFFSET_DIV2
+                )
+            );
+        }
+        let (ret, ext) = parse_svc_ext(-6, 6);
+        assert_eq!(
+            (
+                ret,
+                ext.iInterLayerSliceAlphaC0Offset,
+                ext.iInterLayerSliceBetaOffset
+            ),
+            (ERR_NONE, -12, 12)
+        );
+
+        let mut parse_mmco = |ops: &[(u32, u32)]| -> (i32, SSliceHeader) {
+            let mut bs = TestBitWriter::new();
+            bs.write_bit(1); // adaptive_ref_pic_marking_mode_flag
+            for &(op, arg) in ops {
+                bs.write_ue(op);
+                bs.write_ue(arg);
+            }
+            bs.write_ue(MMCO_END);
+            bs.write_bit(1);
+            let mut cur = bs.into_cursor(&mut ctx.sRawData);
+            let mut sh = SSliceHeader {
+                iFrameNum: 3,
+                ..Default::default()
+            };
+            let sps_ref = Some(SpsRef {
+                id: 0,
+                subset: false,
+            });
+            let ret = ParseDecRefPicMarking(&mut ctx, 0, &mut cur, &mut sh, sps_ref, false);
+            (ret, sh)
+        };
+
+        // MMCO `difference_of_pic_nums_minus1` masks modulo `MaxFrameNum` (`16`, `iFrameNum = 3`):
+        // `18 -> (3 - 3) & 15 = 0`, `i32::MAX -> (3 - 16) & 15 = 3`, `u32::MAX - 1 -> (3 - 15) & 15 = 4`.
+        let (ret, sh) = parse_mmco(&[
+            (MMCO_SHORT2UNUSED, 18),
+            (MMCO_SHORT2UNUSED, i32::MAX as u32),
+            (MMCO_SHORT2UNUSED, u32::MAX - 1),
+        ]);
+        assert_eq!(
+            (
+                ret,
+                sh.sRefMarking.sMmcoRef[0].iShortFrameNum,
+                sh.sRefMarking.sMmcoRef[1].iShortFrameNum,
+                sh.sRefMarking.sMmcoRef[2].iShortFrameNum,
+            ),
+            (ERR_NONE, 0, 3, 4)
+        );
+        for bad in [0x8000_0000u32, u32::MAX - 1] {
+            assert_eq!(
+                parse_mmco(&[(MMCO_SET_MAX_LONG, bad)]).0,
+                GENERATE_ERROR_NO(ERR_LEVEL_SLICE_HEADER, ERR_INFO_INVALID_REF_MARKING)
+            );
+        }
+        let (ret, sh) = parse_mmco(&[(MMCO_LONG, u32::MAX - 1)]);
+        assert_eq!(
+            (ret, sh.sRefMarking.sMmcoRef[0].iLongTermFrameIdx),
+            (ERR_NONE, i32::MAX)
+        );
     }
 }

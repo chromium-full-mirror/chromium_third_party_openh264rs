@@ -36,7 +36,6 @@
 use crate::decoder::bit_stream::BsReader;
 use crate::decoder::decode_slice::IntraPredConstraint;
 use crate::decoder::error_concealment::ERROR_CON_IDC;
-use crate::decoder::fmo::SFmo;
 use crate::decoder::parse_mb_syn_cavlc::SVlcTable;
 use crate::decoder::slice::EWelsSliceType;
 use crate::safe::plane::PlaneCursorMut;
@@ -576,35 +575,6 @@ pub fn pps_of(ps: &SWelsDecoderSpsPpsCTX, id: Option<i32>) -> Option<&SPps> {
     Some(&ps.sPpsBuffer[id as usize])
 }
 
-/// The FMO entry a PPS id names, or `None` when there is none.
-///
-/// `sFmoList` is `MAX_PPS_COUNT` entries indexed by PPS id: one FMO state per
-/// parameter set, persisting across access units.
-#[inline]
-pub fn fmo_of(list: &[SFmo; MAX_PPS_COUNT], id: Option<i32>) -> Option<&SFmo> {
-    let id = id?;
-    if id < 0 || id as usize >= MAX_PPS_COUNT {
-        return None;
-    }
-    Some(&list[id as usize])
-}
-
-/// [`fmo_of`]'s mutable form.
-#[inline]
-pub fn fmo_of_mut(list: &mut [SFmo; MAX_PPS_COUNT], id: Option<i32>) -> Option<&mut SFmo> {
-    let id = id?;
-    if id < 0 || id as usize >= MAX_PPS_COUNT {
-        return None;
-    }
-    Some(&mut list[id as usize])
-}
-
-/// The active FMO entry.
-#[inline]
-pub fn active_fmo(list: &[SFmo; MAX_PPS_COUNT], id: Option<i32>) -> Option<&SFmo> {
-    fmo_of(list, id)
-}
-
 /// The subset SPS an id names, or `None` when there is none. [`sps_of`]'s shape.
 #[inline]
 pub fn subset_sps_of(ps: &SWelsDecoderSpsPpsCTX, id: Option<i32>) -> Option<&SSubsetSps> {
@@ -792,7 +762,6 @@ pub struct SliceCtx<'a> {
     pub iErrorCode: &'a mut i32,
     pub iTotalNumMbRec: &'a mut i32,
     pub sSpsPpsCtx: &'a SWelsDecoderSpsPpsCTX,
-    pub sFmoList: &'a [SFmo; MAX_PPS_COUNT],
     pub sRefPic: &'a SRefPic,
     /// `pCtx->pVlcTable` resolved. The table is filled once by `InitVlcTable` and
     /// never written again.
@@ -827,7 +796,6 @@ pub struct SliceCtx<'a> {
     /// The active parameter sets, as the ids the context stores.
     pub active_sps: Option<SpsRef>,
     pub active_pps: Option<i32>,
-    pub fmo_id: Option<i32>,
 }
 
 impl<'a> SliceCtx<'a> {
@@ -866,16 +834,6 @@ impl<'a> SliceCtx<'a> {
     #[inline(always)]
     pub fn active_pps(&self) -> Option<&SPps> {
         self.pps_of(self.active_pps)
-    }
-
-    /// [`active_fmo`] against the view.
-    #[inline(always)]
-    pub fn active_fmo(&self) -> Option<&SFmo> {
-        let i = self.fmo_id? as usize;
-        if i >= MAX_PPS_COUNT {
-            return None;
-        }
-        Some(&self.sFmoList[i])
     }
 
     /// [`ref_id`] against the view.
@@ -919,7 +877,6 @@ macro_rules! slice_view {
             iErrorCode: &mut $ctx.iErrorCode,
             iTotalNumMbRec: &mut $ctx.iTotalNumMbRec,
             sSpsPpsCtx: &$ctx.sSpsPpsCtx,
-            sFmoList: &$ctx.sFmoList,
             sRefPic: &$ctx.sRefPic,
             pVlcTable: &$ctx.pVlcTable,
             pDequant_coeff_buffer4x4: &$ctx.pDequant_coeff_buffer4x4,
@@ -943,7 +900,6 @@ macro_rules! slice_view {
             iThreadCount: $threads,
             active_sps: $ctx.active_sps,
             active_pps: $ctx.active_pps,
-            fmo_id: $ctx.fmo_id,
         }
     }};
 }
@@ -1077,11 +1033,6 @@ pub struct SWelsDecoderContext {
     pub bUsedAsRef: bool,
     pub iFrameNum: i32,
     pub iErrorCode: i32,
-    pub sFmoList: Box<[SFmo; MAX_PPS_COUNT]>,
-    /// The active FMO entry, as the PPS id that selects it. `sFmoList` is indexed by
-    /// PPS id and nothing else.
-    pub fmo_id: Option<i32>,
-    pub iActiveFmoNum: i32,
     /// The pool slot being decoded into, reached with [`dec_pic`]. `None` is no
     /// picture in flight.
     pub pDec: Option<PicId>,
@@ -1215,9 +1166,6 @@ impl Default for SWelsDecoderContext {
             bUsedAsRef: false,
             iFrameNum: 0,
             iErrorCode: 0,
-            sFmoList: boxed_array(SFmo::default()),
-            fmo_id: None,
-            iActiveFmoNum: 0,
             pDec: None,
             last_output_pic: None,
             sRefPic: SRefPic::memset_zero(),

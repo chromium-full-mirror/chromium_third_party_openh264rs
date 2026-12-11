@@ -62,8 +62,7 @@ use crate::decoder::decoder_context::{
     MAX_LAYER_NUM, SPosOffset, SWelsDecoderContext, SpsRef, active_pps, active_sps, sps_of,
 };
 use crate::decoder::parameter_sets::{
-    MAX_MB_SIZE, MAX_PPS_COUNT, MAX_SLICEGROUP_IDS, MAX_SPS_COUNT, SLevelLimits, SPps, SSps,
-    SSubsetSps,
+    MAX_MB_SIZE, MAX_PPS_COUNT, MAX_SPS_COUNT, SLevelLimits, SPps, SSps, SSubsetSps,
 };
 use crate::decoder::slice::{
     MAX_MMCO_COUNT, MAX_REF_PIC_COUNT, MMCO_END, MMCO_LONG2UNUSED, MMCO_SHORT2UNUSED,
@@ -95,8 +94,6 @@ pub const LOG2_MAX_FRAME_NUM_OFFSET: u32 = 4;
 pub const LOG2_MAX_PIC_ORDER_CNT_LSB_OFFSET: i32 = 4;
 pub const PIC_WIDTH_IN_MBS_OFFSET: i32 = 1;
 pub const PIC_HEIGHT_IN_MAP_UNITS_OFFSET: i32 = 1;
-pub const NUM_SLICE_GROUPS_OFFSET: u32 = 1;
-pub const RUN_LENGTH_OFFSET: u32 = 1;
 pub const NUM_REF_IDX_L0_DEFAULT_ACTIVE_OFFSET: u32 = 1;
 pub const NUM_REF_IDX_L1_DEFAULT_ACTIVE_OFFSET: u32 = 1;
 pub const PIC_INIT_QP_OFFSET: i32 = 26;
@@ -1576,7 +1573,10 @@ pub fn ParseRefBasePicMarking(
                 if BsGetUe(buf, pBs, &mut uiCode) != ERR_NONE as u32 {
                     return ERR_INVALID_PARAMETERS;
                 }
-                pRefBasePicMarking.mmco_base[iIdx].uiDiffOfPicNums = 1 + uiCode;
+                let Some(diff) = uiCode.checked_add(1) else {
+                    return ERR_INVALID_PARAMETERS;
+                };
+                pRefBasePicMarking.mmco_base[iIdx].uiDiffOfPicNums = diff;
                 pRefBasePicMarking.mmco_base[iIdx].iShortFrameNum = 0;
             } else if kuiMmco == MMCO_LONG2UNUSED {
                 if BsGetUe(buf, pBs, &mut uiCode) != ERR_NONE as u32 {
@@ -1893,10 +1893,10 @@ pub fn ParseSps(
         if BsGetUe(buf, pBsAux, &mut uiCode) != ERR_NONE as u32 {
             return ERR_INVALID_PARAMETERS;
         }
-        pSubsetSps.sSps.uiChromaFormatIdc = uiCode as u8;
-        if pSubsetSps.sSps.uiChromaFormatIdc > 1 {
+        if uiCode > 1 {
             return GENERATE_ERROR_NO(ERR_LEVEL_PARAM_SETS, ERR_INFO_UNSUPPORTED_NON_BASELINE);
         }
+        pSubsetSps.sSps.uiChromaFormatIdc = uiCode as u8;
         pSubsetSps.sSps.uiChromaArrayType = pSubsetSps.sSps.uiChromaFormatIdc;
 
         if BsGetUe(buf, pBsAux, &mut uiCode) != ERR_NONE as u32 {
@@ -2306,10 +2306,10 @@ pub fn ParsePps(
     if BsGetUe(buf, pBsAux, &mut uiCode) != ERR_NONE as u32 {
         return ERR_INVALID_PARAMETERS;
     }
-    pPps.iSpsId = uiCode as i32;
-    if pPps.iSpsId >= MAX_SPS_COUNT as i32 {
+    if uiCode >= MAX_SPS_COUNT as u32 {
         return GENERATE_ERROR_NO(ERR_LEVEL_PARAM_SETS, ERR_INFO_SPS_ID_OVERFLOW);
     }
+    pPps.iSpsId = uiCode as i32;
 
     if BsGetOneBit(buf, pBsAux, &mut uiCode) != ERR_NONE as u32 {
         return ERR_INVALID_PARAMETERS;
@@ -2324,31 +2324,9 @@ pub fn ParsePps(
     if BsGetUe(buf, pBsAux, &mut uiCode) != ERR_NONE as u32 {
         return ERR_INVALID_PARAMETERS;
     }
-    pPps.uiNumSliceGroups = NUM_SLICE_GROUPS_OFFSET.saturating_add(uiCode);
-
-    if pPps.uiNumSliceGroups > MAX_SLICEGROUP_IDS as u32 {
-        return GENERATE_ERROR_NO(ERR_LEVEL_PARAM_SETS, ERR_INFO_INVALID_SLICEGROUP);
-    }
-
-    if pPps.uiNumSliceGroups > 1 {
-        if BsGetUe(buf, pBsAux, &mut uiCode) != ERR_NONE as u32 {
-            return ERR_INVALID_PARAMETERS;
-        }
-        pPps.uiSliceGroupMapType = uiCode;
-        if pPps.uiSliceGroupMapType > 1 {
-            return GENERATE_ERROR_NO(ERR_LEVEL_PARAM_SETS, ERR_INFO_UNSUPPORTED_FMOTYPE);
-        }
-        if pPps.uiSliceGroupMapType == 0 {
-            for iTmp in 0..pPps.uiNumSliceGroups as usize {
-                if BsGetUe(buf, pBsAux, &mut uiCode) != ERR_NONE as u32 {
-                    return ERR_INVALID_PARAMETERS;
-                }
-                if uiCode > MAX_MB_SIZE - 1 {
-                    return GENERATE_ERROR_NO(ERR_LEVEL_PARAM_SETS, ERR_INFO_INVALID_SLICEGROUP);
-                }
-                pPps.uiRunLength[iTmp] = RUN_LENGTH_OFFSET + uiCode;
-            }
-        }
+    // FMO (`num_slice_groups_minus1 > 0`) is not supported.
+    if uiCode != 0 {
+        return GENERATE_ERROR_NO(ERR_LEVEL_PARAM_SETS, ERR_INFO_UNSUPPORTED_FMOTYPE);
     }
 
     if BsGetUe(buf, pBsAux, &mut uiCode) != ERR_NONE as u32 {
@@ -2930,17 +2908,6 @@ pub fn ParseScalingList(
     ERR_NONE
 }
 
-/// Resets FMO contexts and returns count of active FMO units.
-///
-/// Every active entry of `sFmoList` is cleared *before* `iActiveFmoNum` is zeroed
-/// (`au_parser.cpp:1794`).
-pub fn ResetFmoList(pCtx: &mut SWelsDecoderContext) -> i32 {
-    let iCountNum = pCtx.iActiveFmoNum;
-    crate::decoder::fmo::UninitFmoList(&mut pCtx.sFmoList[..], iCountNum);
-    pCtx.iActiveFmoNum = 0;
-    iCountNum
-}
-
 // ============================================================================
 // Access Unit List Dynamic Memory Management
 // ============================================================================
@@ -3117,48 +3084,6 @@ mod au_list_tests {
         }
     }
 
-    /// `ResetFmoList` clears the FMO list entries, not only the counter.
-    #[test]
-    fn reset_fmo_list_clears_the_entries_the_cpp_clears() {
-        {
-            let mut ctx = SWelsDecoderContext::new_boxed();
-            let pCtx = &mut *ctx;
-
-            // One active entry with a map, exactly as `FmoParamUpdate` leaves it.
-            pCtx.sFmoList[0].bActiveFlag = true;
-            pCtx.sFmoList[0].pMbAllocMap = vec![0u8; 16];
-            pCtx.sFmoList[0].iCountMbNum = 16;
-            pCtx.sFmoList[0].iSliceGroupCount = 1;
-            pCtx.sFmoList[0].iSliceGroupType = 0;
-            pCtx.iActiveFmoNum = 1;
-
-            assert_eq!(ResetFmoList(pCtx), 1, "returns the count it reset");
-            assert!(!pCtx.sFmoList[0].bActiveFlag, "the entry is deactivated");
-            assert!(
-                pCtx.sFmoList[0].pMbAllocMap.is_empty(),
-                "its map is dropped"
-            );
-            assert_eq!(pCtx.sFmoList[0].iCountMbNum, 0);
-            assert_eq!(pCtx.sFmoList[0].iSliceGroupType, -1);
-            assert_eq!(pCtx.iActiveFmoNum, 0);
-
-            // A cleared entry can be re-activated, so the counter climbs again.
-            let mut sps = SSps::default();
-            sps.iMbWidth = 4;
-            sps.iMbHeight = 4;
-            let mut pps = SPps::default();
-            pps.uiNumSliceGroups = 1;
-            let ret = crate::decoder::fmo::FmoParamUpdate(
-                Some(&mut pCtx.sFmoList[0]),
-                Some(&sps),
-                Some(&pps),
-                &mut pCtx.iActiveFmoNum,
-            );
-            assert_eq!(ret, ERR_NONE);
-            assert_eq!(pCtx.iActiveFmoNum, 1, "re-activation counts again");
-        }
-    }
-
     /// `CheckAccessUnitBoundaryExt` returns `false` for two NAL units that agree on
     /// every field it compares.
     #[test]
@@ -3246,43 +3171,58 @@ mod au_list_tests {
     }
 
     #[test]
-    fn parse_pps_rejects_oversized_slice_group_run_length() {
-        use crate::encoder::vlc_encoder::{BsWriteOneBit, BsWriteUE};
-
+    fn parse_pps_rejects_fmo_slice_groups() {
         let mut ctx = SWelsDecoderContext::new_boxed();
-        let mut raw = [0u8; 128];
-        let mut writer = BsWriter::new();
-        let buf = &mut raw[..];
+        for num_slice_groups_minus1 in [1u32, 7, 8, u32::MAX - 1] {
+            let mut bs = TestBitWriter::new();
+            bs.write_ue(0); // pic_parameter_set_id
+            bs.write_ue(0); // seq_parameter_set_id
+            bs.write_bits(2, 0); // entropy_coding_mode_flag, pic_order_present_flag
+            bs.write_ue(num_slice_groups_minus1);
+            let mut cursor = bs.into_cursor(&mut ctx.sRawData);
+            let ret = ParsePps(&mut ctx, 0, &mut cursor, &[]);
+            assert_eq!(
+                ret,
+                GENERATE_ERROR_NO(ERR_LEVEL_PARAM_SETS, ERR_INFO_UNSUPPORTED_FMOTYPE)
+            );
+        }
 
-        // PPS syntax:
-        // pic_parameter_set_id: ue(0)
-        BsWriteUE(buf, &mut writer, 0);
-        // seq_parameter_set_id: ue(0)
-        BsWriteUE(buf, &mut writer, 0);
-        // entropy_coding_mode_flag: 0
-        BsWriteOneBit(buf, &mut writer, 0);
-        // pic_order_present_flag: 0
-        BsWriteOneBit(buf, &mut writer, 0);
-        // num_slice_groups_minus1: ue(1) -> 2 slice groups
-        BsWriteUE(buf, &mut writer, 1);
-        // slice_group_map_type: ue(0)
-        BsWriteUE(buf, &mut writer, 0);
-        // run_length_minus1[0]: ue(MAX_MB_SIZE) -> exceeds MAX_MB_SIZE - 1
-        BsWriteUE(buf, &mut writer, MAX_MB_SIZE);
+        // End-to-end: an Annex B stream with a valid SPS, an FMO PPS, and an IDR slice
+        // referencing that PPS produces zero frames and reports dsBitstreamError | dsNoParamSets.
+        let mut sps = TestBitWriter::new();
+        sps.write_bits(8, 66); // profile_idc = Baseline
+        sps.write_bits(8, 0xC0); // constraint flags
+        sps.write_bits(8, 10); // level_idc
+        sps.write_ue(0); // sps_id
+        sps.write_ue(0); // log2_max_frame_num_minus4
+        sps.write_ue(2); // pic_order_cnt_type
+        sps.write_ue(1); // max_num_ref_frames
+        sps.write_bit(0); // gaps_in_frame_num_value_allowed_flag
+        sps.write_ue(0); // pic_width_in_mbs_minus1
+        sps.write_ue(0); // pic_height_in_map_units_minus1
+        sps.write_bits(4, 0b1100); // frame_mbs_only, direct_8x8, crop=0, vui=0
 
-        writer.flush(buf);
-        let total_bits = writer.pos() * 8;
+        let mut pps = TestBitWriter::new();
+        pps.write_ue(0); // pps_id
+        pps.write_ue(0); // sps_id
+        pps.write_bits(2, 0); // entropy_coding_mode, pic_order_present
+        pps.write_ue(1); // num_slice_groups_minus1 = 1 (FMO, 2 slice groups)
 
-        ctx.sRawData.grow_to(128).unwrap();
-        ctx.sRawData.rewind();
-        let start = ctx.sRawData.append_raw(&raw);
-        let mut cursor =
-            BsCursor::init(ctx.sRawData.window_from(start), total_bits as i32).unwrap();
-        let ret = ParsePps(&mut ctx, start, &mut cursor, &raw);
-        assert_eq!(
-            ret,
-            GENERATE_ERROR_NO(ERR_LEVEL_PARAM_SETS, ERR_INFO_INVALID_SLICEGROUP)
-        );
+        let mut idr = TestBitWriter::new();
+        idr.write_ue(0); // first_mb_in_slice
+        idr.write_ue(7); // slice_type = I
+        idr.write_ue(0); // pps_id
+        idr.write_bits(4, 0); // frame_num
+
+        let mut stream = sps.into_annexb(0x67);
+        stream.extend_from_slice(&pps.into_annexb(0x68));
+        stream.extend_from_slice(&idr.into_annexb(0x65));
+
+        let (frames, _dims, states) =
+            crate::api::codec_api::test_driver::drive_decoder_over(&stream);
+        assert_eq!(frames, 0);
+        let expected = dsBitstreamError | dsNoParamSets;
+        assert_eq!(states & expected, expected, "states = {states:#x}");
     }
 
     #[test]
@@ -3378,5 +3318,62 @@ mod au_list_tests {
             &mut list8x8,
         );
         assert_eq!(ret, ERR_SCALING_LIST_DELTA_SCALE);
+    }
+
+    #[test]
+    fn parse_pps_and_sps_reject_unsigned_overflow_and_narrowing() {
+        let mut ctx = SWelsDecoderContext::new_boxed();
+
+        // 1. PPS with seq_parameter_set_id >= 0x8000_0000 wrapped to negative i32,
+        // bypassing `>= MAX_SPS_COUNT` and panicking out-of-bounds at `bSpsAvailFlags[iSpsId]`
+        // when `pic_scaling_matrix_present_flag == 1` (or storing a negative iSpsId otherwise).
+        let mut parse_pps_with_sps_id = |sps_id: u32, with_scaling_matrix: bool| -> i32 {
+            let mut bs = TestBitWriter::new();
+            bs.write_ue(0); // pic_parameter_set_id
+            bs.write_ue(sps_id); // seq_parameter_set_id
+            bs.write_bits(2, 0); // entropy_coding_mode, bottom_field_pic_order
+            bs.write_ue(0); // num_slice_groups_minus1
+            bs.write_ue(0); // num_ref_idx_l0_default_active_minus1
+            bs.write_ue(0); // num_ref_idx_l1_default_active_minus1
+            bs.write_bits(3, 0); // weighted_pred, weighted_bipred_idc
+            bs.write_ue(0); // pic_init_qp_minus26 = 0
+            bs.write_ue(0); // pic_init_qs_minus26 = 0
+            bs.write_ue(0); // chroma_qp_index_offset = 0
+            bs.write_bits(3, 0); // deblock_ctl, constrained_intra, redundant_pic_cnt
+            if with_scaling_matrix {
+                bs.write_bits(2, 0b01); // transform_8x8_mode=0, pic_scaling_matrix_present=1
+            }
+            let mut cur = bs.into_cursor(&mut ctx.sRawData);
+            ParsePps(&mut ctx, 0, &mut cur, &[])
+        };
+
+        for bad_sps_id in [MAX_SPS_COUNT as u32, 0x8000_0000, u32::MAX - 1] {
+            assert_eq!(
+                parse_pps_with_sps_id(bad_sps_id, true),
+                GENERATE_ERROR_NO(ERR_LEVEL_PARAM_SETS, ERR_INFO_SPS_ID_OVERFLOW)
+            );
+            assert_eq!(
+                parse_pps_with_sps_id(bad_sps_id, false),
+                GENERATE_ERROR_NO(ERR_LEVEL_PARAM_SETS, ERR_INFO_SPS_ID_OVERFLOW)
+            );
+        }
+
+        // 2. High-profile SPS with chroma_format_idc = 256/257 previously truncated
+        // via `as u8` to 0/1 before checking `> 1`.
+        for bad_chroma in [2, 256, 257, 0x8000_0000, u32::MAX - 1] {
+            let mut bs = TestBitWriter::new();
+            bs.write_bits(8, PRO_HIGH as u32);
+            bs.write_bits(8, 0); // constraint flags + reserved
+            bs.write_bits(8, 31); // level_idc = 3.1
+            bs.write_ue(0); // seq_parameter_set_id
+            bs.write_ue(bad_chroma); // chroma_format_idc
+            let mut cur = bs.into_cursor(&mut ctx.sRawData);
+            ctx.sCurNalHead.eNalUnitType = EWelsNalUnitType::NAL_UNIT_SPS;
+            let (mut w, mut h) = (0, 0);
+            assert_eq!(
+                ParseSps(&mut ctx, 0, &mut cur, &[], &mut w, &mut h),
+                GENERATE_ERROR_NO(ERR_LEVEL_PARAM_SETS, ERR_INFO_UNSUPPORTED_NON_BASELINE)
+            );
+        }
     }
 }

@@ -2597,15 +2597,6 @@ pub fn WelsTargetSliceConstruction(
                 }
             }
 
-            let use_fmo = pCtx
-                .pps_of(
-                    dq.sLayerInfo
-                        .sSliceInLayer
-                        .sSliceHeaderExt
-                        .sSliceHeader
-                        .pps_id,
-                )
-                .is_some_and(|pps| pps.uiNumSliceGroups > 1);
             let bParseOnly = pCtx.bParseOnly;
 
             // Sample reconstruction already ran inside `WelsDecodeSlice` via its L2
@@ -2637,32 +2628,20 @@ pub fn WelsTargetSliceConstruction(
                     return ERR_INFO_MB_NUM_EXCEED_FAIL;
                 }
 
-                if use_fmo {
-                    iNextMbXyIndex = FmoNextMb(pCtx.active_fmo(), iNextMbXyIndex);
-                    if iNextMbXyIndex == -1 || iNextMbXyIndex >= iTotalMbTargetLayer {
-                        break;
-                    }
-                    if dq.iMbWidth > 0 {
-                        dq.iMbX = iNextMbXyIndex % dq.iMbWidth;
-                        dq.iMbY = iNextMbXyIndex / dq.iMbWidth;
-                    }
-                } else {
-                    iNextMbXyIndex += 1;
-                    if iNextMbXyIndex >= iTotalMbTargetLayer {
-                        break;
-                    }
-                    if dq.iMbWidth > 0 {
-                        dq.iMbX += 1;
-                        if dq.iMbX >= dq.iMbWidth {
-                            dq.iMbX = 0;
-                            dq.iMbY += 1;
-                        }
+                iNextMbXyIndex += 1;
+                if iNextMbXyIndex >= iTotalMbTargetLayer {
+                    break;
+                }
+                if dq.iMbWidth > 0 {
+                    dq.iMbX += 1;
+                    if dq.iMbX >= dq.iMbWidth {
+                        dq.iMbX = 0;
+                        dq.iMbY += 1;
                     }
                 }
                 dq.iMbXyIndex = iNextMbXyIndex;
             }
-            let covers_whole_pic = !use_fmo
-                && iFirstMbInSlice == 0
+            let covers_whole_pic = iFirstMbInSlice == 0
                 && iTotalMbTargetLayer > 0
                 && iTotalNumMb >= iTotalMbTargetLayer;
             (iCurLayerWidth, iCurLayerHeight, covers_whole_pic)
@@ -2695,8 +2674,7 @@ pub fn WelsTargetSliceConstruction(
             && dq.sLayerInfo.sSliceInLayer.iTotalMbInCurSlice > 0
         {
             // Fused path: `WelsDeblockingFilterSlice` records each macroblock's per-8x8
-            // reference pictures in L1 right before deblocking it (for non-FMO slices), or
-            // runs `WelsRecordRefPicturesSlice` upfront when FMO is active.
+            // reference pictures in L1 right before deblocking it.
             let (pDec, view) = pic_split(pCtx);
             if let Some(pDec) = pDec {
                 WelsDeblockingFilterSlice(&view, dq, &mut *pDec);
@@ -3685,10 +3663,11 @@ pub fn WelsDecodeMbCavlcPSlice(
             if BsGetUe(buf, pBs, &mut uiCode) != 0 {
                 return ERR_INFO_INVALID_ACCESS;
             }
-            dq.sLayerInfo.sSliceInLayer.iMbSkipRun = uiCode as i32;
-            if dq.sLayerInfo.sSliceInLayer.iMbSkipRun == -1 {
-                return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_PARAM);
+            let remaining_mbs = (dq.iMbWidth * dq.iMbHeight - iMbXy as i32) as u32;
+            if uiCode > remaining_mbs {
+                return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_MB_SKIP_RUN);
             }
+            dq.sLayerInfo.sSliceInLayer.iMbSkipRun = uiCode as i32;
         }
 
         // A coded macroblock leaves the counter at -1, so the next macroblock parses a
@@ -3779,13 +3758,11 @@ pub fn WelsDecodeMbCavlcBSlice(
             if BsGetUe(buf, pBs, &mut uiCode) != 0 {
                 return ERR_INFO_INVALID_ACCESS;
             }
+            let remaining_mbs = (dq.iMbWidth * dq.iMbHeight - iMbXy as i32) as u32;
+            if uiCode > remaining_mbs {
+                return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_MB_SKIP_RUN);
+            }
             dq.sLayerInfo.sSliceInLayer.iMbSkipRun = uiCode as i32;
-            if dq.sLayerInfo.sSliceInLayer.iMbSkipRun == -1 {
-                return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_MB_SKIP_RUN);
-            }
-            if (uiCode) > ((dq.iMbWidth * dq.iMbHeight - iMbXy as i32) as u32) {
-                return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_MB_SKIP_RUN);
-            }
         }
 
         // A coded macroblock leaves the counter at -1, so the next macroblock parses a
@@ -4416,6 +4393,7 @@ fn WelsDecodeMbCabacResidualHelper(
                         left_is_pcm,
                     );
                     if ret != ERR_NONE {
+                        dq.grid.nzc.get_mut(iMbXy)[..16].fill(0);
                         return ret;
                     }
                 }
@@ -4434,6 +4412,7 @@ fn WelsDecodeMbCabacResidualHelper(
                         iLumaQp,
                     );
                     if ret != ERR_NONE {
+                        dq.grid.nzc.get_mut(iMbXy)[..16].fill(0);
                         return ret;
                     }
                 } else {
@@ -4460,6 +4439,7 @@ fn WelsDecodeMbCabacResidualHelper(
                         left_is_pcm,
                     );
                     if ret != ERR_NONE {
+                        dq.grid.nzc.get_mut(iMbXy)[..16].fill(0);
                         return ret;
                     }
                 }
@@ -4529,6 +4509,7 @@ fn WelsDecodeMbCabacResidualHelper(
                         left_is_pcm,
                     );
                     if ret != ERR_NONE {
+                        dq.grid.nzc.get_mut(iMbXy)[16..24].fill(0);
                         return ret;
                     }
                 }
@@ -5226,9 +5207,6 @@ pub fn WelsDecodeSlice(
         )
         .map_or(0, |sps| sps.uiTotalMbCount as i32);
 
-    let use_fmo = pCtx
-        .active_pps()
-        .is_some_and(|pps| pps.uiNumSliceGroups > 1);
     let bDoRecon = bReconstruct
         && !pCtx.bParseOnly
         && (pCtx.sSpsPpsCtx.bAvcBasedFlag
@@ -5373,20 +5351,12 @@ pub fn WelsDecodeSlice(
             break;
         }
 
-        if use_fmo {
-            iNextMbXyIndex = FmoNextMb(pCtx.active_fmo(), iNextMbXyIndex);
-            if pCurDqLayer.iMbWidth > 0 {
-                pCurDqLayer.iMbX = iNextMbXyIndex % pCurDqLayer.iMbWidth;
-                pCurDqLayer.iMbY = iNextMbXyIndex / pCurDqLayer.iMbWidth;
-            }
-        } else {
-            iNextMbXyIndex += 1;
-            if pCurDqLayer.iMbWidth > 0 {
-                pCurDqLayer.iMbX += 1;
-                if pCurDqLayer.iMbX >= pCurDqLayer.iMbWidth {
-                    pCurDqLayer.iMbX = 0;
-                    pCurDqLayer.iMbY += 1;
-                }
+        iNextMbXyIndex += 1;
+        if pCurDqLayer.iMbWidth > 0 {
+            pCurDqLayer.iMbX += 1;
+            if pCurDqLayer.iMbX >= pCurDqLayer.iMbWidth {
+                pCurDqLayer.iMbX = 0;
+                pCurDqLayer.iMbY += 1;
             }
         }
         pCurDqLayer.iMbXyIndex = iNextMbXyIndex;
@@ -5408,7 +5378,6 @@ use crate::decoder::dec_golomb::{
 };
 pub use crate::decoder::dec_golomb::{g_kuiIntra4x4CbpTable, g_kuiIntra4x4CbpTable400};
 use crate::decoder::decoder_context::{parse_only, pic_split};
-use crate::decoder::fmo::FmoNextMb;
 use crate::decoder::mv_pred::{
     PredBDirectTemporal, PredMvBDirectSpatial, PredPSkipMvFromNeighbor, REF_NOT_IN_LIST, SubMbType,
 };
@@ -5647,23 +5616,6 @@ mod tests {
         );
     }
 
-    /// The FMO probe.
-    ///
-    /// `fmo_2groups_64x64.264` is 16 macroblocks over two interleaved slice groups, all
-    /// I_PCM, one frame — the cheapest stream that makes the slice-group map decide
-    /// anything.
-    #[test]
-    #[cfg_attr(not(has_test_data), ignore = "test input files not found")]
-    fn fmo_slice_group_walk_runs_under_the_aliasing_checker() {
-        let fmo = load_test_asset("fmo_2groups_64x64.264");
-        let (frames, dims, states) = drive_decoder_over(&fmo);
-        assert_eq!(
-            frames, 1,
-            "fmo_2groups_64x64.264 is one frame (states = {states:#x})"
-        );
-        assert_eq!(dims, Some((64, 64)));
-    }
-
     #[test]
     #[cfg_attr(not(has_test_data), ignore = "test input files not found")]
     fn test_cavlc_ipcm_truncated_fails_closed() {
@@ -5812,5 +5764,106 @@ mod tests {
             true,
             Some(&single_idc1)
         ));
+    }
+
+    #[test]
+    fn cavlc_pslice_oversized_mb_skip_run_does_not_overflow() {
+        use crate::api::codec_api::{
+            CM_RESULT_SUCCESS, DECODING_STATE, Decoder, ERROR_CON_IDC, SBufferInfo, SDecodingParam,
+            VIDEO_BITSTREAM_DEFAULT,
+        };
+        use crate::decoder::bit_stream::TestBitWriter;
+
+        // Minimal 16x16 (1 MB) Baseline CAVLC SPS + PPS + 1-MB IDR I-slice.
+        let mut sps = TestBitWriter::new();
+        sps.write_bits(8, 66); // profile_idc = Baseline
+        sps.write_bits(8, 0xC0); // constraint flags
+        sps.write_bits(8, 10); // level_idc
+        sps.write_ue(0); // sps_id
+        sps.write_ue(0); // log2_max_frame_num_minus4 (=4)
+        sps.write_ue(2); // pic_order_cnt_type = 2
+        sps.write_ue(1); // max_num_ref_frames = 1
+        sps.write_bit(0); // gaps_in_frame_num_value_allowed_flag
+        sps.write_ue(0); // pic_width_in_mbs_minus1 = 0 (16px)
+        sps.write_ue(0); // pic_height_in_map_units_minus1 = 0 (16px)
+        sps.write_bits(4, 0b1100); // frame_mbs_only=1, direct_8x8=1, crop=0, vui=0
+        let sps_nal = sps.into_annexb(0x67);
+
+        let mut pps = TestBitWriter::new();
+        pps.write_ue(0); // pps_id
+        pps.write_ue(0); // sps_id
+        pps.write_bits(2, 0); // entropy_coding_mode=0 (CAVLC), bottom_field_pic_order=0
+        pps.write_ue(0); // num_slice_groups_minus1
+        pps.write_ue(0); // num_ref_idx_l0_default_active_minus1
+        pps.write_ue(0); // num_ref_idx_l1_default_active_minus1
+        pps.write_bits(3, 0); // weighted_pred=0, weighted_bipred_idc=0
+        pps.write_ue(0); // pic_init_qp_minus26 = 0
+        pps.write_ue(0); // pic_init_qs_minus26 = 0
+        pps.write_ue(0); // chroma_qp_index_offset = 0
+        pps.write_bits(3, 0); // deblock_ctl=0, cip=0, red=0
+        let pps_nal = pps.into_annexb(0x68);
+
+        let mut idr = TestBitWriter::new();
+        idr.write_ue(0); // first_mb_in_slice
+        idr.write_ue(7); // slice_type = I
+        idr.write_ue(0); // pps_id
+        idr.write_bits(4, 0); // frame_num = 0
+        idr.write_ue(0); // idr_pic_id
+        idr.write_bits(2, 0); // no_output_of_prior_pics, long_term_ref
+        idr.write_ue(0); // slice_qp_delta = 0
+        idr.write_ue(3); // mb_type = I_16x16_2_0_0 (DC, cbp=0)
+        idr.write_ue(0); // intra_chroma_pred_mode = DC
+        idr.write_ue(0); // mb_qp_delta = 0
+        idr.write_bit(1); // Intra16x16DC coeff_token(nC=0, tc=0) = 1
+        let idr_nal = idr.into_annexb(0x65);
+
+        let decode_with_skip_run = |skip_run: u32| -> DECODING_STATE {
+            let mut p = TestBitWriter::new();
+            p.write_ue(0); // first_mb_in_slice
+            p.write_ue(0); // slice_type = P
+            p.write_ue(0); // pps_id
+            p.write_bits(4, 1); // frame_num = 1
+            p.write_bits(3, 0); // override=0, rplr_l0=0, adaptive_marking=0
+            p.write_ue(0); // slice_qp_delta = 0
+            p.write_ue(skip_run); // mb_skip_run
+            let p_nal = p.into_annexb(0x41);
+
+            let mut dec = Decoder::new();
+            dec.set_trace_level(0);
+            let mut param = SDecodingParam::default();
+            param.uiTargetDqLayer = u8::MAX;
+            param.eEcActiveIdc = ERROR_CON_IDC::ERROR_CON_DISABLE;
+            param.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_DEFAULT;
+            assert_eq!(dec.initialize(&param), CM_RESULT_SUCCESS);
+
+            let mut info = SBufferInfo::default();
+            let mut au0 = Vec::new();
+            au0.extend_from_slice(&sps_nal);
+            au0.extend_from_slice(&pps_nal);
+            au0.extend_from_slice(&idr_nal);
+            assert_eq!(
+                dec.decode_no_delay(Some(&au0), &mut info),
+                DECODING_STATE::dsErrorFree
+            );
+            assert_eq!(info.iBufferStatus, 1, "baseline IDR should decode a frame");
+
+            let st = dec.decode_no_delay(Some(&p_nal), &mut info);
+            dec.uninitialize();
+            st
+        };
+
+        // Valid full-picture skip (`mb_skip_run == remaining_mbs == 1`) succeeds.
+        assert_eq!(decode_with_skip_run(1), DECODING_STATE::dsErrorFree);
+
+        // Oversized `mb_skip_run` (including 0x8000_0000 which casts to i32::MIN and
+        // previously overflowed `iMbSkipRun -= 1`) must return an error, not panic.
+        for bad_skip in [0x8000_0000, u32::MAX - 1, 2] {
+            let st = decode_with_skip_run(bad_skip);
+            assert_ne!(
+                st,
+                DECODING_STATE::dsErrorFree,
+                "mb_skip_run={bad_skip:#x} exceeds remaining_mbs=1 and must fail"
+            );
+        }
     }
 }
