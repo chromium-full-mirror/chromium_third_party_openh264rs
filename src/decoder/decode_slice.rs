@@ -31,12 +31,11 @@
 #![forbid(unsafe_code)]
 
 use crate::decoder::bit_stream::BsReader;
-use crate::decoder::decoder_context::{
-    PicRefs, RECON_COEFF_BATCH, SliceCtx, SliceRefTable, active_pps, active_sps, cur_au, pps_of,
-    slice_split, slice_split_decode,
-};
-use crate::decoder::pic_queue::RefSlot;
+use crate::decoder::decoder_context::{MAX_DPB_COUNT, RECON_COEFF_BATCH, SliceCtx};
+use crate::decoder::frame_job::SliceRefBindings;
+use crate::decoder::progressive_pic::{MbMetaRef, PicWriter, mc_needed_rows};
 use crate::safe::bits::BsCursor;
+use crate::safe::plane::{PlaneBandMut, PlaneCursor, PlaneCursorMut, YuvPlaneBands};
 
 // ============================================================================
 // Constants & Error Codes
@@ -44,7 +43,7 @@ use crate::safe::bits::BsCursor;
 
 use crate::decoder::error_code::*;
 
-pub use crate::common::macros::{WELS_CLIP3, WELS_MIN};
+pub use crate::common::macros::WELS_CLIP3;
 
 // Reference List Indices
 pub const LIST_0: usize = 0;
@@ -532,9 +531,9 @@ pub static g_ksInterBSubMbTypeInfo: [SPartMbInfo; 13] = [
 pub type PWelsDecMbFunc = fn(
     pCtx: &mut SliceCtx<'_>,
     pCurDqLayer: &mut DqLayerState,
-    pDec: &mut SPicture,
-    pRefs: &SliceRefTable<'_>,
-    pNalCur: &mut SNalUnit,
+    pDec: &mut PicWriter,
+    pRefs: &SliceRefBindings,
+    pBsRd: &mut BsReader,
     uiEosFlag: &mut u32,
     scaled_tcoeff: &mut [i16; 384],
 ) -> i32;
@@ -547,158 +546,6 @@ pub use crate::decoder::parse_mb_syn_cavlc::SWelsNeighAvail;
 pub use crate::decoder::slice::EWelsSliceType;
 
 pub use crate::decoder::decoder_core::{DqLayerState, SPredWeightTable};
-pub use crate::decoder::nalu::SNalUnit;
-
-pub use crate::decoder::picture::SPicture;
-
-pub use crate::decoder::decoder_context::SWelsDecoderContext;
-
-// ============================================================================
-// Core Utility & Scaling Functions
-// ============================================================================
-
-pub fn CheckRefPics(ctx: &SliceCtx<'_>) -> bool {
-    let mut listCount = 1;
-    if ctx.eSliceType == EWelsSliceType::B_SLICE {
-        listCount += 1;
-    }
-
-    for list in 0..listCount {
-        let shortRefCount = ctx.sRefPic.uiShortRefCount[list];
-        let pShortList = &ctx.sRefPic.pShortRefList[list];
-        for refIdx in 0..shortRefCount {
-            if pShortList[refIdx as usize].is_none() {
-                return false;
-            }
-        }
-        let longRefCount = ctx.sRefPic.uiLongRefCount[list];
-        let pLongList = &ctx.sRefPic.pLongRefList[list];
-        for refIdx in 0..longRefCount {
-            if pLongList[refIdx as usize].is_none() {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-pub fn ComputeColocatedTemporalScaling(
-    pCtx: &mut SliceCtx<'_>,
-    pCurDqLayer: &mut DqLayerState,
-    pRefs: PicRefs<'_>,
-    pDec: Option<&SPicture>,
-) -> bool {
-    {
-        if pCurDqLayer
-            .sLayerInfo
-            .sSliceInLayer
-            .sSliceHeaderExt
-            .sSliceHeader
-            .iDirectSpatialMvPredFlag
-            == 0
-        {
-            let uiRefCount = pCurDqLayer
-                .sLayerInfo
-                .sSliceInLayer
-                .sSliceHeaderExt
-                .sSliceHeader
-                .uiRefCount[LIST_0];
-            let pic1 = pRefs.resolve(pCtx.ref_id(LIST_1, 0), pDec);
-            if let Some(pic1) = pic1 {
-                for i in 0..uiRefCount {
-                    let pic0 = pRefs.resolve(pCtx.ref_id(LIST_0, i as usize), pDec);
-                    if let Some(pic0) = pic0 {
-                        let poc0 = pic0.iFramePoc;
-                        let poc1 = pic1.iFramePoc;
-                        let poc = pCurDqLayer
-                            .sLayerInfo
-                            .sSliceInLayer
-                            .sSliceHeaderExt
-                            .sSliceHeader
-                            .iPicOrderCnt;
-                        let td = ((poc1 as i64) - (poc0 as i64)).clamp(-128, 127) as i32;
-                        if td == 0 {
-                            pCurDqLayer.sLayerInfo.sSliceInLayer.iMvScale[LIST_0][i as usize] =
-                                1 << 8;
-                        } else {
-                            let tb = ((poc as i64) - (poc0 as i64)).clamp(-128, 127) as i32;
-                            let tx = (16384 + (td.abs() >> 1)) / td;
-                            pCurDqLayer.sLayerInfo.sSliceInLayer.iMvScale[LIST_0][i as usize] =
-                                WELS_CLIP3((tb * tx + 32) >> 6, -1024, 1023) as i16;
-                        }
-                    }
-                }
-            }
-        }
-        true
-    }
-}
-
-pub fn WelsCalcDeqCoeffScalingList(
-    pCtx: &mut SWelsDecoderContext,
-    pCurDqLayer: Option<&DqLayerState>,
-) -> i32 {
-    let (sps_ref, pps_id) = match pCurDqLayer.or(pCtx.pDqLayersList.as_deref()) {
-        Some(dq) => (
-            dq.sLayerInfo
-                .sSliceInLayer
-                .sSliceHeaderExt
-                .sSliceHeader
-                .sps_ref
-                .or(pCtx.active_sps),
-            dq.sLayerInfo.pps_id.or(pCtx.active_pps),
-        ),
-        None => (pCtx.active_sps, pCtx.active_pps),
-    };
-    let ps = &pCtx.sSpsPpsCtx;
-    let (Some(sps), Some(pps)) = (active_sps(ps, sps_ref), active_pps(ps, pps_id)) else {
-        return ERR_NONE;
-    };
-    let bPicScaling = pps.bPicScalingMatrixPresentFlag;
-    let bAnyScaling = sps.bSeqScalingMatrixPresentFlag || bPicScaling;
-    let iPpsId = pps.iPpsId;
-    let cache_key = (ps.uiParamSetGeneration, iPpsId, sps_ref);
-
-    if bAnyScaling {
-        pCtx.bUseScalingList = true;
-
-        // ITU-T H.264 7.4.1.2.1 / 7.4.2.2: key the dequantization cache by parameter-set
-        // generation, PPS id, and SPS ref so a PPS or SPS replaced under the same id
-        // rebuilds its scaling-list tables. Departs from upstream
-        // `decode_slice.cpp:1490, 1508`.
-        if !pCtx.bDequantCoeff4x4Init || pCtx.dequant_cache_key != Some(cache_key) {
-            let (kList4x4, kList8x8) = if bPicScaling {
-                (&pps.iScalingList4x4, &pps.iScalingList8x8)
-            } else {
-                (&sps.iScalingList4x4, &sps.iScalingList8x8)
-            };
-            for i in 0..6 {
-                for q in 0..52 {
-                    for x in 0..16 {
-                        let scale4 = kList4x4[i][x] as u32;
-                        // ITU-T H.264 8.5.9 / 8.5.12.1: keep full 32-bit product
-                        // (reaches 255 * 5888 = 1,501,440 at QP 51). Departs from
-                        // upstream `decoder_context.h:506` / `decode_slice.cpp:1500`.
-                        pCtx.pDequant_coeff_buffer4x4[i][q][x] =
-                            scale4 * (g_kuiDequantCoeff[q][x & 0x07] as u32);
-                    }
-                }
-                for q in 0..6 {
-                    for y in 0..64 {
-                        let scale8 = kList8x8[i][y] as u32;
-                        pCtx.pDequant_coeff_buffer8x8[i][q][y] =
-                            (scale8 * (g_kuiMatrixV[q][y / 8][y % 8] as u32)) as u16;
-                    }
-                }
-            }
-            pCtx.bDequantCoeff4x4Init = true;
-            pCtx.dequant_cache_key = Some(cache_key);
-        }
-    } else {
-        pCtx.bUseScalingList = false;
-    }
-    ERR_NONE
-}
 
 // ============================================================================
 // Neighbor Availability Mapping
@@ -886,12 +733,9 @@ fn slice_array<T, const N: usize>(slice: &[T], offset: usize) -> Option<&[T; N]>
 pub fn WelsMbInterSampleConstruction(
     pCtx: &mut SliceCtx<'_>,
     pCurDqLayer: &mut DqLayerState,
-    pDec: Option<&mut SPicture>,
+    dst_planes: &mut [PlaneBandMut<'_>; 3],
     tcoeff: &[i16; 384],
 ) -> i32 {
-    let Some(pDec) = pDec else {
-        return ERR_NONE;
-    };
     let ctx = &*pCtx;
     let dq: &mut DqLayerState = pCurDqLayer;
     let iMbXy = dq.iMbXyIndex as usize;
@@ -918,8 +762,7 @@ pub fn WelsMbInterSampleConstruction(
                                 (((iIndex % 4) << 2) as isize, ((iIndex >> 2) << 2) as isize);
                             if let Some(rs) = slice_array::<i16, 64>(tcoeff, i << 6) {
                                 idct8x8(
-                                    &mut pDec
-                                        .plane_mut(0)
+                                    &mut dst_planes[0]
                                         .cursor_mut((mb_x << 4) + dx, (mb_y << 4) + dy),
                                     rs,
                                 );
@@ -939,9 +782,7 @@ pub fn WelsMbInterSampleConstruction(
                         slice_array::<i8, 6>(&pNzc, nz),
                     ) {
                         idct4x4(
-                            &mut pDec
-                                .plane_mut(0)
-                                .cursor_mut((mb_x << 4) + dx, (mb_y << 4) + dy),
+                            &mut dst_planes[0].cursor_mut((mb_x << 4) + dx, (mb_y << 4) + dy),
                             rs,
                             nzc,
                         );
@@ -959,7 +800,7 @@ pub fn WelsMbInterSampleConstruction(
                     slice_array::<i8, 6>(&pNzc, nz),
                 ) {
                     idct4x4(
-                        &mut pDec.plane_mut(plane + 1).cursor_mut(mb_x << 3, mb_y << 3),
+                        &mut dst_planes[plane + 1].cursor_mut(mb_x << 3, mb_y << 3),
                         rs,
                         nzc,
                     );
@@ -971,62 +812,72 @@ pub fn WelsMbInterSampleConstruction(
     ERR_NONE
 }
 
-use crate::common::mc::{mc_chroma_same, mc_luma_same};
-
 // ============================================================================
 // Inter prediction — `rec_mb.cpp`
 // ============================================================================
-//
-// A malformed stream can put the picture being decoded into its own reference list,
-// so `pSrcY` and `pDstY` can address one allocation. `RefSlot::Other` is a picture
-// disjoint from the destination and runs the two-cursor kernels; `RefSlot::Current`
-// resolves to the destination itself and runs `mc_luma_same`/`mc_chroma_same`
-// (`common/mc.rs`), which read and write through the one `&mut`.
 
-/// Where a partition's prediction lands: the block's sample coordinates in the
-/// destination picture's luma and chroma planes.
-///
-/// Luma and chroma are tracked separately rather than derived from one another,
-/// because they can diverge: `rec_mb.cpp:1014` applies the 8x8 sub-partition offset
-/// twice to the LIST_1 luma destination of a bi-predicted 4x4 block and once to its
-/// chroma, which `chroma = luma >> 1` could not express.
+/// Where a partition's prediction lands in luma coordinates (`chroma = luma >> 1`),
+/// packed into a single 8-byte `#[repr(C)]` register value across MC calls.
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct McDst {
-    luma: (isize, isize),
-    chroma: (isize, isize),
+    x: i32,
+    y: i32,
 }
 
 impl McDst {
-    /// The macroblock's own top-left sample, in both planes.
-    #[inline]
+    /// The macroblock's own top-left sample.
+    #[inline(always)]
     fn mb(iMbX: i32, iMbY: i32) -> Self {
         Self {
-            luma: ((iMbX as isize) << 4, (iMbY as isize) << 4),
-            chroma: ((iMbX as isize) << 3, (iMbY as isize) << 3),
+            x: iMbX << 4,
+            y: iMbY << 4,
         }
     }
 
-    /// A sub-block step both planes take together: luma by `(x, y)`, chroma by half
-    /// of each. Every `pDst*.offset(...)` pair in `rec_mb.cpp` is this one except the
-    /// case named at the type.
-    #[inline]
+    /// A sub-block step in luma coordinates.
+    #[inline(always)]
     fn blk(self, x: isize, y: isize) -> Self {
         Self {
-            luma: (self.luma.0 + x, self.luma.1 + y),
-            chroma: (self.chroma.0 + (x >> 1), self.chroma.1 + (y >> 1)),
+            x: self.x + x as i32,
+            y: self.y + y as i32,
         }
+    }
+
+    #[inline(always)]
+    fn luma(self) -> (isize, isize) {
+        (self.x as isize, self.y as isize)
+    }
+
+    #[inline(always)]
+    fn chroma(self) -> (isize, isize) {
+        ((self.x as isize) >> 1, (self.y as isize) >> 1)
     }
 }
 
-/// Where motion compensation reads from — [`PicRefs::classify`]'s answer resolved
-/// against *this* destination.
-enum McSrc<'a> {
-    /// A picture disjoint from the destination: the ordinary case, and the one the
-    /// two-cursor kernels are written for.
-    Other(&'a SPicture),
-    /// The destination picture is its own reference: one allocation, and
-    /// `mc_luma_same`/`mc_chroma_same` are what run.
-    Dst,
+/// Frame dimensions in pixels, packed into one 8-byte register value.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct McGeom {
+    w: i32,
+    h: i32,
+}
+
+/// Partition origin in pixels, packed into one 8-byte register value.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct McOff {
+    x: i32,
+    y: i32,
+}
+
+/// LIST_1 bi-prediction MV paired with LIST_0/LIST_1 reference indices (6 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BiPredRefsMv {
+    mv: [i16; 2],
+    r0: i8,
+    r1: i8,
 }
 
 /// `ERR_INFO_REFERENCE_PIC_LOST`, which all three of `GetRefPic`'s failure arms
@@ -1036,29 +887,604 @@ fn ref_pic_lost() -> i32 {
     GENERATE_ERROR_NO(ERR_LEVEL_SLICE_DATA, ERR_INFO_REFERENCE_PIC_LOST)
 }
 
-/// `GetRefPic`'s third arm: whether the picture has all three planes allocated.
-#[inline]
-fn has_planes(pic: &SPicture) -> bool {
-    !pic.plane(0).is_empty() && !pic.plane(1).is_empty() && !pic.plane(2).is_empty()
+#[derive(Clone, Copy)]
+enum McError {
+    Code(i32),
+    RefFailed,
 }
 
-/// The reference `iRefIdx` selects in list `listIdx`, for a destination that is the
-/// picture the bracket holds — the P-slice path and the B path's LIST_0 half.
-///
-/// Matches `GetRefPic` in `rec_mb.cpp`. The three failure arms are a negative index, a
-/// handle that resolves to nothing, and a resolved picture with an empty plane.
-#[inline]
-fn ref_for_current<'a>(
-    pRefs: &SliceRefTable<'a>,
-    iRefIdx: i8,
+/// Pre-resolved reference plane status hoisted once per reconstruction batch.
+#[derive(Clone, Copy)]
+enum BatchRef<'a> {
+    Missing,
+    Failed,
+    Ready(YuvPlaneBands<'a>),
+}
+
+/// Reference plane bands cached across reconstruction batches so completed
+/// references resolve once per slice and in-flight entries update incrementally.
+struct BatchRefPlanes<'a> {
+    refs: [[BatchRef<'a>; MAX_DPB_COUNT]; LIST_A],
+    complete_mask: [u32; LIST_A],
+}
+
+impl<'a> BatchRefPlanes<'a> {
+    #[inline]
+    const fn empty() -> Self {
+        Self {
+            refs: [[BatchRef::Missing; MAX_DPB_COUNT]; LIST_A],
+            complete_mask: [0; LIST_A],
+        }
+    }
+
+    /// Populates any not-yet-complete active reference slots from completed
+    /// (zero-atomic cached) references (`in_flight_mask == [0, 0]`).
+    #[inline(never)]
+    fn fill_cached_full(&mut self, pRefs: &'a SliceRefBindings, is_p: bool, is_b: bool) {
+        let active_lists = if is_b {
+            LIST_A
+        } else if is_p {
+            1
+        } else {
+            0
+        };
+        for list in 0..active_lists {
+            let count = (pRefs.active_counts[list] as usize).min(MAX_DPB_COUNT);
+            for idx in 0..count {
+                let bit = 1u32 << idx;
+                if (self.complete_mask[list] & bit) != 0 {
+                    continue;
+                }
+                self.complete_mask[list] |= bit;
+                if let Some(reader) = &pRefs.ref_list[list][idx]
+                    && reader.has_planes()
+                {
+                    if let Some(bands) = reader.cached_full_plane_bands() {
+                        self.refs[list][idx] = BatchRef::Ready(YuvPlaneBands::from_bands(bands));
+                    } else {
+                        let mb_h = reader.pic().mb_dims().mb_height();
+                        self.refs[list][idx] = match reader.wait_and_planes(mb_h) {
+                            Ok((_, bands)) => BatchRef::Ready(YuvPlaneBands::from_bands(bands)),
+                            Err(_) => BatchRef::Failed,
+                        };
+                    }
+                } else {
+                    self.refs[list][idx] = BatchRef::Missing;
+                }
+            }
+        }
+    }
+
+    /// Updates incomplete reference slots for this batch: already-complete
+    /// slots in `complete_mask` are untouched, newly completed slots switch to
+    /// full-plane bands once, and active in-flight entries in `in_flight_mask`
+    /// wait up to `req_rows[list][idx]`.
+    #[inline(never)]
+    fn update_for_batch(
+        &mut self,
+        pRefs: &'a SliceRefBindings,
+        req_rows: &[[u16; MAX_DPB_COUNT]; LIST_A],
+        in_flight_mask: &[u32; LIST_A],
+        is_p: bool,
+        is_b: bool,
+    ) {
+        let active_lists = if is_b {
+            LIST_A
+        } else if is_p {
+            1
+        } else {
+            0
+        };
+        for list in 0..active_lists {
+            let count = (pRefs.active_counts[list] as usize).min(MAX_DPB_COUNT);
+            let mask = in_flight_mask[list];
+            for idx in 0..count {
+                let bit = 1u32 << idx;
+                if (self.complete_mask[list] & bit) != 0 {
+                    continue;
+                }
+                let Some(reader) = &pRefs.ref_list[list][idx] else {
+                    self.refs[list][idx] = BatchRef::Missing;
+                    self.complete_mask[list] |= bit;
+                    continue;
+                };
+                if !reader.has_planes() {
+                    self.refs[list][idx] = BatchRef::Missing;
+                    self.complete_mask[list] |= bit;
+                    continue;
+                }
+                if (mask & bit) == 0 {
+                    if let Some(bands) = reader.cached_full_plane_bands() {
+                        self.refs[list][idx] = BatchRef::Ready(YuvPlaneBands::from_bands(bands));
+                    } else {
+                        self.refs[list][idx] = BatchRef::Missing;
+                    }
+                    self.complete_mask[list] |= bit;
+                    continue;
+                }
+                let need = req_rows[list][idx] as usize;
+                if need == 0 {
+                    // Clear any earlier partial band without marking complete so a
+                    // later transition to `!track_in_flight` resolves full bands.
+                    self.refs[list][idx] = BatchRef::Missing;
+                    continue;
+                }
+                if let Some(bands) = reader.cached_full_plane_bands() {
+                    self.refs[list][idx] = BatchRef::Ready(YuvPlaneBands::from_bands(bands));
+                    self.complete_mask[list] |= bit;
+                } else {
+                    self.refs[list][idx] = match reader.wait_and_planes(need) {
+                        Ok((ready, bands)) => {
+                            if ready == reader.pic().mb_dims().mb_height() {
+                                self.complete_mask[list] |= bit;
+                            }
+                            BatchRef::Ready(YuvPlaneBands::from_bands(bands))
+                        }
+                        Err(_) => {
+                            self.complete_mask[list] |= bit;
+                            BatchRef::Failed
+                        }
+                    };
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn resolve_batch_ref<'a>(
+    batch_refs: &'a BatchRefPlanes<'a>,
     listIdx: usize,
-) -> Result<McSrc<'a>, i32> {
-    match pRefs.classify_mc(listIdx, iRefIdx) {
-        RefSlot::Empty => Err(ref_pic_lost()),
-        // The destination's own planes are the ones `has_planes` would test, and the
-        // caller holds them mutably, so the test moves there.
-        RefSlot::Current => Ok(McSrc::Dst),
-        RefSlot::Other(pic) => Ok(McSrc::Other(pic)),
+    iRefIdx: i8,
+) -> Result<&'a YuvPlaneBands<'a>, McError> {
+    if iRefIdx < 0 || listIdx >= LIST_A || (iRefIdx as usize) >= MAX_DPB_COUNT {
+        return Err(McError::Code(ref_pic_lost()));
+    }
+    match &batch_refs.refs[listIdx][iRefIdx as usize] {
+        BatchRef::Ready(bands) => Ok(bands),
+        BatchRef::Failed => Err(McError::RefFailed),
+        BatchRef::Missing => Err(McError::Code(ref_pic_lost())),
+    }
+}
+
+/// Records the maximum quarter-pel bottom coordinate `(full_y + block_h * 4)`
+/// for one MC block targeting an in-flight reference in `in_flight_mask`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn note_mc_ref_qpel(
+    in_flight_mask: &[u32; LIST_A],
+    max_clip_y: i32,
+    max_qpel: &mut [[i32; MAX_DPB_COUNT]; LIST_A],
+    list: usize,
+    ref_idx: i8,
+    off_y: i32,
+    block_h: i32,
+    mv_y: i16,
+) {
+    let idx = ref_idx as u8 as usize;
+    if idx >= MAX_DPB_COUNT || (in_flight_mask[list] & (1u32 << idx)) == 0 {
+        return;
+    }
+    let full_y = ((off_y << 2) + mv_y as i32).min(max_clip_y);
+    let end_qpel = full_y + (block_h << 2);
+    if end_qpel > max_qpel[list][idx] {
+        max_qpel[list][idx] = end_qpel;
+    }
+}
+
+/// Converts per-batch `max_qpel` maxima into exact `req_rows` once per batch
+/// (only visiting bits set in `in_flight_mask`).
+#[inline]
+fn finalize_batch_req_rows(
+    pRefs: &SliceRefBindings,
+    in_flight_mask: &[u32; LIST_A],
+    max_qpel: &[[i32; MAX_DPB_COUNT]; LIST_A],
+) -> [[u16; MAX_DPB_COUNT]; LIST_A] {
+    let mut req_rows = [[0u16; MAX_DPB_COUNT]; LIST_A];
+    for list in 0..LIST_A {
+        let mut m = in_flight_mask[list];
+        while m != 0 {
+            let idx = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let end_qpel = max_qpel[list][idx];
+            if end_qpel == i32::MIN {
+                continue;
+            }
+            if let Some(reader) = &pRefs.ref_list[list][idx] {
+                let pic = reader.pic();
+                let ref_mb_h = pic.mb_dims().mb_height();
+                let (_, ref_pic_h) = pic.plane_dims(0);
+                if ref_mb_h > 0 && ref_pic_h > 0 {
+                    req_rows[list][idx] = mc_needed_rows(end_qpel, ref_pic_h, ref_mb_h) as u16;
+                }
+            }
+        }
+    }
+    req_rows
+}
+
+/// Accumulates the exact maximum quarter-pel bottom coordinates for one parsed
+/// macroblock into `max_qpel`, skipping already-complete references via
+/// `in_flight_mask` and mirroring `GetInterPred` / `GetInterBPred` 1-to-1.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn accumulate_mb_ref_qpel(
+    in_flight_mask: &[u32; LIST_A],
+    max_clip_y: i32,
+    dq: &DqLayerState,
+    meta: &MbMetaRef<'_>,
+    is_p_slice: bool,
+    ref_pics_ok: bool,
+    mb_xy: usize,
+    mb_y: i32,
+    max_qpel: &mut [[i32; MAX_DPB_COUNT]; LIST_A],
+) {
+    let mb_type = meta.mb_type[mb_xy];
+    if !IS_INTER(mb_type) {
+        return;
+    }
+    if !ref_pics_ok && *dq.grid.cbp.get(mb_xy) == 0 {
+        return;
+    }
+    let y0 = mb_y << 4;
+
+    if is_p_slice {
+        if in_flight_mask[LIST_0] == 0 {
+            return;
+        }
+        let mvs = &meta.mv[LIST_0][mb_xy];
+        let rfs = &meta.ref_index[LIST_0][mb_xy];
+        match mb_type {
+            MB_TYPE_SKIP | MB_TYPE_16x16 => {
+                note_mc_ref_qpel(
+                    in_flight_mask,
+                    max_clip_y,
+                    max_qpel,
+                    LIST_0,
+                    rfs[0],
+                    y0,
+                    16,
+                    mvs[0][1],
+                );
+            }
+            MB_TYPE_16x8 => {
+                note_mc_ref_qpel(
+                    in_flight_mask,
+                    max_clip_y,
+                    max_qpel,
+                    LIST_0,
+                    rfs[0],
+                    y0,
+                    8,
+                    mvs[0][1],
+                );
+                note_mc_ref_qpel(
+                    in_flight_mask,
+                    max_clip_y,
+                    max_qpel,
+                    LIST_0,
+                    rfs[8],
+                    y0 + 8,
+                    8,
+                    mvs[8][1],
+                );
+            }
+            MB_TYPE_8x16 => {
+                note_mc_ref_qpel(
+                    in_flight_mask,
+                    max_clip_y,
+                    max_qpel,
+                    LIST_0,
+                    rfs[0],
+                    y0,
+                    16,
+                    mvs[0][1],
+                );
+                note_mc_ref_qpel(
+                    in_flight_mask,
+                    max_clip_y,
+                    max_qpel,
+                    LIST_0,
+                    rfs[2],
+                    y0,
+                    16,
+                    mvs[2][1],
+                );
+            }
+            MB_TYPE_8x8 | MB_TYPE_8x8_REF0 => {
+                let subs = *dq.grid.sub_mb_type.get(mb_xy);
+                for i in 0..4usize {
+                    let sub = subs[i];
+                    let y8 = y0 + ((i >> 1) << 3) as i32;
+                    let idx8 = ((i >> 1) << 3) + ((i & 1) << 1);
+                    let r = rfs[idx8];
+                    let r_u = r as u8 as usize;
+                    if r_u >= MAX_DPB_COUNT || (in_flight_mask[LIST_0] & (1u32 << r_u)) == 0 {
+                        continue;
+                    }
+                    match sub {
+                        SUB_MB_TYPE_8x8 => {
+                            note_mc_ref_qpel(
+                                in_flight_mask,
+                                max_clip_y,
+                                max_qpel,
+                                LIST_0,
+                                r,
+                                y8,
+                                8,
+                                mvs[idx8][1],
+                            );
+                        }
+                        SUB_MB_TYPE_8x4 => {
+                            note_mc_ref_qpel(
+                                in_flight_mask,
+                                max_clip_y,
+                                max_qpel,
+                                LIST_0,
+                                r,
+                                y8,
+                                4,
+                                mvs[idx8][1],
+                            );
+                            note_mc_ref_qpel(
+                                in_flight_mask,
+                                max_clip_y,
+                                max_qpel,
+                                LIST_0,
+                                r,
+                                y8 + 4,
+                                4,
+                                mvs[idx8 + 4][1],
+                            );
+                        }
+                        SUB_MB_TYPE_4x8 => {
+                            note_mc_ref_qpel(
+                                in_flight_mask,
+                                max_clip_y,
+                                max_qpel,
+                                LIST_0,
+                                r,
+                                y8,
+                                8,
+                                mvs[idx8][1],
+                            );
+                            note_mc_ref_qpel(
+                                in_flight_mask,
+                                max_clip_y,
+                                max_qpel,
+                                LIST_0,
+                                r,
+                                y8,
+                                8,
+                                mvs[idx8 + 1][1],
+                            );
+                        }
+                        SUB_MB_TYPE_4x4 => {
+                            for j in 0..4usize {
+                                let j_idx = ((j >> 1) << 2) + (j & 1);
+                                let y4 = y8 + ((j >> 1) << 2) as i32;
+                                note_mc_ref_qpel(
+                                    in_flight_mask,
+                                    max_clip_y,
+                                    max_qpel,
+                                    LIST_0,
+                                    r,
+                                    y4,
+                                    4,
+                                    mvs[idx8 + j_idx][1],
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    // B-slice inter macroblocks (mirrors `GetInterBPred` 1-to-1).
+    let mv0 = &meta.mv[LIST_0][mb_xy];
+    let mv1 = &meta.mv[LIST_1][mb_xy];
+    let rf0 = &meta.ref_index[LIST_0][mb_xy];
+    let rf1 = &meta.ref_index[LIST_1][mb_xy];
+
+    if IS_INTER_16x16(mb_type) {
+        if IS_TYPE_L0(mb_type) && IS_TYPE_L1(mb_type) {
+            note_mc_ref_qpel(
+                in_flight_mask,
+                max_clip_y,
+                max_qpel,
+                LIST_0,
+                rf0[0],
+                y0,
+                16,
+                mv0[0][1],
+            );
+            note_mc_ref_qpel(
+                in_flight_mask,
+                max_clip_y,
+                max_qpel,
+                LIST_1,
+                rf1[0],
+                y0,
+                16,
+                mv1[0][1],
+            );
+        } else if (mb_type & MB_TYPE_P0L0) != 0 {
+            note_mc_ref_qpel(
+                in_flight_mask,
+                max_clip_y,
+                max_qpel,
+                LIST_0,
+                rf0[0],
+                y0,
+                16,
+                mv0[0][1],
+            );
+        } else {
+            note_mc_ref_qpel(
+                in_flight_mask,
+                max_clip_y,
+                max_qpel,
+                LIST_1,
+                rf1[0],
+                y0,
+                16,
+                mv1[0][1],
+            );
+        }
+    } else if IS_INTER_16x8(mb_type) {
+        for i in 0..2usize {
+            let idx = i << 3;
+            let yi = y0 + ((i as i32) << 3);
+            if IS_DIR(mb_type, i, LIST_0) {
+                note_mc_ref_qpel(
+                    in_flight_mask,
+                    max_clip_y,
+                    max_qpel,
+                    LIST_0,
+                    rf0[idx],
+                    yi,
+                    8,
+                    mv0[idx][1],
+                );
+            }
+            if IS_DIR(mb_type, i, LIST_1) {
+                note_mc_ref_qpel(
+                    in_flight_mask,
+                    max_clip_y,
+                    max_qpel,
+                    LIST_1,
+                    rf1[idx],
+                    yi,
+                    8,
+                    mv1[idx][1],
+                );
+            }
+        }
+    } else if IS_INTER_8x16(mb_type) {
+        for i in 0..2usize {
+            let idx = i << 1;
+            if IS_DIR(mb_type, i, LIST_0) {
+                note_mc_ref_qpel(
+                    in_flight_mask,
+                    max_clip_y,
+                    max_qpel,
+                    LIST_0,
+                    rf0[idx],
+                    y0,
+                    16,
+                    mv0[idx][1],
+                );
+            }
+            if IS_DIR(mb_type, i, LIST_1) {
+                note_mc_ref_qpel(
+                    in_flight_mask,
+                    max_clip_y,
+                    max_qpel,
+                    LIST_1,
+                    rf1[idx],
+                    y0,
+                    16,
+                    mv1[idx][1],
+                );
+            }
+        }
+    } else if IS_Inter_8x8(mb_type) {
+        let subs = *dq.grid.sub_mb_type.get(mb_xy);
+        for i in 0..4usize {
+            let sub = subs[i];
+            let y8 = y0 + ((i >> 1) << 3) as i32;
+            let idx8 = ((i >> 1) << 3) + ((i & 1) << 1);
+            let check_list =
+                |list: usize,
+                 rf: &[i8; 16],
+                 mv: &[[i16; 2]; 16],
+                 mq: &mut [[i32; MAX_DPB_COUNT]; LIST_A]| {
+                    let r = rf[idx8];
+                    let r_u = r as u8 as usize;
+                    if r_u >= MAX_DPB_COUNT || (in_flight_mask[list] & (1u32 << r_u)) == 0 {
+                        return;
+                    }
+                    if IS_SUB_8x8(sub) {
+                        note_mc_ref_qpel(
+                            in_flight_mask,
+                            max_clip_y,
+                            mq,
+                            list,
+                            r,
+                            y8,
+                            8,
+                            mv[idx8][1],
+                        );
+                    } else if IS_SUB_8x4(sub) {
+                        note_mc_ref_qpel(
+                            in_flight_mask,
+                            max_clip_y,
+                            mq,
+                            list,
+                            r,
+                            y8,
+                            4,
+                            mv[idx8][1],
+                        );
+                        note_mc_ref_qpel(
+                            in_flight_mask,
+                            max_clip_y,
+                            mq,
+                            list,
+                            r,
+                            y8 + 4,
+                            4,
+                            mv[idx8 + 4][1],
+                        );
+                    } else if IS_SUB_4x8(sub) {
+                        note_mc_ref_qpel(
+                            in_flight_mask,
+                            max_clip_y,
+                            mq,
+                            list,
+                            r,
+                            y8,
+                            8,
+                            mv[idx8][1],
+                        );
+                        note_mc_ref_qpel(
+                            in_flight_mask,
+                            max_clip_y,
+                            mq,
+                            list,
+                            r,
+                            y8,
+                            8,
+                            mv[idx8 + 1][1],
+                        );
+                    } else if IS_SUB_4x4(sub) {
+                        for j in 0..4usize {
+                            let j_idx = ((j >> 1) << 2) + (j & 1);
+                            let y4 = y8 + ((j >> 1) << 2) as i32;
+                            note_mc_ref_qpel(
+                                in_flight_mask,
+                                max_clip_y,
+                                mq,
+                                list,
+                                r,
+                                y4,
+                                4,
+                                mv[idx8 + j_idx][1],
+                            );
+                        }
+                    }
+                };
+            if IS_TYPE_L0(sub) && in_flight_mask[LIST_0] != 0 {
+                check_list(LIST_0, rf0, mv0, max_qpel);
+            }
+            if IS_TYPE_L1(sub) && in_flight_mask[LIST_1] != 0 {
+                check_list(LIST_1, rf1, mv1, max_qpel);
+            }
+        }
     }
 }
 
@@ -1119,79 +1545,24 @@ impl BiPredScratch {
     }
 }
 
-/// [`ref_for_current`] for a destination that is not the bracket's picture: the
-/// B-slice stack scratchpad ([`BiPredScratch`]), where the LIST_1 hypothesis lands.
-#[inline]
-fn ref_for_other<'s>(
-    pRefs: &SliceRefTable<'s>,
-    iRefIdx: i8,
-    listIdx: usize,
-    cur: &'s SPicture,
-) -> Result<&'s SPicture, i32> {
-    match pRefs.classify_mc(listIdx, iRefIdx) {
-        RefSlot::Empty => Err(ref_pic_lost()),
-        RefSlot::Other(pic) => Ok(pic),
-        RefSlot::Current if has_planes(cur) => Ok(cur),
-        RefSlot::Current => Err(ref_pic_lost()),
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn base_mc_same(
-    dst: &mut SPicture,
-    at: McDst,
-    sx_luma: isize,
-    sy_luma: isize,
-    sx_chroma: isize,
-    sy_chroma: isize,
-    mvx: i16,
-    mvy: i16,
-    bw: usize,
-    bh: usize,
-) {
-    let (bwc, bhc) = (bw >> 1, bh >> 1);
-    mc_luma_same(
-        &mut dst.plane_mut(0).cursor_mut(at.luma.0, at.luma.1),
-        sx_luma - at.luma.0,
-        sy_luma - at.luma.1,
-        mvx,
-        mvy,
-        bw,
-        bh,
-    );
-    for i in 1..3usize {
-        mc_chroma_same(
-            &mut dst.plane_mut(i).cursor_mut(at.chroma.0, at.chroma.1),
-            sx_chroma - at.chroma.0,
-            sy_chroma - at.chroma.1,
-            mvx,
-            mvy,
-            bwc,
-            bhc,
-        );
-    }
-}
-
 #[inline(always)]
 fn clip_mc_mv(
-    geom: (i32, i32),
-    iXOffset: i32,
-    iYOffset: i32,
+    geom: McGeom,
+    off: McOff,
     iMVs: [i16; 2],
 ) -> ((isize, isize), (isize, isize), (i16, i16)) {
     const PADDING_LENGTH: i32 = 32;
-    let mut iFullMVx = (iXOffset << 2) + iMVs[0] as i32;
-    let mut iFullMVy = (iYOffset << 2) + iMVs[1] as i32;
+    let mut iFullMVx = (off.x << 2) + iMVs[0] as i32;
+    let mut iFullMVy = (off.y << 2) + iMVs[1] as i32;
     iFullMVx = WELS_CLIP3(
         iFullMVx,
         (-PADDING_LENGTH + 2) * 4,
-        (geom.0 + PADDING_LENGTH - 19) * 4,
+        (geom.w + PADDING_LENGTH - 19) * 4,
     );
     iFullMVy = WELS_CLIP3(
         iFullMVy,
         (-PADDING_LENGTH + 2) * 4,
-        (geom.1 + PADDING_LENGTH - 19) * 4,
+        (geom.h + PADDING_LENGTH - 19) * 4,
     );
 
     // The luma source coordinate is the quarter-pel vector's integer part. Chroma is
@@ -1206,48 +1577,46 @@ fn clip_mc_mv(
     )
 }
 
-/// Motion-compensate one block from the reference into the destination.
-/// Matches `BaseMC` in `rec_mb.cpp` (single-thread path).
-///
-/// `geom` is `sMCRefMember`'s `(iPicWidth, iPicHeight)` — the MV clamp's bounds.
-#[inline(never)]
-fn BaseMC<const W: usize, const H: usize, const CW: usize, const CH: usize>(
-    geom: (i32, i32),
-    src: &McSrc<'_>,
-    dst: &mut SPicture,
+/// Cursor-based motion compensation core for disjoint reference and destination planes.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn mc_from_cursors<const W: usize, const H: usize, const CW: usize, const CH: usize>(
+    src_y: &PlaneCursor<'_>,
+    src_u: &PlaneCursor<'_>,
+    src_v: &PlaneCursor<'_>,
+    dst_planes: &mut [PlaneBandMut<'_>; 3],
     at: McDst,
-    iXOffset: i32,
-    iYOffset: i32,
-    iMVs: [i16; 2],
+    mvx: i16,
+    mvy: i16,
 ) {
-    let ((sx_luma, sy_luma), (sx_chroma, sy_chroma), (mvx, mvy)) =
-        clip_mc_mv(geom, iXOffset, iYOffset, iMVs);
-
-    match *src {
-        McSrc::Other(pic) => {
-            kernels::mc::mc_luma_const::<W, H, _>(
-                &pic.plane(0).cursor(sx_luma, sy_luma),
-                &mut dst.plane_mut(0).cursor_mut(at.luma.0, at.luma.1),
-                mvx,
-                mvy,
-            );
-            let (su, sv) = pic.chroma_cursors(sx_chroma, sy_chroma);
-            let (mut du, mut dv) = dst.chroma_cursors_mut(at.chroma.0, at.chroma.1);
-            kernels::mc::mc_chroma_uv::<CW, CH, _>(&su, &mut du, &sv, &mut dv, mvx, mvy);
-        }
-        // The source anchor is expressed *relative to* the destination's, because
-        // one plane has one stride and there is only one borrow to give.
-        McSrc::Dst => {
-            base_mc_same(
-                dst, at, sx_luma, sy_luma, sx_chroma, sy_chroma, mvx, mvy, W, H,
-            );
-        }
-    }
+    let (dlx, dly) = at.luma();
+    let (dcx, dcy) = at.chroma();
+    kernels::mc::mc_luma_const::<W, H, _>(src_y, &mut dst_planes[0].cursor_mut(dlx, dly), mvx, mvy);
+    let [_, du_band, dv_band] = dst_planes;
+    let (mut du, mut dv) = PlaneBandMut::cursor_mut_pair(du_band, dv_band, dcx, dcy);
+    kernels::mc::mc_chroma_uv::<CW, CH, _>(src_u, &mut du, src_v, &mut dv, mvx, mvy);
 }
 
-/// Slice-level bi-prediction weighting mode passed into [`BaseMcBiPred`].
+/// Batch-hoisted motion compensation reading directly from pre-waited [`YuvPlaneBands`].
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn base_mc_batch<const W: usize, const H: usize, const CW: usize, const CH: usize>(
+    geom: McGeom,
+    src_bands: &YuvPlaneBands<'_>,
+    dst_planes: &mut [PlaneBandMut<'_>; 3],
+    at: McDst,
+    off: McOff,
+    iMVs: [i16; 2],
+) {
+    let ((sx_luma, sy_luma), (sx_chroma, sy_chroma), (mvx, mvy)) = clip_mc_mv(geom, off, iMVs);
+    let (src_y, src_u, src_v) = src_bands.cursors(sx_luma, sy_luma, sx_chroma, sy_chroma);
+    mc_from_cursors::<W, H, CW, CH>(&src_y, &src_u, &src_v, dst_planes, at, mvx, mvy);
+}
+
+/// Slice-level bi-prediction weighting mode passed into [`base_mc_bipred_batch`].
 #[derive(Clone, Copy)]
 struct BiPredMode<'a> {
+    geom: McGeom,
     pwt: Option<&'a SPredWeightTable>,
     use_weighted: bool,
     idc_is_1: bool,
@@ -1271,114 +1640,81 @@ impl BiPredMode<'_> {
     }
 }
 
-/// Motion-compensate one LIST_1 block and blend it into `pDec` (which holds LIST_0).
-///
-/// For unweighted averaging (or implicit weights `(32, 32)` with denom 5), all luma and
-/// chroma positions average directly into `pDec` without touching `BiPredScratch`.
-/// Non-equal weighted bi-prediction writes LIST_1 into `scratch` and runs
-/// [`BiWeightPrediction`].
+/// Cursor-based unweighted/equal-weight bi-prediction blend into `dst_planes` (LIST_0).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn mc_bipred_avg_from_cursors<const W: usize, const H: usize, const CW: usize, const CH: usize>(
+    src_y: &PlaneCursor<'_>,
+    src_u: &PlaneCursor<'_>,
+    src_v: &PlaneCursor<'_>,
+    dst_planes: &mut [PlaneBandMut<'_>; 3],
+    at: McDst,
+    scratch: &mut BiPredScratch,
+    mvx: i16,
+    mvy: i16,
+) {
+    let (dlx, dly) = at.luma();
+    let (dcx, dcy) = at.chroma();
+    let mut dst_y = dst_planes[0].cursor_mut(dlx, dly);
+    if ((mvx | mvy) & 0x03) == 0 {
+        kernels::mc::pixel_avg_in_place::<W, H>(&mut dst_y, src_y);
+    } else {
+        kernels::mc::mc_luma_const::<W, H, _>(src_y, &mut scratch.cursor_y_mut(), mvx, mvy);
+        kernels::mc::pixel_avg_in_place::<W, H>(&mut dst_y, &scratch.cursor_y());
+    }
+    let [_, du_band, dv_band] = dst_planes;
+    let (mut du, mut dv) = PlaneBandMut::cursor_mut_pair(du_band, dv_band, dcx, dcy);
+    kernels::mc::mc_chroma_uv_avg::<CW, CH, _>(src_u, &mut du, src_v, &mut dv, mvx, mvy);
+}
+
+/// Batch-hoisted bi-prediction reading directly from pre-waited [`YuvPlaneBands`].
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn BaseMcBiPred<const W: usize, const H: usize, const CW: usize, const CH: usize>(
-    geom: (i32, i32),
-    pRefs: &SliceRefTable<'_>,
-    dst: &mut SPicture,
+fn base_mc_bipred_batch<const W: usize, const H: usize, const CW: usize, const CH: usize>(
+    src_bands: &YuvPlaneBands<'_>,
+    dst_planes: &mut [PlaneBandMut<'_>; 3],
     at: McDst,
     scratch: &mut BiPredScratch,
     mode: &BiPredMode<'_>,
-    r0: i8,
-    r1: i8,
-    iXOffset: i32,
-    iYOffset: i32,
-    iMVs: [i16; 2],
-) -> i32 {
-    if mode.is_equal_avg(r0, r1) {
-        let src = match ref_for_current(pRefs, r1, LIST_1) {
-            Ok(McSrc::Dst) if !has_planes(dst) => return ref_pic_lost(),
-            Ok(src) => src,
-            Err(ret) => return ret,
-        };
-        let ((sx_luma, sy_luma), (sx_chroma, sy_chroma), (mvx, mvy)) =
-            clip_mc_mv(geom, iXOffset, iYOffset, iMVs);
-        match src {
-            McSrc::Other(pic) => {
-                let mut dst_y = dst.plane_mut(0).cursor_mut(at.luma.0, at.luma.1);
-                if ((mvx | mvy) & 0x03) == 0 {
-                    kernels::mc::pixel_avg_in_place::<W, H>(
-                        &mut dst_y,
-                        &pic.plane(0).cursor(sx_luma, sy_luma),
-                    );
-                } else {
-                    kernels::mc::mc_luma_const::<W, H, _>(
-                        &pic.plane(0).cursor(sx_luma, sy_luma),
-                        &mut scratch.cursor_y_mut(),
-                        mvx,
-                        mvy,
-                    );
-                    kernels::mc::pixel_avg_in_place::<W, H>(&mut dst_y, &scratch.cursor_y());
-                }
-                let (su, sv) = pic.chroma_cursors(sx_chroma, sy_chroma);
-                let (mut du, mut dv) = dst.chroma_cursors_mut(at.chroma.0, at.chroma.1);
-                kernels::mc::mc_chroma_uv_avg::<CW, CH, _>(&su, &mut du, &sv, &mut dv, mvx, mvy);
-            }
-            McSrc::Dst => {
-                BaseMcToScratch::<W, H, CW, CH>(geom, &*dst, scratch, iXOffset, iYOffset, iMVs);
-                let [py, pu, pv] = dst.planes_mut();
-                avg_span::<W, H>(&mut py.cursor_mut(at.luma.0, at.luma.1), &scratch.cursor_y());
-                avg_span::<CW, CH>(
-                    &mut pu.cursor_mut(at.chroma.0, at.chroma.1),
-                    &scratch.cursor_u(),
-                );
-                avg_span::<CW, CH>(
-                    &mut pv.cursor_mut(at.chroma.0, at.chroma.1),
-                    &scratch.cursor_v(),
-                );
-            }
-        }
+    off: McOff,
+    refs_mv: BiPredRefsMv,
+) {
+    let ((sx_luma, sy_luma), (sx_chroma, sy_chroma), (mvx, mvy)) =
+        clip_mc_mv(mode.geom, off, refs_mv.mv);
+    let (src_y, src_u, src_v) = src_bands.cursors(sx_luma, sy_luma, sx_chroma, sy_chroma);
+    if mode.is_equal_avg(refs_mv.r0, refs_mv.r1) {
+        mc_bipred_avg_from_cursors::<W, H, CW, CH>(
+            &src_y, &src_u, &src_v, dst_planes, at, scratch, mvx, mvy,
+        );
     } else {
-        let pic = match ref_for_other(pRefs, r1, LIST_1, &*dst) {
-            Ok(pic) => pic,
-            Err(ret) => return ret,
-        };
-        BaseMcToScratch::<W, H, CW, CH>(geom, pic, scratch, iXOffset, iYOffset, iMVs);
-        BiWeightPrediction::<W, H, CW, CH>(
+        mc_to_scratch_from_cursors::<W, H, CW, CH>(&src_y, &src_u, &src_v, scratch, mvx, mvy);
+        bi_weight_prediction_bands::<W, H, CW, CH>(
             mode.pwt,
-            dst,
+            dst_planes,
             at,
             scratch,
-            r0 as i32,
-            r1 as i32,
+            refs_mv.r0 as i32,
+            refs_mv.r1 as i32,
             mode.idc_is_1,
         );
     }
-    ERR_NONE
 }
 
-/// Motion-compensate one LIST_1 block from `pic` into `(0, 0)` of `dst`.
-#[inline(never)]
-fn BaseMcToScratch<const W: usize, const H: usize, const CW: usize, const CH: usize>(
-    geom: (i32, i32),
-    pic: &SPicture,
+/// Cursor-based motion compensation of one block into `(0, 0)` of `dst`.
+#[inline(always)]
+fn mc_to_scratch_from_cursors<const W: usize, const H: usize, const CW: usize, const CH: usize>(
+    src_y: &PlaneCursor<'_>,
+    src_u: &PlaneCursor<'_>,
+    src_v: &PlaneCursor<'_>,
     dst: &mut BiPredScratch,
-    iXOffset: i32,
-    iYOffset: i32,
-    iMVs: [i16; 2],
+    mvx: i16,
+    mvy: i16,
 ) {
-    let ((sx_luma, sy_luma), (sx_chroma, sy_chroma), (mvx, mvy)) =
-        clip_mc_mv(geom, iXOffset, iYOffset, iMVs);
-
-    kernels::mc::mc_luma_const::<W, H, _>(
-        &pic.plane(0).cursor(sx_luma, sy_luma),
-        &mut dst.cursor_y_mut(),
-        mvx,
-        mvy,
-    );
-    let (su, sv) = pic.chroma_cursors(sx_chroma, sy_chroma);
+    kernels::mc::mc_luma_const::<W, H, _>(src_y, &mut dst.cursor_y_mut(), mvx, mvy);
     let (mut du, mut dv) = dst.cursors_uv_mut();
-    kernels::mc::mc_chroma_uv::<CW, CH, _>(&su, &mut du, &sv, &mut dv, mvx, mvy);
+    kernels::mc::mc_chroma_uv::<CW, CH, _>(src_u, &mut du, src_v, &mut dv, mvx, mvy);
 }
 
-use crate::safe::plane::{PlaneCursor, PlaneCursorMut};
 use crate::simd::kernels;
 
 #[inline(always)]
@@ -1398,9 +1734,9 @@ fn weight_span<const W: usize, const H: usize>(
 
 /// Matches `WeightPrediction` in `rec_mb.cpp`.
 #[inline(never)]
-fn WeightPrediction<const W: usize, const H: usize, const CW: usize, const CH: usize>(
+fn weight_prediction_bands<const W: usize, const H: usize, const CW: usize, const CH: usize>(
     pwt: Option<&SPredWeightTable>,
-    dst: &mut SPicture,
+    dst_planes: &mut [PlaneBandMut<'_>; 3],
     at: McDst,
     listIdx: usize,
     iRefIdx: i32,
@@ -1409,12 +1745,14 @@ fn WeightPrediction<const W: usize, const H: usize, const CW: usize, const CH: u
         return;
     };
     let ref_idx = iRefIdx as usize;
+    let (dlx, dly) = at.luma();
+    let (dcx, dcy) = at.chroma();
     // luma
     let iLog2denom = pwt.uiLumaLog2WeightDenom as i32;
     let iWoc = pwt.sPredList[listIdx].iLumaWeight[ref_idx];
     let iOoc = pwt.sPredList[listIdx].iLumaOffset[ref_idx];
     weight_span::<W, H>(
-        &mut dst.plane_mut(0).cursor_mut(at.luma.0, at.luma.1),
+        &mut dst_planes[0].cursor_mut(dlx, dly),
         iLog2denom,
         iWoc,
         iOoc,
@@ -1425,9 +1763,7 @@ fn WeightPrediction<const W: usize, const H: usize, const CW: usize, const CH: u
         let iWoc = pwt.sPredList[listIdx].iChromaWeight[ref_idx][plane];
         let iOoc = pwt.sPredList[listIdx].iChromaOffset[ref_idx][plane];
         weight_span::<CW, CH>(
-            &mut dst
-                .plane_mut(plane + 1)
-                .cursor_mut(at.chroma.0, at.chroma.1),
+            &mut dst_planes[plane + 1].cursor_mut(dcx, dcy),
             iLog2denom,
             iWoc,
             iOoc,
@@ -1449,12 +1785,12 @@ fn bi_weight_span<const W: usize, const H: usize>(
     kernels::mc::bi_weight_in_place::<W, H>(dst, src, iLog2denom, iWoc1, iWoc2, offset);
 }
 
-/// Matches `BiWeightPrediction` in `rec_mb.cpp`.
-#[inline(never)]
+/// Band-based weighted bi-prediction blending `tmp` (LIST_1) into `dst_planes` (LIST_0).
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn BiWeightPrediction<const W: usize, const H: usize, const CW: usize, const CH: usize>(
+fn bi_weight_prediction_bands<const W: usize, const H: usize, const CW: usize, const CH: usize>(
     pwt: Option<&SPredWeightTable>,
-    dst: &mut SPicture,
+    dst_planes: &mut [PlaneBandMut<'_>; 3],
     at: McDst,
     tmp: &BiPredScratch,
     iRefIdx1: i32,
@@ -1469,25 +1805,22 @@ fn BiWeightPrediction<const W: usize, const H: usize, const CW: usize, const CH:
 
     let luma_ld = pwt.uiLumaLog2WeightDenom as i32;
     let chroma_ld = pwt.uiChromaLog2WeightDenom as i32;
+    let (dlx, dly) = at.luma();
+    let (dcx, dcy) = at.chroma();
+    let [py, pu, pv] = dst_planes;
     if !bWeightedBipredIdcIs1 {
         // Implicit weighted bi-prediction (weighted_bipred_idc == 2): same weights across Y/U/V,
         // zero offsets. Check equal-weight (32, 32) once for all three planes.
         let w0 = pwt.iImplicitWeight[r1][r2];
         let w1 = 64 - w0;
-        let [py, pu, pv] = dst.planes_mut();
+        let (mut cu, mut cv) = PlaneBandMut::cursor_mut_pair(pu, pv, dcx, dcy);
         if w0 == 32 && luma_ld == 5 && chroma_ld == 5 {
-            avg_span::<W, H>(&mut py.cursor_mut(at.luma.0, at.luma.1), &tmp.cursor_y());
-            avg_span::<CW, CH>(
-                &mut pu.cursor_mut(at.chroma.0, at.chroma.1),
-                &tmp.cursor_u(),
-            );
-            avg_span::<CW, CH>(
-                &mut pv.cursor_mut(at.chroma.0, at.chroma.1),
-                &tmp.cursor_v(),
-            );
+            avg_span::<W, H>(&mut py.cursor_mut(dlx, dly), &tmp.cursor_y());
+            avg_span::<CW, CH>(&mut cu, &tmp.cursor_u());
+            avg_span::<CW, CH>(&mut cv, &tmp.cursor_v());
         } else {
             kernels::mc::bi_weight_in_place::<W, H>(
-                &mut py.cursor_mut(at.luma.0, at.luma.1),
+                &mut py.cursor_mut(dlx, dly),
                 &tmp.cursor_y(),
                 luma_ld,
                 w0,
@@ -1495,7 +1828,7 @@ fn BiWeightPrediction<const W: usize, const H: usize, const CW: usize, const CH:
                 0,
             );
             kernels::mc::bi_weight_in_place::<CW, CH>(
-                &mut pu.cursor_mut(at.chroma.0, at.chroma.1),
+                &mut cu,
                 &tmp.cursor_u(),
                 chroma_ld,
                 w0,
@@ -1503,7 +1836,7 @@ fn BiWeightPrediction<const W: usize, const H: usize, const CW: usize, const CH:
                 0,
             );
             kernels::mc::bi_weight_in_place::<CW, CH>(
-                &mut pv.cursor_mut(at.chroma.0, at.chroma.1),
+                &mut cv,
                 &tmp.cursor_v(),
                 chroma_ld,
                 w0,
@@ -1514,9 +1847,9 @@ fn BiWeightPrediction<const W: usize, const H: usize, const CW: usize, const CH:
         return;
     }
 
-    let [py, pu, pv] = dst.planes_mut();
+    let (mut cu, mut cv) = PlaneBandMut::cursor_mut_pair(pu, pv, dcx, dcy);
     bi_weight_span::<W, H>(
-        &mut py.cursor_mut(at.luma.0, at.luma.1),
+        &mut py.cursor_mut(dlx, dly),
         &tmp.cursor_y(),
         luma_ld,
         pwt.sPredList[LIST_0].iLumaWeight[r1],
@@ -1525,7 +1858,7 @@ fn BiWeightPrediction<const W: usize, const H: usize, const CW: usize, const CH:
         pwt.sPredList[LIST_1].iLumaOffset[r2],
     );
     bi_weight_span::<CW, CH>(
-        &mut pu.cursor_mut(at.chroma.0, at.chroma.1),
+        &mut cu,
         &tmp.cursor_u(),
         chroma_ld,
         pwt.sPredList[LIST_0].iChromaWeight[r1][0],
@@ -1534,7 +1867,7 @@ fn BiWeightPrediction<const W: usize, const H: usize, const CW: usize, const CH:
         pwt.sPredList[LIST_1].iChromaOffset[r2][0],
     );
     bi_weight_span::<CW, CH>(
-        &mut pv.cursor_mut(at.chroma.0, at.chroma.1),
+        &mut cv,
         &tmp.cursor_v(),
         chroma_ld,
         pwt.sPredList[LIST_0].iChromaWeight[r1][1],
@@ -1544,15 +1877,13 @@ fn BiWeightPrediction<const W: usize, const H: usize, const CW: usize, const CH:
     );
 }
 
-
-
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn inter_p_sub8x8_small(
-    geom: (i32, i32),
-    src: &McSrc<'_>,
-    pDec: &mut SPicture,
+    geom: McGeom,
+    src: &YuvPlaneBands<'_>,
+    dst_planes: &mut [PlaneBandMut<'_>; 3],
     blk8: McDst,
     iXOffset: i32,
     iYOffset: i32,
@@ -1566,11 +1897,18 @@ fn inter_p_sub8x8_small(
     macro_rules! mc_resolved {
         ($at:expr, $x:expr, $y:expr, $w:expr, $h:expr, $mvs:expr) => {{
             let at = $at;
-            BaseMC::<$w, $h, { $w >> 1 }, { $h >> 1 }>(geom, src, pDec, at, $x, $y, $mvs);
+            base_mc_batch::<$w, $h, { $w >> 1 }, { $h >> 1 }>(
+                geom,
+                src,
+                dst_planes,
+                at,
+                McOff { x: $x, y: $y },
+                $mvs,
+            );
             if bWeight {
-                WeightPrediction::<$w, $h, { $w >> 1 }, { $h >> 1 }>(
+                weight_prediction_bands::<$w, $h, { $w >> 1 }, { $h >> 1 }>(
                     pwt,
-                    pDec,
+                    dst_planes,
                     at,
                     LIST_0,
                     iRefIndex as i32,
@@ -1623,13 +1961,14 @@ fn inter_p_sub8x8_small(
 /// Inter (motion-compensated) prediction of one P-slice macroblock.
 /// Matches `GetInterPred` in `rec_mb.cpp`.
 #[inline(never)]
-pub fn GetInterPred(
-    pRefs: &SliceRefTable<'_>,
-    pDec: &mut SPicture,
+fn GetInterPred(
+    batch_refs: &BatchRefPlanes<'_>,
+    dst_planes: &mut [PlaneBandMut<'_>; 3],
+    meta: &MbMetaRef<'_>,
     pCurDqLayer: &mut DqLayerState,
-) -> i32 {
+) -> Result<(), McError> {
     let iMBXY = pCurDqLayer.iMbXyIndex as usize;
-    let iMBType = *pDec.pMbType.get(iMBXY);
+    let iMBType = meta.mb_type[iMBXY];
 
     let iMBOffsetX = pCurDqLayer.iMbX << 4;
     let iMBOffsetY = pCurDqLayer.iMbY << 4;
@@ -1639,23 +1978,30 @@ pub fn GetInterPred(
         .sSliceInLayer
         .sSliceHeaderExt
         .sSliceHeader;
-    let geom = (sh.iMbWidth << 4, sh.iMbHeight << 4);
+    let geom = McGeom {
+        w: sh.iMbWidth << 4,
+        h: sh.iMbHeight << 4,
+    };
     let pwt = pCurDqLayer.sPredWeightTable.as_ref();
     let bWeight = pCurDqLayer.bUseWeightPredictionFlag;
     let mb = McDst::mb(pCurDqLayer.iMbX, pCurDqLayer.iMbY);
 
     macro_rules! mc {
         ($at:expr, $iref:expr, $x:expr, $y:expr, $w:expr, $h:expr, $mvs:expr) => {{
-            let src = match ref_for_current(pRefs, $iref, LIST_0) {
-                Ok(src) => src,
-                Err(ret) => return ret,
-            };
+            let src = resolve_batch_ref(batch_refs, LIST_0, $iref)?;
             let at = $at;
-            BaseMC::<$w, $h, { $w >> 1 }, { $h >> 1 }>(geom, &src, pDec, at, $x, $y, $mvs);
+            base_mc_batch::<$w, $h, { $w >> 1 }, { $h >> 1 }>(
+                geom,
+                src,
+                dst_planes,
+                at,
+                McOff { x: $x, y: $y },
+                $mvs,
+            );
             if bWeight {
-                WeightPrediction::<$w, $h, { $w >> 1 }, { $h >> 1 }>(
+                weight_prediction_bands::<$w, $h, { $w >> 1 }, { $h >> 1 }>(
                     pwt,
-                    pDec,
+                    dst_planes,
                     at,
                     LIST_0,
                     $iref as i32,
@@ -1666,47 +2012,29 @@ pub fn GetInterPred(
 
     match iMBType {
         MB_TYPE_SKIP | MB_TYPE_16x16 => {
-            let mv0 = pDec.pMv[0].get(iMBXY)[0];
-            let ref0 = pDec.pRefIndex[0].get(iMBXY)[0];
+            let mv0 = meta.mv[0][iMBXY][0];
+            let ref0 = meta.ref_index[0][iMBXY][0];
             mc!(mb, ref0, iMBOffsetX, iMBOffsetY, 16, 16, mv0);
         }
         MB_TYPE_16x8 => {
-            let mvs = pDec.pMv[0].get(iMBXY);
-            let refs = pDec.pRefIndex[0].get(iMBXY);
+            let mvs = &meta.mv[0][iMBXY];
+            let refs = &meta.ref_index[0][iMBXY];
             let (mv0, mv1) = (mvs[0], mvs[8]);
             let (ref0, ref1) = (refs[0], refs[8]);
             mc!(mb, ref0, iMBOffsetX, iMBOffsetY, 16, 8, mv0);
-            mc!(
-                mb.blk(0, 8),
-                ref1,
-                iMBOffsetX,
-                iMBOffsetY + 8,
-                16,
-                8,
-                mv1
-            );
+            mc!(mb.blk(0, 8), ref1, iMBOffsetX, iMBOffsetY + 8, 16, 8, mv1);
         }
         MB_TYPE_8x16 => {
-            let mvs = pDec.pMv[0].get(iMBXY);
-            let refs = pDec.pRefIndex[0].get(iMBXY);
+            let mvs = &meta.mv[0][iMBXY];
+            let refs = &meta.ref_index[0][iMBXY];
             let (mv0, mv1) = (mvs[0], mvs[2]);
             let (ref0, ref1) = (refs[0], refs[2]);
             mc!(mb, ref0, iMBOffsetX, iMBOffsetY, 8, 16, mv0);
-            mc!(
-                mb.blk(8, 0),
-                ref1,
-                iMBOffsetX + 8,
-                iMBOffsetY,
-                8,
-                16,
-                mv1
-            );
+            mc!(mb.blk(8, 0), ref1, iMBOffsetX + 8, iMBOffsetY, 8, 16, mv1);
         }
         MB_TYPE_8x8 | MB_TYPE_8x8_REF0 => {
-            // Copied only in the 8x8 arm: the same picture is written below.
-            let mv_mb = *pDec.pMv[0].get(iMBXY);
-            let ref_mb = *pDec.pRefIndex[0].get(iMBXY);
-            // One window borrow at the loop head.
+            let mv_mb = &meta.mv[0][iMBXY];
+            let ref_mb = &meta.ref_index[0][iMBXY];
             let pSubMbType = *pCurDqLayer.grid.sub_mb_type.get(iMBXY);
             for i in 0..4usize {
                 let iSubMBType = pSubMbType[i];
@@ -1725,39 +2053,25 @@ pub fn GetInterPred(
                     iSubMBType,
                     SUB_MB_TYPE_8x4 | SUB_MB_TYPE_4x8 | SUB_MB_TYPE_4x4
                 ) {
-                    let src = match ref_for_current(pRefs, iRefIndex, LIST_0) {
-                        Ok(src) => src,
-                        Err(ret) => return ret,
-                    };
+                    let src = resolve_batch_ref(batch_refs, LIST_0, iRefIndex)?;
                     inter_p_sub8x8_small(
-                        geom,
-                        &src,
-                        pDec,
-                        blk8,
-                        iXOffset,
-                        iYOffset,
-                        iSubMBType,
-                        &mv_mb,
-                        iIIdx,
-                        bWeight,
-                        pwt,
-                        iRefIndex,
+                        geom, src, dst_planes, blk8, iXOffset, iYOffset, iSubMBType, mv_mb, iIIdx,
+                        bWeight, pwt, iRefIndex,
                     );
                 }
             }
         }
         _ => {}
     }
-    ERR_NONE
+    Ok(())
 }
 
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn inter_b_sub8x8_small(
-    geom: (i32, i32),
-    pRefs: &SliceRefTable<'_>,
-    pDec: &mut SPicture,
+    batch_refs: &BatchRefPlanes<'_>,
+    dst_planes: &mut [PlaneBandMut<'_>; 3],
     scratch: &mut BiPredScratch,
     bi_mode: &BiPredMode<'_>,
     pwt: Option<&SPredWeightTable>,
@@ -1766,30 +2080,46 @@ fn inter_b_sub8x8_small(
     iXOffset: i32,
     iYOffset: i32,
     iSubMBType: u32,
-    mv: &[[[i16; 2]; 16]; 2],
-    rf: &[[i8; 16]; 2],
+    mv: [&[[i16; 2]; 16]; 2],
+    rf: [&[i8; 16]; 2],
     iIIdx: usize,
-) -> i32 {
+) -> Result<(), McError> {
+    let geom = bi_mode.geom;
     macro_rules! mc1_blend {
         ($at:expr, $r0:expr, $r1:expr, $x:expr, $y:expr, $w:expr, $h:expr, $mvs:expr) => {{
-            let ret = BaseMcBiPred::<$w, $h, { $w >> 1 }, { $h >> 1 }>(
-                geom, pRefs, pDec, $at, scratch, bi_mode, $r0, $r1, $x, $y, $mvs,
+            let src1 = resolve_batch_ref(batch_refs, LIST_1, $r1)?;
+            base_mc_bipred_batch::<$w, $h, { $w >> 1 }, { $h >> 1 }>(
+                src1,
+                dst_planes,
+                $at,
+                scratch,
+                bi_mode,
+                McOff { x: $x, y: $y },
+                BiPredRefsMv {
+                    mv: $mvs,
+                    r0: $r0,
+                    r1: $r1,
+                },
             );
-            if ret != ERR_NONE {
-                return ret;
-            }
         }};
     }
 
     if IS_TYPE_L0(iSubMBType) && IS_TYPE_L1(iSubMBType) {
         let iRefIndex0 = rf[LIST_0][iIIdx];
         let iRefIndex1 = rf[LIST_1][iIIdx];
-        let src0 = match ref_for_current(pRefs, iRefIndex0, LIST_0) {
-            Ok(src) => src,
-            Err(ret) => return ret,
-        };
+        let src0 = resolve_batch_ref(batch_refs, LIST_0, iRefIndex0)?;
         if IS_SUB_8x4(iSubMBType) {
-            BaseMC::<8, 4, 4, 2>(geom, &src0, pDec, blk8, iXOffset, iYOffset, mv[LIST_0][iIIdx]);
+            base_mc_batch::<8, 4, 4, 2>(
+                geom,
+                src0,
+                dst_planes,
+                blk8,
+                McOff {
+                    x: iXOffset,
+                    y: iYOffset,
+                },
+                mv[LIST_0][iIIdx],
+            );
             mc1_blend!(
                 blk8,
                 iRefIndex0,
@@ -1801,13 +2131,15 @@ fn inter_b_sub8x8_small(
                 mv[LIST_1][iIIdx]
             );
             let lower = blk8.blk(0, 4);
-            BaseMC::<8, 4, 4, 2>(
+            base_mc_batch::<8, 4, 4, 2>(
                 geom,
-                &src0,
-                pDec,
+                src0,
+                dst_planes,
                 lower,
-                iXOffset,
-                iYOffset + 4,
+                McOff {
+                    x: iXOffset,
+                    y: iYOffset + 4,
+                },
                 mv[LIST_0][iIIdx + 4],
             );
             mc1_blend!(
@@ -1821,7 +2153,17 @@ fn inter_b_sub8x8_small(
                 mv[LIST_1][iIIdx + 4]
             );
         } else if IS_SUB_4x8(iSubMBType) {
-            BaseMC::<4, 8, 2, 4>(geom, &src0, pDec, blk8, iXOffset, iYOffset, mv[LIST_0][iIIdx]);
+            base_mc_batch::<4, 8, 2, 4>(
+                geom,
+                src0,
+                dst_planes,
+                blk8,
+                McOff {
+                    x: iXOffset,
+                    y: iYOffset,
+                },
+                mv[LIST_0][iIIdx],
+            );
             mc1_blend!(
                 blk8,
                 iRefIndex0,
@@ -1833,13 +2175,15 @@ fn inter_b_sub8x8_small(
                 mv[LIST_1][iIIdx]
             );
             let right = blk8.blk(4, 0);
-            BaseMC::<4, 8, 2, 4>(
+            base_mc_batch::<4, 8, 2, 4>(
                 geom,
-                &src0,
-                pDec,
+                src0,
+                dst_planes,
                 right,
-                iXOffset + 4,
-                iYOffset,
+                McOff {
+                    x: iXOffset + 4,
+                    y: iYOffset,
+                },
                 mv[LIST_0][iIIdx + 1],
             );
             mc1_blend!(
@@ -1858,13 +2202,15 @@ fn inter_b_sub8x8_small(
                 let iBlk4X = ((j & 1) << 2) as i32;
                 let iBlk4Y = ((j >> 1) << 2) as i32;
                 let at = blk8.blk(iBlk4X as isize, iBlk4Y as isize);
-                BaseMC::<4, 4, 2, 2>(
+                base_mc_batch::<4, 4, 2, 2>(
                     geom,
-                    &src0,
-                    pDec,
+                    src0,
+                    dst_planes,
                     at,
-                    iXOffset + iBlk4X,
-                    iYOffset + iBlk4Y,
+                    McOff {
+                        x: iXOffset + iBlk4X,
+                        y: iYOffset + iBlk4Y,
+                    },
                     mv[LIST_0][iIIdx + iJIdx],
                 );
                 mc1_blend!(
@@ -1886,45 +2232,90 @@ fn inter_b_sub8x8_small(
             LIST_1
         };
         let iRefIndex = rf[listIdx][iIIdx];
-        let src = match ref_for_current(pRefs, iRefIndex, listIdx) {
-            Ok(src) => src,
-            Err(ret) => return ret,
-        };
+        let src = resolve_batch_ref(batch_refs, listIdx, iRefIndex)?;
         if IS_SUB_8x4(iSubMBType) {
-            BaseMC::<8, 4, 4, 2>(geom, &src, pDec, blk8, iXOffset, iYOffset, mv[listIdx][iIIdx]);
+            base_mc_batch::<8, 4, 4, 2>(
+                geom,
+                src,
+                dst_planes,
+                blk8,
+                McOff {
+                    x: iXOffset,
+                    y: iYOffset,
+                },
+                mv[listIdx][iIIdx],
+            );
             if bWeightedBipredIdcIs1 {
-                WeightPrediction::<8, 4, 4, 2>(pwt, pDec, blk8, listIdx, iRefIndex as i32);
+                weight_prediction_bands::<8, 4, 4, 2>(
+                    pwt,
+                    dst_planes,
+                    blk8,
+                    listIdx,
+                    iRefIndex as i32,
+                );
             }
             let lower = blk8.blk(0, 4);
-            BaseMC::<8, 4, 4, 2>(
+            base_mc_batch::<8, 4, 4, 2>(
                 geom,
-                &src,
-                pDec,
+                src,
+                dst_planes,
                 lower,
-                iXOffset,
-                iYOffset + 4,
+                McOff {
+                    x: iXOffset,
+                    y: iYOffset + 4,
+                },
                 mv[listIdx][iIIdx + 4],
             );
             if bWeightedBipredIdcIs1 {
-                WeightPrediction::<8, 4, 4, 2>(pwt, pDec, lower, listIdx, iRefIndex as i32);
+                weight_prediction_bands::<8, 4, 4, 2>(
+                    pwt,
+                    dst_planes,
+                    lower,
+                    listIdx,
+                    iRefIndex as i32,
+                );
             }
         } else if IS_SUB_4x8(iSubMBType) {
-            BaseMC::<4, 8, 2, 4>(geom, &src, pDec, blk8, iXOffset, iYOffset, mv[listIdx][iIIdx]);
+            base_mc_batch::<4, 8, 2, 4>(
+                geom,
+                src,
+                dst_planes,
+                blk8,
+                McOff {
+                    x: iXOffset,
+                    y: iYOffset,
+                },
+                mv[listIdx][iIIdx],
+            );
             if bWeightedBipredIdcIs1 {
-                WeightPrediction::<4, 8, 2, 4>(pwt, pDec, blk8, listIdx, iRefIndex as i32);
+                weight_prediction_bands::<4, 8, 2, 4>(
+                    pwt,
+                    dst_planes,
+                    blk8,
+                    listIdx,
+                    iRefIndex as i32,
+                );
             }
             let right = blk8.blk(4, 0);
-            BaseMC::<4, 8, 2, 4>(
+            base_mc_batch::<4, 8, 2, 4>(
                 geom,
-                &src,
-                pDec,
+                src,
+                dst_planes,
                 right,
-                iXOffset + 4,
-                iYOffset,
+                McOff {
+                    x: iXOffset + 4,
+                    y: iYOffset,
+                },
                 mv[listIdx][iIIdx + 1],
             );
             if bWeightedBipredIdcIs1 {
-                WeightPrediction::<4, 8, 2, 4>(pwt, pDec, right, listIdx, iRefIndex as i32);
+                weight_prediction_bands::<4, 8, 2, 4>(
+                    pwt,
+                    dst_planes,
+                    right,
+                    listIdx,
+                    iRefIndex as i32,
+                );
             }
         } else if IS_SUB_4x4(iSubMBType) {
             for j in 0..4usize {
@@ -1932,36 +2323,44 @@ fn inter_b_sub8x8_small(
                 let iBlk4X = ((j & 1) << 2) as i32;
                 let iBlk4Y = ((j >> 1) << 2) as i32;
                 let at = blk8.blk(iBlk4X as isize, iBlk4Y as isize);
-                BaseMC::<4, 4, 2, 2>(
+                base_mc_batch::<4, 4, 2, 2>(
                     geom,
-                    &src,
-                    pDec,
+                    src,
+                    dst_planes,
                     at,
-                    iXOffset + iBlk4X,
-                    iYOffset + iBlk4Y,
+                    McOff {
+                        x: iXOffset + iBlk4X,
+                        y: iYOffset + iBlk4Y,
+                    },
                     mv[listIdx][iIIdx + iJIdx],
                 );
                 if bWeightedBipredIdcIs1 {
-                    WeightPrediction::<4, 4, 2, 2>(pwt, pDec, at, listIdx, iRefIndex as i32);
+                    weight_prediction_bands::<4, 4, 2, 2>(
+                        pwt,
+                        dst_planes,
+                        at,
+                        listIdx,
+                        iRefIndex as i32,
+                    );
                 }
             }
         }
     }
-    ERR_NONE
+    Ok(())
 }
 
 /// Inter (motion-compensated) prediction of one B-slice macroblock.
 /// Matches `GetInterBPred` in `rec_mb.cpp`.
 #[inline(never)]
-pub fn GetInterBPred(
-    pRefs: &SliceRefTable<'_>,
-    pDec: &mut SPicture,
+fn GetInterBPred(
+    batch_refs: &BatchRefPlanes<'_>,
+    dst_planes: &mut [PlaneBandMut<'_>; 3],
+    meta: &MbMetaRef<'_>,
     pCurDqLayer: &mut DqLayerState,
     bWeightedBipredIdcIs1: bool,
-) -> i32 {
+) -> Result<(), McError> {
     let iMBXY = pCurDqLayer.iMbXyIndex as usize;
-
-    let iMBType = *pDec.pMbType.get(iMBXY);
+    let iMBType = meta.mb_type[iMBXY];
 
     let iMBOffsetX = pCurDqLayer.iMbX << 4;
     let iMBOffsetY = pCurDqLayer.iMbY << 4;
@@ -1971,9 +2370,13 @@ pub fn GetInterBPred(
         .sSliceInLayer
         .sSliceHeaderExt
         .sSliceHeader;
-    let geom = (sh.iMbWidth << 4, sh.iMbHeight << 4);
+    let geom = McGeom {
+        w: sh.iMbWidth << 4,
+        h: sh.iMbHeight << 4,
+    };
     let pwt = pCurDqLayer.sPredWeightTable.as_ref();
     let bi_mode = BiPredMode {
+        geom,
         pwt,
         use_weighted: pCurDqLayer.bUseWeightedBiPredIdc,
         idc_is_1: bWeightedBipredIdcIs1,
@@ -1981,34 +2384,69 @@ pub fn GetInterBPred(
     let mb = McDst::mb(pCurDqLayer.iMbX, pCurDqLayer.iMbY);
     let scratch = &mut pCurDqLayer.bi_pred_scratch;
 
-    /// LIST_0's hypothesis, into `pDec`.
+    /// LIST_0's hypothesis, into `dst_planes`.
     macro_rules! mc0 {
         ($at:expr, $list:expr, $iref:expr, $x:expr, $y:expr, $w:expr, $h:expr, $mvs:expr) => {{
-            let src = match ref_for_current(pRefs, $iref, $list) {
-                Ok(src) => src,
-                Err(ret) => return ret,
-            };
-            BaseMC::<$w, $h, { $w >> 1 }, { $h >> 1 }>(geom, &src, pDec, $at, $x, $y, $mvs);
+            let src = resolve_batch_ref(batch_refs, $list, $iref)?;
+            base_mc_batch::<$w, $h, { $w >> 1 }, { $h >> 1 }>(
+                geom,
+                src,
+                dst_planes,
+                $at,
+                McOff { x: $x, y: $y },
+                $mvs,
+            );
         }};
     }
-    /// LIST_1's hypothesis + blend into `pDec` for a bi-predicted partition.
+    /// LIST_0's hypothesis followed by explicit weighting, holding a single tail borrow.
+    macro_rules! mc0_weighted {
+        ($at:expr, $list:expr, $iref:expr, $x:expr, $y:expr, $w:expr, $h:expr, $mvs:expr) => {{
+            let src = resolve_batch_ref(batch_refs, $list, $iref)?;
+            base_mc_batch::<$w, $h, { $w >> 1 }, { $h >> 1 }>(
+                geom,
+                src,
+                dst_planes,
+                $at,
+                McOff { x: $x, y: $y },
+                $mvs,
+            );
+            if bWeightedBipredIdcIs1 {
+                weight_prediction_bands::<$w, $h, { $w >> 1 }, { $h >> 1 }>(
+                    pwt,
+                    dst_planes,
+                    $at,
+                    $list,
+                    $iref as i32,
+                );
+            }
+        }};
+    }
+    /// LIST_1's hypothesis + blend into `dst_planes` for a bi-predicted partition.
     macro_rules! mc1_blend {
         ($at:expr, $r0:expr, $r1:expr, $x:expr, $y:expr, $w:expr, $h:expr, $mvs:expr) => {{
-            let ret = BaseMcBiPred::<$w, $h, { $w >> 1 }, { $h >> 1 }>(
-                geom, pRefs, pDec, $at, scratch, &bi_mode, $r0, $r1, $x, $y, $mvs,
+            let src1 = resolve_batch_ref(batch_refs, LIST_1, $r1)?;
+            base_mc_bipred_batch::<$w, $h, { $w >> 1 }, { $h >> 1 }>(
+                src1,
+                dst_planes,
+                $at,
+                scratch,
+                &bi_mode,
+                McOff { x: $x, y: $y },
+                BiPredRefsMv {
+                    mv: $mvs,
+                    r0: $r0,
+                    r1: $r1,
+                },
             );
-            if ret != ERR_NONE {
-                return ret;
-            }
         }};
     }
 
     if IS_INTER_16x16(iMBType) {
         if IS_TYPE_L0(iMBType) && IS_TYPE_L1(iMBType) {
-            let mv0 = pDec.pMv[LIST_0].get(iMBXY)[0];
-            let iRefIndex0 = pDec.pRefIndex[LIST_0].get(iMBXY)[0];
-            let mv1 = pDec.pMv[LIST_1].get(iMBXY)[0];
-            let iRefIndex1 = pDec.pRefIndex[LIST_1].get(iMBXY)[0];
+            let mv0 = meta.mv[LIST_0][iMBXY][0];
+            let iRefIndex0 = meta.ref_index[LIST_0][iMBXY][0];
+            let mv1 = meta.mv[LIST_1][iMBXY][0];
+            let iRefIndex1 = meta.ref_index[LIST_1][iMBXY][0];
             mc0!(mb, LIST_0, iRefIndex0, iMBOffsetX, iMBOffsetY, 16, 16, mv0);
             mc1_blend!(
                 mb, iRefIndex0, iRefIndex1, iMBOffsetX, iMBOffsetY, 16, 16, mv1
@@ -2019,23 +2457,20 @@ pub fn GetInterBPred(
             } else {
                 LIST_1
             };
-            let mv0 = pDec.pMv[listIdx].get(iMBXY)[0];
-            let iRefIndex = pDec.pRefIndex[listIdx].get(iMBXY)[0];
-            mc0!(mb, listIdx, iRefIndex, iMBOffsetX, iMBOffsetY, 16, 16, mv0);
-            if bWeightedBipredIdcIs1 {
-                WeightPrediction::<16, 16, 8, 8>(pwt, pDec, mb, listIdx, iRefIndex as i32);
-            }
+            let mv0 = meta.mv[listIdx][iMBXY][0];
+            let iRefIndex = meta.ref_index[listIdx][iMBXY][0];
+            mc0_weighted!(mb, listIdx, iRefIndex, iMBOffsetX, iMBOffsetY, 16, 16, mv0);
         }
     } else if IS_INTER_16x8(iMBType) {
-        let mv0 = [pDec.pMv[LIST_0].get(iMBXY)[0], pDec.pMv[LIST_0].get(iMBXY)[8]];
-        let mv1 = [pDec.pMv[LIST_1].get(iMBXY)[0], pDec.pMv[LIST_1].get(iMBXY)[8]];
+        let mv0 = [meta.mv[LIST_0][iMBXY][0], meta.mv[LIST_0][iMBXY][8]];
+        let mv1 = [meta.mv[LIST_1][iMBXY][0], meta.mv[LIST_1][iMBXY][8]];
         let rf0 = [
-            pDec.pRefIndex[LIST_0].get(iMBXY)[0],
-            pDec.pRefIndex[LIST_0].get(iMBXY)[8],
+            meta.ref_index[LIST_0][iMBXY][0],
+            meta.ref_index[LIST_0][iMBXY][8],
         ];
         let rf1 = [
-            pDec.pRefIndex[LIST_1].get(iMBXY)[0],
-            pDec.pRefIndex[LIST_1].get(iMBXY)[8],
+            meta.ref_index[LIST_1][iMBXY][0],
+            meta.ref_index[LIST_1][iMBXY][8],
         ];
         for i in 0..2usize {
             let at = mb.blk(0, (i as isize) << 3);
@@ -2050,27 +2485,21 @@ pub fn GetInterBPred(
                     at, iRefIndex0, iRefIndex1, iMBOffsetX, iYOffset, 16, 8, mv1[i]
                 );
             } else if bL0 {
-                mc0!(at, LIST_0, iRefIndex0, iMBOffsetX, iYOffset, 16, 8, mv0[i]);
-                if bWeightedBipredIdcIs1 {
-                    WeightPrediction::<16, 8, 8, 4>(pwt, pDec, at, LIST_0, iRefIndex0 as i32);
-                }
+                mc0_weighted!(at, LIST_0, iRefIndex0, iMBOffsetX, iYOffset, 16, 8, mv0[i]);
             } else if bL1 {
-                mc0!(at, LIST_1, iRefIndex1, iMBOffsetX, iYOffset, 16, 8, mv1[i]);
-                if bWeightedBipredIdcIs1 {
-                    WeightPrediction::<16, 8, 8, 4>(pwt, pDec, at, LIST_1, iRefIndex1 as i32);
-                }
+                mc0_weighted!(at, LIST_1, iRefIndex1, iMBOffsetX, iYOffset, 16, 8, mv1[i]);
             }
         }
     } else if IS_INTER_8x16(iMBType) {
-        let mv0 = [pDec.pMv[LIST_0].get(iMBXY)[0], pDec.pMv[LIST_0].get(iMBXY)[2]];
-        let mv1 = [pDec.pMv[LIST_1].get(iMBXY)[0], pDec.pMv[LIST_1].get(iMBXY)[2]];
+        let mv0 = [meta.mv[LIST_0][iMBXY][0], meta.mv[LIST_0][iMBXY][2]];
+        let mv1 = [meta.mv[LIST_1][iMBXY][0], meta.mv[LIST_1][iMBXY][2]];
         let rf0 = [
-            pDec.pRefIndex[LIST_0].get(iMBXY)[0],
-            pDec.pRefIndex[LIST_0].get(iMBXY)[2],
+            meta.ref_index[LIST_0][iMBXY][0],
+            meta.ref_index[LIST_0][iMBXY][2],
         ];
         let rf1 = [
-            pDec.pRefIndex[LIST_1].get(iMBXY)[0],
-            pDec.pRefIndex[LIST_1].get(iMBXY)[2],
+            meta.ref_index[LIST_1][iMBXY][0],
+            meta.ref_index[LIST_1][iMBXY][2],
         ];
         for i in 0..2usize {
             let at = mb.blk((i as isize) << 3, 0);
@@ -2085,22 +2514,16 @@ pub fn GetInterBPred(
                     at, iRefIndex0, iRefIndex1, iXOffset, iMBOffsetY, 8, 16, mv1[i]
                 );
             } else if bL0 {
-                mc0!(at, LIST_0, iRefIndex0, iXOffset, iMBOffsetY, 8, 16, mv0[i]);
-                if bWeightedBipredIdcIs1 {
-                    WeightPrediction::<8, 16, 4, 8>(pwt, pDec, at, LIST_0, iRefIndex0 as i32);
-                }
+                mc0_weighted!(at, LIST_0, iRefIndex0, iXOffset, iMBOffsetY, 8, 16, mv0[i]);
             } else if bL1 {
-                mc0!(at, LIST_1, iRefIndex1, iXOffset, iMBOffsetY, 8, 16, mv1[i]);
-                if bWeightedBipredIdcIs1 {
-                    WeightPrediction::<8, 16, 4, 8>(pwt, pDec, at, LIST_1, iRefIndex1 as i32);
-                }
+                mc0_weighted!(at, LIST_1, iRefIndex1, iXOffset, iMBOffsetY, 8, 16, mv1[i]);
             }
         }
     } else if IS_Inter_8x8(iMBType) {
-        let mv = [*pDec.pMv[LIST_0].get(iMBXY), *pDec.pMv[LIST_1].get(iMBXY)];
+        let mv = [&meta.mv[LIST_0][iMBXY], &meta.mv[LIST_1][iMBXY]];
         let rf = [
-            *pDec.pRefIndex[LIST_0].get(iMBXY),
-            *pDec.pRefIndex[LIST_1].get(iMBXY),
+            &meta.ref_index[LIST_0][iMBXY],
+            &meta.ref_index[LIST_1][iMBXY],
         ];
         let pSubMbType = *pCurDqLayer.grid.sub_mb_type.get(iMBXY);
         for i in 0..4usize {
@@ -2144,7 +2567,7 @@ pub fn GetInterBPred(
                         LIST_1
                     };
                     let iRefIndex = rf[listIdx][iIIdx];
-                    mc0!(
+                    mc0_weighted!(
                         blk8,
                         listIdx,
                         iRefIndex,
@@ -2154,15 +2577,11 @@ pub fn GetInterBPred(
                         8,
                         mv[listIdx][iIIdx]
                     );
-                    if bWeightedBipredIdcIs1 {
-                        WeightPrediction::<8, 8, 4, 4>(pwt, pDec, blk8, listIdx, iRefIndex as i32);
-                    }
                 }
             } else if IS_SUB_8x4(iSubMBType) || IS_SUB_4x8(iSubMBType) || IS_SUB_4x4(iSubMBType) {
-                let ret = inter_b_sub8x8_small(
-                    geom,
-                    pRefs,
-                    pDec,
+                inter_b_sub8x8_small(
+                    batch_refs,
+                    dst_planes,
                     scratch,
                     &bi_mode,
                     pwt,
@@ -2171,24 +2590,20 @@ pub fn GetInterBPred(
                     iXOffset,
                     iYOffset,
                     iSubMBType,
-                    &mv,
-                    &rf,
+                    mv,
+                    rf,
                     iIIdx,
-                );
-                if ret != ERR_NONE {
-                    return ret;
-                }
+                )?;
             }
         }
     }
-    ERR_NONE
+    Ok(())
 }
 
 /// Pre-resolved slice-constant flags hoisted out of the per-MB reconstruction loop.
 #[derive(Clone, Copy)]
 struct SliceReconFlags {
     is_p_slice: bool,
-    sps_ok: bool,
     weighted_bipred_idc_is_1: bool,
     ref_pics_ok: bool,
 }
@@ -2196,49 +2611,52 @@ struct SliceReconFlags {
 #[inline]
 fn inter_pred(
     flags: SliceReconFlags,
-    pDec: &mut SPicture,
-    pRefs: &SliceRefTable<'_>,
+    dst_planes: &mut [PlaneBandMut<'_>; 3],
+    meta: &MbMetaRef<'_>,
+    batch_refs: &BatchRefPlanes<'_>,
     pCurDqLayer: &mut DqLayerState,
-) -> i32 {
+) -> Result<(), McError> {
     if flags.is_p_slice {
-        return GetInterPred(pRefs, pDec, pCurDqLayer);
+        return GetInterPred(batch_refs, dst_planes, meta, pCurDqLayer);
     }
-    if !flags.sps_ok {
-        return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_MB_RECON_FAIL);
-    }
-    GetInterBPred(pRefs, pDec, pCurDqLayer, flags.weighted_bipred_idc_is_1)
+    GetInterBPred(
+        batch_refs,
+        dst_planes,
+        meta,
+        pCurDqLayer,
+        flags.weighted_bipred_idc_is_1,
+    )
 }
 
 fn WelsMbInterConstruction(
     pCtx: &mut SliceCtx<'_>,
-    pDec: &mut SPicture,
-    pRefs: &SliceRefTable<'_>,
+    dst_planes: &mut [PlaneBandMut<'_>; 3],
+    meta: &MbMetaRef<'_>,
+    batch_refs: &BatchRefPlanes<'_>,
     pCurDqLayer: &mut DqLayerState,
     flags: SliceReconFlags,
     tcoeff: &[i16; 384],
-) -> i32 {
-    let ret = inter_pred(flags, pDec, pRefs, pCurDqLayer);
-    if ret != ERR_NONE {
-        return ret;
-    }
+) -> Result<(), McError> {
+    inter_pred(flags, dst_planes, meta, batch_refs, pCurDqLayer)?;
 
     // Do not clamp `dq.grid.nzc` to 0/1 here: fused per-MB reconstruction runs
     // during entropy decoding while CAVLC still reads neighbor `TotalCoeff` values
     // to compute `nC`, and deblocking tests `nzc != 0` directly.
-    WelsMbInterSampleConstruction(pCtx, pCurDqLayer, Some(pDec), tcoeff);
+    WelsMbInterSampleConstruction(pCtx, pCurDqLayer, dst_planes, tcoeff);
 
-    ERR_NONE
+    Ok(())
 }
 
 /// MC-only reconstruction for inter macroblocks with cbp == 0 (incl. skip).
 /// Matches `WelsMbInterPrediction` in `decode_slice.cpp`.
 fn WelsMbInterPrediction(
-    pDec: &mut SPicture,
-    pRefs: &SliceRefTable<'_>,
+    dst_planes: &mut [PlaneBandMut<'_>; 3],
+    meta: &MbMetaRef<'_>,
+    batch_refs: &BatchRefPlanes<'_>,
     pCurDqLayer: &mut DqLayerState,
     flags: SliceReconFlags,
-) -> i32 {
-    inter_pred(flags, pDec, pRefs, pCurDqLayer)
+) -> Result<(), McError> {
+    inter_pred(flags, dst_planes, meta, batch_refs, pCurDqLayer)
 }
 
 /// Sample coordinates of 4x4 block `i` inside its macroblock — `iDecBlockOffsetArray`
@@ -2253,7 +2671,7 @@ pub(crate) fn blk4_xy(i: usize) -> (isize, isize) {
 pub fn RecChroma(
     iMBXY: i32,
     pCtx: &mut SliceCtx<'_>,
-    pDec: &mut SPicture,
+    dst_planes: &mut [PlaneBandMut<'_>; 3],
     pDqLayer: &mut DqLayerState,
     tcoeff: &[i16; 384],
 ) -> i32 {
@@ -2274,7 +2692,7 @@ pub fn RecChroma(
                     slice_array::<i8, 6>(&pNzc, 16 + 2 * i),
                 ) {
                     func(
-                        &mut pDec.plane_mut(i + 1).cursor_mut(mb_x << 3, mb_y << 3),
+                        &mut dst_planes[i + 1].cursor_mut(mb_x << 3, mb_y << 3),
                         rs,
                         nzc,
                     );
@@ -2288,7 +2706,7 @@ pub fn RecChroma(
 pub fn RecI4x4Luma(
     iMBXY: i32,
     pCtx: &mut SliceCtx<'_>,
-    pDec: &mut SPicture,
+    dst_planes: &mut [PlaneBandMut<'_>; 3],
     pDqLayer: &mut DqLayerState,
     tcoeff: &[i16; 384],
 ) -> i32 {
@@ -2303,14 +2721,14 @@ pub fn RecI4x4Luma(
         let uiMode = pIntra4x4PredMode[g_kuiMbCountScan4Idx[i] as usize] as usize;
 
         if let Some(func) = pCtx.pGetI4x4LumaPredFunc[uiMode] {
-            func(&mut pDec.plane_mut(0).cursor_mut(x, y));
+            func(&mut dst_planes[0].cursor_mut(x, y));
         }
 
         let nzc_idx = g_kuiMbCountScan4Idx[i] as usize;
         if pNzc[nzc_idx] != 0 {
             if let Some(idct_func) = pIdctResAddPredFunc {
                 if let Some(rs) = slice_array::<i16, 16>(tcoeff, i << 4) {
-                    idct_func(&mut pDec.plane_mut(0).cursor_mut(x, y), rs);
+                    idct_func(&mut dst_planes[0].cursor_mut(x, y), rs);
                 }
             }
         }
@@ -2321,7 +2739,7 @@ pub fn RecI4x4Luma(
 pub fn RecI4x4Chroma(
     iMBXY: i32,
     pCtx: &mut SliceCtx<'_>,
-    pDec: &mut SPicture,
+    dst_planes: &mut [PlaneBandMut<'_>; 3],
     pDqLayer: &mut DqLayerState,
     tcoeff: &[i16; 384],
 ) -> i32 {
@@ -2329,29 +2747,29 @@ pub fn RecI4x4Chroma(
     let (mb_x, mb_y) = (pDqLayer.iMbX as isize, pDqLayer.iMbY as isize);
 
     if let Some(func) = pCtx.pGetIChromaPredFunc[iChromaPredMode] {
-        func(&mut pDec.plane_mut(1).cursor_mut(mb_x << 3, mb_y << 3));
-        func(&mut pDec.plane_mut(2).cursor_mut(mb_x << 3, mb_y << 3));
+        func(&mut dst_planes[1].cursor_mut(mb_x << 3, mb_y << 3));
+        func(&mut dst_planes[2].cursor_mut(mb_x << 3, mb_y << 3));
     }
 
-    RecChroma(iMBXY, pCtx, &mut *pDec, pDqLayer, tcoeff)
+    RecChroma(iMBXY, pCtx, dst_planes, pDqLayer, tcoeff)
 }
 
 pub fn RecI4x4Mb(
     iMBXY: i32,
     pCtx: &mut SliceCtx<'_>,
-    pDec: &mut SPicture,
+    dst_planes: &mut [PlaneBandMut<'_>; 3],
     pDqLayer: &mut DqLayerState,
     tcoeff: &[i16; 384],
 ) -> i32 {
-    RecI4x4Luma(iMBXY, pCtx, &mut *pDec, pDqLayer, tcoeff);
-    RecI4x4Chroma(iMBXY, pCtx, &mut *pDec, pDqLayer, tcoeff);
+    RecI4x4Luma(iMBXY, pCtx, dst_planes, pDqLayer, tcoeff);
+    RecI4x4Chroma(iMBXY, pCtx, dst_planes, pDqLayer, tcoeff);
     ERR_NONE
 }
 
 pub fn RecI8x8Luma(
     iMbXy: i32,
     pCtx: &mut SliceCtx<'_>,
-    pDec: &mut SPicture,
+    dst_planes: &mut [PlaneBandMut<'_>; 3],
     pDqLayer: &mut DqLayerState,
     tcoeff: &[i16; 384],
 ) -> i32 {
@@ -2376,7 +2794,7 @@ pub fn RecI8x8Luma(
 
         if let Some(func) = pCtx.pGetI8x8LumaPredFunc[uiMode] {
             func(
-                &mut pDec.plane_mut(0).cursor_mut(x, y),
+                &mut dst_planes[0].cursor_mut(x, y),
                 bTLAvail[i],
                 bTRAvail[i],
             );
@@ -2390,7 +2808,7 @@ pub fn RecI8x8Luma(
         {
             if let Some(idct_func) = pIdctResAddPredFunc {
                 if let Some(rs) = slice_array::<i16, 64>(tcoeff, i << 6) {
-                    idct_func(&mut pDec.plane_mut(0).cursor_mut(x, y), rs);
+                    idct_func(&mut dst_planes[0].cursor_mut(x, y), rs);
                 }
             }
         }
@@ -2401,19 +2819,19 @@ pub fn RecI8x8Luma(
 pub fn RecI8x8Mb(
     iMbXy: i32,
     pCtx: &mut SliceCtx<'_>,
-    pDec: &mut SPicture,
+    dst_planes: &mut [PlaneBandMut<'_>; 3],
     pDqLayer: &mut DqLayerState,
     tcoeff: &[i16; 384],
 ) -> i32 {
-    RecI8x8Luma(iMbXy, pCtx, &mut *pDec, pDqLayer, tcoeff);
-    RecI4x4Chroma(iMbXy, pCtx, &mut *pDec, pDqLayer, tcoeff);
+    RecI8x8Luma(iMbXy, pCtx, dst_planes, pDqLayer, tcoeff);
+    RecI4x4Chroma(iMbXy, pCtx, dst_planes, pDqLayer, tcoeff);
     ERR_NONE
 }
 
 pub fn RecI16x16Mb(
     iMBXY: i32,
     pCtx: &mut SliceCtx<'_>,
-    pDec: &mut SPicture,
+    dst_planes: &mut [PlaneBandMut<'_>; 3],
     pDqLayer: &mut DqLayerState,
     tcoeff: &[i16; 384],
 ) -> i32 {
@@ -2421,13 +2839,13 @@ pub fn RecI16x16Mb(
     let iChromaPredMode = *pDqLayer.grid.chroma_pred_mode.get(iMBXY as usize) as usize;
     let (mb_x, mb_y) = (pDqLayer.iMbX as isize, pDqLayer.iMbY as isize);
     let pIdctFourResAddPredFunc = pCtx.pIdctFourResAddPredFunc;
+    let pNzc = *pDqLayer.grid.nzc.get(iMBXY as usize);
 
     if let Some(func) = pCtx.pGetI16x16LumaPredFunc[iI16x16PredMode] {
-        func(&mut pDec.plane_mut(0).cursor_mut(mb_x << 4, mb_y << 4));
+        func(&mut dst_planes[0].cursor_mut(mb_x << 4, mb_y << 4));
     }
 
     if let Some(idct_func) = pIdctFourResAddPredFunc {
-        let pNzc = *pDqLayer.grid.nzc.get(iMBXY as usize);
         for (q, (dx, dy, nz)) in [(0isize, 0isize, 0usize), (8, 0, 2), (0, 8, 8), (8, 8, 10)]
             .into_iter()
             .enumerate()
@@ -2437,9 +2855,7 @@ pub fn RecI16x16Mb(
                 slice_array::<i8, 6>(&pNzc, nz),
             ) {
                 idct_func(
-                    &mut pDec
-                        .plane_mut(0)
-                        .cursor_mut((mb_x << 4) + dx, (mb_y << 4) + dy),
+                    &mut dst_planes[0].cursor_mut((mb_x << 4) + dx, (mb_y << 4) + dy),
                     rs,
                     nzc,
                 );
@@ -2448,37 +2864,31 @@ pub fn RecI16x16Mb(
     }
 
     if let Some(chroma_func) = pCtx.pGetIChromaPredFunc[iChromaPredMode] {
-        chroma_func(&mut pDec.plane_mut(1).cursor_mut(mb_x << 3, mb_y << 3));
-        chroma_func(&mut pDec.plane_mut(2).cursor_mut(mb_x << 3, mb_y << 3));
+        chroma_func(&mut dst_planes[1].cursor_mut(mb_x << 3, mb_y << 3));
+        chroma_func(&mut dst_planes[2].cursor_mut(mb_x << 3, mb_y << 3));
     }
 
-    RecChroma(iMBXY, pCtx, &mut *pDec, pDqLayer, tcoeff);
+    RecChroma(iMBXY, pCtx, dst_planes, pDqLayer, tcoeff);
     ERR_NONE
 }
 
 pub fn WelsMbIntraPredictionConstruction(
     pCtx: &mut SliceCtx<'_>,
-    pDec: Option<&mut SPicture>,
+    dst_planes: &mut [PlaneBandMut<'_>; 3],
+    meta: &MbMetaRef<'_>,
     pCurDqLayer: &mut DqLayerState,
     _bOutput: bool,
     tcoeff: &[i16; 384],
 ) -> i32 {
     let iMbXy = pCurDqLayer.iMbXyIndex;
-
-    let Some(pDec) = pDec else {
-        return ERR_NONE;
-    };
-    if pDec.pMbType.as_slice().is_empty() {
-        return ERR_NONE;
-    }
-    let mb_type = *pDec.pMbType.get(iMbXy as usize);
+    let mb_type = meta.mb_type[iMbXy as usize];
 
     if IS_INTRA16x16(mb_type) {
-        RecI16x16Mb(iMbXy, pCtx, &mut *pDec, pCurDqLayer, tcoeff);
+        RecI16x16Mb(iMbXy, pCtx, dst_planes, pCurDqLayer, tcoeff);
     } else if IS_INTRA8x8(mb_type) {
-        RecI8x8Mb(iMbXy, pCtx, &mut *pDec, pCurDqLayer, tcoeff);
+        RecI8x8Mb(iMbXy, pCtx, dst_planes, pCurDqLayer, tcoeff);
     } else if IS_INTRA4x4(mb_type) {
-        RecI4x4Mb(iMbXy, pCtx, &mut *pDec, pCurDqLayer, tcoeff);
+        RecI4x4Mb(iMbXy, pCtx, dst_planes, pCurDqLayer, tcoeff);
     }
     ERR_NONE
 }
@@ -2486,26 +2896,24 @@ pub fn WelsMbIntraPredictionConstruction(
 fn WelsTargetMbConstruction(
     pCtx: &mut SliceCtx<'_>,
     pCurDqLayer: &mut DqLayerState,
-    pDec: Option<&mut SPicture>,
-    pRefs: &SliceRefTable<'_>,
+    has_planes: bool,
+    dst_planes: &mut [PlaneBandMut<'_>; 3],
+    meta: &MbMetaRef<'_>,
+    batch_refs: &BatchRefPlanes<'_>,
     flags: SliceReconFlags,
     tcoeff: &[i16; 384],
 ) -> i32 {
     let iMbXy = pCurDqLayer.iMbXyIndex as usize;
 
-    // The `pDec == NULL` arm, as the `Option`.
-    let Some(pDec) = pDec else {
-        return ERR_NONE;
-    };
-    if pDec.pMbType.as_slice().is_empty() {
+    if !has_planes || meta.mb_type.is_empty() {
         return ERR_NONE;
     }
-    let mb_type = *pDec.pMbType.get(iMbXy);
+    let mb_type = meta.mb_type[iMbXy];
 
     if mb_type == MB_TYPE_INTRA_PCM {
         ERR_NONE
     } else if IS_INTRA(mb_type) {
-        WelsMbIntraPredictionConstruction(pCtx, Some(pDec), pCurDqLayer, true, tcoeff);
+        WelsMbIntraPredictionConstruction(pCtx, dst_planes, meta, pCurDqLayer, true, tcoeff);
         ERR_NONE
     } else if IS_INTER(mb_type) {
         let cbp = *pCurDqLayer.grid.cbp.get(iMbXy);
@@ -2513,10 +2921,30 @@ fn WelsTargetMbConstruction(
             if !flags.ref_pics_ok {
                 return ERR_INFO_MB_RECON_FAIL;
             }
-            WelsMbInterPrediction(pDec, pRefs, pCurDqLayer, flags)
+            match WelsMbInterPrediction(dst_planes, meta, batch_refs, pCurDqLayer, flags) {
+                Ok(()) => ERR_NONE,
+                Err(McError::Code(c)) => c,
+                Err(McError::RefFailed) => {
+                    *pCtx.iErrorCode |= dsRefLost;
+                    ref_pic_lost()
+                }
+            }
         } else {
-            WelsMbInterConstruction(pCtx, pDec, pRefs, pCurDqLayer, flags, tcoeff);
-            ERR_NONE
+            match WelsMbInterConstruction(
+                pCtx,
+                dst_planes,
+                meta,
+                batch_refs,
+                pCurDqLayer,
+                flags,
+                tcoeff,
+            ) {
+                Ok(()) | Err(McError::Code(_)) => ERR_NONE,
+                Err(McError::RefFailed) => {
+                    *pCtx.iErrorCode |= dsRefLost;
+                    ref_pic_lost()
+                }
+            }
         }
     } else {
         ERR_INFO_MB_RECON_FAIL
@@ -2524,181 +2952,210 @@ fn WelsTargetMbConstruction(
 }
 
 /// Commits decoded-MB bookkeeping, records per-8x8 reference pictures, and runs
-/// slice deblocking after [`WelsDecodeSlice`].
-///
-/// Precondition: when `!pCtx.pParam.bParseOnly`, sample reconstruction must have
-/// already run via `WelsDecodeSlice(..., bReconstruct = true)` for this slice.
-pub fn WelsTargetSliceConstruction(
-    pCtx: &mut SWelsDecoderContext,
-    pCurDqLayer: &mut DqLayerState,
+/// slice deblocking / border padding inside a worker after [`decode_slice_worker`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn construct_slice_worker(
+    pCtx: &mut SliceCtx<'_>,
+    dq: &mut DqLayerState,
+    pDec: &mut PicWriter,
+    pRefs: &SliceRefBindings,
+    mb_eced_prop_num: &mut i32,
+    max_inline_deblock_row: usize,
+    allow_progressive_publish: bool,
+    is_ref_nal: bool,
+    single_slice: bool,
+    any_slice_deblocks: bool,
+    instant_dec_flag: bool,
 ) -> i32 {
+    if dq
+        .sLayerInfo
+        .sSliceInLayer
+        .sSliceHeaderExt
+        .sSliceHeader
+        .sps_ref
+        .is_none()
     {
-        let dq: &mut DqLayerState = pCurDqLayer;
+        return ERR_NONE;
+    }
 
-        if dq
-            .sLayerInfo
-            .sSliceInLayer
-            .sSliceHeaderExt
-            .sSliceHeader
-            .sps_ref
-            .is_none()
-        {
-            return ERR_NONE;
-        }
-        let (pDec, _pRefs, mut view, _nal) = slice_split(pCtx, None);
-        let mut pDec = pDec;
-        // The view's scope is the macroblock loop; the deblocking tail below it still
-        // takes the context.
-        let (iCurLayerWidth, iCurLayerHeight, covers_whole_pic) = {
-            let pCtx = &mut view;
-            let iTotalMbTargetLayer = pCtx
-                .sps_of(
-                    dq.sLayerInfo
-                        .sSliceInLayer
-                        .sSliceHeaderExt
-                        .sSliceHeader
-                        .sps_ref,
-                )
-                .map_or(0, |sps| sps.uiTotalMbCount as i32);
+    let iTotalMbTargetLayer = pCtx.sps.uiTotalMbCount as i32;
 
-            let iCurLayerWidth = dq.iMbWidth << 4;
-            let iCurLayerHeight = dq.iMbHeight << 4;
+    let iCurLayerWidth = dq.iMbWidth << 4;
+    let iFirstMbInSlice = dq
+        .sLayerInfo
+        .sSliceInLayer
+        .sSliceHeaderExt
+        .sSliceHeader
+        .iFirstMbInSlice;
+    let mut iNextMbXyIndex = iFirstMbInSlice;
+    let iTotalNumMb = dq.sLayerInfo.sSliceInLayer.iTotalMbInCurSlice;
+    let iReconFailMbCount = dq.sLayerInfo.sSliceInLayer.iReconFailMbCount;
+    let mut iCountNumMb = 0;
 
-            let iFirstMbInSlice = dq
-                .sLayerInfo
-                .sSliceInLayer
-                .sSliceHeaderExt
-                .sSliceHeader
-                .iFirstMbInSlice;
-            let mut iNextMbXyIndex = iFirstMbInSlice;
-            let iTotalNumMb = dq.sLayerInfo.sSliceInLayer.iTotalMbInCurSlice;
-            let iReconFailMbCount = dq.sLayerInfo.sSliceInLayer.iReconFailMbCount;
-            let mut iCountNumMb = 0;
+    if !pCtx.bAvcBasedFlag && iCurLayerWidth != pCtx.iCurSeqIntervalMaxPicWidth {
+        return ERR_INFO_WIDTH_MISMATCH;
+    }
 
-            if !pCtx.sSpsPpsCtx.bAvcBasedFlag && iCurLayerWidth != pCtx.iCurSeqIntervalMaxPicWidth {
-                return ERR_INFO_WIDTH_MISMATCH;
-            }
+    if dq.iMbWidth > 0 {
+        dq.iMbX = iNextMbXyIndex % dq.iMbWidth;
+        dq.iMbY = iNextMbXyIndex / dq.iMbWidth;
+    }
+    dq.iMbXyIndex = iNextMbXyIndex;
 
-            if dq.iMbWidth > 0 {
-                dq.iMbX = iNextMbXyIndex % dq.iMbWidth;
-                dq.iMbY = iNextMbXyIndex / dq.iMbWidth;
-            }
-            dq.iMbXyIndex = iNextMbXyIndex;
+    let bParseOnly = pCtx.bParseOnly;
 
-            if iNextMbXyIndex == 0 {
-                if let Some(pDec) = pDec.as_deref_mut() {
-                    if let Some(sps) = pCtx.active_sps() {
-                        pDec.iSpsId = sps.iSpsId;
-                    }
-                    if let Some(pps) = pCtx.active_pps() {
-                        pDec.iPpsId = pps.iPpsId;
-                    }
-                    pDec.uiQualityId = dq.sLayerInfo.sNalHeaderExt.uiQualityId;
-                }
-            }
-
-            let bParseOnly = pCtx.bParseOnly;
-
-            // Sample reconstruction already ran inside `WelsDecodeSlice` via its L2
-            // micro-batch (`bReconstruct = true` when `!bParseOnly`); commit the
-            // decoded-MB bookkeeping here so mid-slice failure under
-            // `ERROR_CON_DISABLE` still leaves it untouched.
-            loop {
-                if iCountNumMb >= iTotalNumMb {
-                    break;
-                }
-
-                if !bParseOnly && iCountNumMb == iReconFailMbCount {
-                    return ERR_INFO_MB_RECON_FAIL;
-                }
-
-                iCountNumMb += 1;
-                let idx = iNextMbXyIndex as usize;
-                if !*dq.grid.mb_correctly_decoded_flag.get(idx) {
-                    *dq.grid.mb_correctly_decoded_flag.get_mut(idx) = true;
-                    if *dq.grid.mb_ref_concealed_flag.get(idx) {
-                        if let Some(pDec) = pDec.as_deref_mut() {
-                            pDec.iMbEcedPropNum += 1;
-                        }
-                    }
-                    *pCtx.iTotalNumMbRec += 1;
-                }
-
-                if *pCtx.iTotalNumMbRec > iTotalMbTargetLayer {
-                    return ERR_INFO_MB_NUM_EXCEED_FAIL;
-                }
-
-                iNextMbXyIndex += 1;
-                if iNextMbXyIndex >= iTotalMbTargetLayer {
-                    break;
-                }
-                if dq.iMbWidth > 0 {
-                    dq.iMbX += 1;
-                    if dq.iMbX >= dq.iMbWidth {
-                        dq.iMbX = 0;
-                        dq.iMbY += 1;
-                    }
-                }
-                dq.iMbXyIndex = iNextMbXyIndex;
-            }
-            let covers_whole_pic = iFirstMbInSlice == 0
-                && iTotalMbTargetLayer > 0
-                && iTotalNumMb >= iTotalMbTargetLayer;
-            (iCurLayerWidth, iCurLayerHeight, covers_whole_pic)
-        };
-
-        if let Some(pDec) = pDec {
-            pDec.iWidthInPixel = iCurLayerWidth;
-            pDec.iHeightInPixel = iCurLayerHeight;
+    // Sample reconstruction already ran inside `decode_slice_worker` via its L2
+    // micro-batch (`bReconstruct = true` when `!bParseOnly`); commit the
+    // decoded-MB bookkeeping here so mid-slice failure under
+    // `ERROR_CON_DISABLE` still leaves it untouched.
+    loop {
+        if iCountNumMb >= iTotalNumMb {
+            break;
         }
 
-        if dq.sLayerInfo.sSliceInLayer.eSliceType != EWelsSliceType::I_SLICE as u8
-            && dq.sLayerInfo.sSliceInLayer.eSliceType != EWelsSliceType::P_SLICE as u8
-            && dq.sLayerInfo.sSliceInLayer.eSliceType != EWelsSliceType::B_SLICE as u8
-        {
-            return ERR_NONE;
+        if !bParseOnly && iCountNumMb == iReconFailMbCount {
+            return ERR_INFO_MB_RECON_FAIL;
         }
 
-        if parse_only(&pCtx.pParam) {
-            return ERR_NONE;
-        }
-
-        let iFilterIdc = dq
-            .sLayerInfo
-            .sSliceInLayer
-            .sSliceHeaderExt
-            .sSliceHeader
-            .uiDisableDeblockingFilterIdc;
-        let disable_deblock = iFilterIdc == 1;
-        if (iFilterIdc == 0 || iFilterIdc == 2)
-            && dq.sLayerInfo.sSliceInLayer.iTotalMbInCurSlice > 0
-        {
-            // Fused path: `WelsDeblockingFilterSlice` records each macroblock's per-8x8
-            // reference pictures in L1 right before deblocking it.
-            let (pDec, view) = pic_split(pCtx);
-            if let Some(pDec) = pDec {
-                WelsDeblockingFilterSlice(&view, dq, &mut *pDec);
+        iCountNumMb += 1;
+        let idx = iNextMbXyIndex as usize;
+        if !*dq.grid.mb_correctly_decoded_flag.get(idx) {
+            *dq.grid.mb_correctly_decoded_flag.get_mut(idx) = true;
+            if *dq.grid.mb_ref_concealed_flag.get(idx) {
+                *mb_eced_prop_num += 1;
             }
-        } else {
-            // Even when deblocking is disabled (`uiDisableDeblockingFilterIdc == 1`), record
-            // this slice's per-8x8 reference pictures if a neighbouring slice may deblock
-            // across slice boundaries (8.7.2.1).
-            let need_record_ref_pics = should_record_ref_pics(
-                dq.sLayerInfo.sSliceInLayer.iTotalMbInCurSlice,
-                disable_deblock,
-                covers_whole_pic,
-                pCtx.bInstantDecFlag,
-                pCtx.access_unit.as_deref(),
-            );
-            if need_record_ref_pics {
-                let (pDec, view) = pic_split(pCtx);
-                if let Some(pDec) = pDec {
-                    WelsRecordRefPicturesSlice(&view, dq, &mut *pDec);
-                }
+            *pCtx.iTotalNumMbRec += 1;
+        }
+
+        if *pCtx.iTotalNumMbRec > iTotalMbTargetLayer {
+            return ERR_INFO_MB_NUM_EXCEED_FAIL;
+        }
+
+        iNextMbXyIndex += 1;
+        if iNextMbXyIndex >= iTotalMbTargetLayer {
+            break;
+        }
+        if dq.iMbWidth > 0 {
+            dq.iMbX += 1;
+            if dq.iMbX >= dq.iMbWidth {
+                dq.iMbX = 0;
+                dq.iMbY += 1;
             }
         }
+        dq.iMbXyIndex = iNextMbXyIndex;
+    }
 
-        ERR_NONE
+    let covers_whole_pic =
+        iFirstMbInSlice == 0 && iTotalMbTargetLayer > 0 && iTotalNumMb >= iTotalMbTargetLayer;
+
+    if dq.sLayerInfo.sSliceInLayer.eSliceType != EWelsSliceType::I_SLICE as u8
+        && dq.sLayerInfo.sSliceInLayer.eSliceType != EWelsSliceType::P_SLICE as u8
+        && dq.sLayerInfo.sSliceInLayer.eSliceType != EWelsSliceType::B_SLICE as u8
+    {
+        return ERR_NONE;
+    }
+
+    if bParseOnly {
+        return ERR_NONE;
+    }
+
+    let iFilterIdc = dq
+        .sLayerInfo
+        .sSliceInLayer
+        .sSliceHeaderExt
+        .sSliceHeader
+        .uiDisableDeblockingFilterIdc;
+    let disable_deblock = iFilterIdc == 1;
+    if disable_deblock {
+        // Even when deblocking is disabled (`uiDisableDeblockingFilterIdc == 1`), record
+        // this slice's per-8x8 reference pictures if a neighbouring slice may deblock
+        // across slice boundaries (8.7.2.1).
+        let need_record_ref_pics = should_record_ref_pics(
+            dq.sLayerInfo.sSliceInLayer.iTotalMbInCurSlice,
+            disable_deblock,
+            covers_whole_pic,
+            instant_dec_flag,
+            single_slice,
+            any_slice_deblocks,
+        );
+        if need_record_ref_pics {
+            let meta = pDec.all_mb_meta();
+            WelsRecordRefPicturesSlice(dq, &meta, &pRefs.ref_tag_lut);
+        }
+    }
+
+    let mb_w = dq.iMbWidth.max(0) as usize;
+    let mb_h = dq.iMbHeight.max(0) as usize;
+    let total_mbs = mb_w.saturating_mul(mb_h);
+    {
+        let flags = dq.grid.mb_correctly_decoded_flag.as_slice();
+        let mut frontier = dq.row_state.contiguous_recon_end_mb.min(total_mbs);
+        while frontier < total_mbs && flags[frontier] {
+            frontier += 1;
+        }
+        dq.row_state.contiguous_recon_end_mb = frontier;
+    }
+
+    if mb_w > 0 && mb_h > 0 && pDec.pic().has_planes() {
+        advance_inline_rows(
+            dq,
+            pDec,
+            dq.row_state.contiguous_recon_end_mb,
+            mb_w,
+            mb_h,
+            iFilterIdc,
+            max_inline_deblock_row,
+            is_ref_nal,
+            allow_progressive_publish,
+        );
+    }
+
+    ERR_NONE
+}
+
+/// Advances row-level inline deblocking, reference border padding, and
+/// progressive row publication behind `recon_end_mb`.
+///
+/// Inline padding and progressive publication require exact slice-to-picture
+/// dimensions (`dim_w == pic_w && dim_h == pic_h`) because [`PicWriter::publish_up_to`]
+/// freezes metadata rows at the picture's MB width while slice writers index at
+/// the slice's MB width.
+#[allow(clippy::too_many_arguments)]
+fn advance_inline_rows(
+    dq: &mut DqLayerState,
+    pDec: &mut PicWriter,
+    recon_end_mb: usize,
+    mb_w: usize,
+    mb_h: usize,
+    filter_idc: u32,
+    max_inline_deblock_row: usize,
+    is_ref_nal: bool,
+    allow_progressive_publish: bool,
+) {
+    let row_limit = max_inline_deblock_row.min(mb_h);
+    while dq.row_state.deblocked_rows < row_limit
+        && recon_end_mb >= (dq.row_state.deblocked_rows + 2).saturating_mul(mb_w)
+    {
+        let row = dq.row_state.deblocked_rows;
+        if !(filter_idc == 1 && dq.row_state.slice_params.len() == 1) {
+            let (mut planes, meta) = pDec.tail_planes_and_all_mb_meta();
+            deblock_mb_row_bands(dq, &mut planes, &meta, row);
+        }
+        dq.row_state.deblocked_rows = row + 1;
+    }
+    let pic_w = mb_w << 4;
+    let pic_h = mb_h << 4;
+    let (dim_w, dim_h) = pDec.pic().plane_dims(0);
+    if is_ref_nal && dim_w == pic_w && dim_h == pic_h {
+        while dq.row_state.deblocked_rows >= dq.row_state.padded_rows + 2 {
+            let row = dq.row_state.padded_rows;
+            let mut planes = pDec.tail_planes_mut();
+            expand_mb_row_planes(&mut planes, row, mb_h, pic_w, pic_h);
+            dq.row_state.padded_rows = row + 1;
+        }
+        if allow_progressive_publish && dq.row_state.padded_rows > pDec.published_rows() {
+            pDec.publish_up_to(dq.row_state.padded_rows);
+        }
     }
 }
 
@@ -2715,7 +3172,8 @@ fn should_record_ref_pics(
     disable_deblock: bool,
     covers_whole_pic: bool,
     instant_dec: bool,
-    au: Option<&crate::decoder::nalu::SAccessUnit>,
+    single_slice: bool,
+    any_slice_deblocks: bool,
 ) -> bool {
     if total_mb_in_slice <= 0 {
         return false;
@@ -2723,29 +3181,40 @@ fn should_record_ref_pics(
     if !disable_deblock {
         return true;
     }
-    let single_slice_full_pic =
-        covers_whole_pic && au.is_some_and(|au| au.uiStartPos == au.uiEndPos);
-    if single_slice_full_pic {
+    if covers_whole_pic && single_slice {
         return false;
     }
-    instant_dec
-        || au.is_none_or(|au| {
-            (au.uiStartPos..=au.uiEndPos).any(|idx| {
-                au.node(idx as usize).is_some_and(|n| {
-                    n.sNalData
-                        .sVclNal
-                        .sSliceHeaderExt
-                        .sSliceHeader
-                        .uiDisableDeblockingFilterIdc
-                        != 1
-                })
-            })
-        })
+    instant_dec || any_slice_deblocks
 }
 
 // ============================================================================
 // Entropy Slice Decoding (CAVLC / CABAC Dispatch)
 // ============================================================================
+
+/// Copy an I_PCM macroblock's 384 raw bytes (256 luma + 64 Cb + 64 Cr)
+/// into macroblock `(mb_x, mb_y)` of the three destination picture bands.
+pub(crate) fn write_ipcm_to_bands(
+    planes: &mut [PlaneBandMut<'_>; 3],
+    mb_x: i32,
+    mb_y: i32,
+    pcm: &[u8],
+) {
+    debug_assert!(pcm.len() >= 384);
+    let mut c_y = planes[0].cursor_mut((mb_x as isize) << 4, (mb_y as isize) << 4);
+    for r in 0..16 {
+        c_y.row_mut(r as isize, 0, 16)
+            .copy_from_slice(&pcm[r * 16..][..16]);
+    }
+    let [_, cb, cr] = planes;
+    let (mut c_cb, mut c_cr) =
+        PlaneBandMut::cursor_mut_pair(cb, cr, (mb_x as isize) << 3, (mb_y as isize) << 3);
+    for r in 0..8 {
+        c_cb.row_mut(r as isize, 0, 8)
+            .copy_from_slice(&pcm[256 + r * 8..][..8]);
+        c_cr.row_mut(r as isize, 0, 8)
+            .copy_from_slice(&pcm[320 + r * 8..][..8]);
+    }
+}
 
 /// Copy an I_PCM macroblock's raw samples from the bitstream into the decoded
 /// picture and update QP/NZC state. Shared by the I- and P-slice CAVLC paths.
@@ -2756,21 +3225,16 @@ fn DecodeMbCavlcPcm(
     buf: &[u8],
     pBs: &mut BsCursor,
     dq: &mut DqLayerState,
-    pDec: &mut SPicture,
+    pDec: &mut PicWriter,
 ) -> i32 {
     {
         let iMbX = dq.iMbX;
         let iMbY = dq.iMbY;
         let iMbXy = dq.iMbXyIndex as usize;
 
-        // The macroblock's top-left in plane coordinates: `x = iMbX * 16`,
-        // `y = iMbY * 16`.
-        let (iPcmX, iPcmY) = ((iMbX as isize) << 4, (iMbY as isize) << 4);
-        let (iPcmXC, iPcmYC) = ((iMbX as isize) << 3, (iMbY as isize) << 3);
-
         let iIndex = ((-pBs.left_bits()) >> 3) + 2;
 
-        *pDec.pMbType.get_mut(iMbXy) = MB_TYPE_INTRA_PCM;
+        *pDec.mb_type_mut(iMbXy) = MB_TYPE_INTRA_PCM;
 
         // step 1: locate the bit-stream position (must align to an integer byte).
         let pcm_start = pBs.pos() as isize - iIndex as isize;
@@ -2789,21 +3253,8 @@ fn DecodeMbCavlcPcm(
         let bParseOnly = pCtx.bParseOnly;
         if !bParseOnly {
             if let Some(pcm) = buf.get(iPcmStart..iPcmStart + 384) {
-                for r in 0..16 {
-                    pDec.plane_mut(0)
-                        .row_mut(iPcmY + r as isize, iPcmX, 16)
-                        .copy_from_slice(&pcm[r * 16..][..16]);
-                }
-                for r in 0..8 {
-                    pDec.plane_mut(1)
-                        .row_mut(iPcmYC + r as isize, iPcmXC, 8)
-                        .copy_from_slice(&pcm[256 + r * 8..][..8]);
-                }
-                for r in 0..8 {
-                    pDec.plane_mut(2)
-                        .row_mut(iPcmYC + r as isize, iPcmXC, 8)
-                        .copy_from_slice(&pcm[320 + r * 8..][..8]);
-                }
+                let mut planes = pDec.tail_planes_mut();
+                write_ipcm_to_bands(&mut planes, iMbX, iMbY, pcm);
             }
         }
 
@@ -2868,15 +3319,7 @@ fn set_mb_luma_and_chroma_qp(
     luma_qp: i32,
 ) {
     *dq.grid.luma_qp.get_mut(iMbXy) = luma_qp as i8;
-    let offsets = pCtx
-        .pps_of(
-            dq.sLayerInfo
-                .sSliceInLayer
-                .sSliceHeaderExt
-                .sSliceHeader
-                .pps_id,
-        )
-        .map_or([0i32; 2], |p| p.iChromaQpIndexOffset);
+    let offsets = pCtx.pps.iChromaQpIndexOffset;
     let chroma_qp = dq.grid.chroma_qp.get_mut(iMbXy);
     for i in 0..2 {
         let idx = WELS_CLIP3(luma_qp + offsets[i], 0, 51);
@@ -2897,7 +3340,7 @@ fn decode_mb_cavlc_intra_syntax(
     buf: &[u8],
     pBs: &mut BsCursor,
     dq: &mut DqLayerState,
-    pDec: &mut SPicture,
+    pDec: &mut PicWriter,
     sNeighAvail: &mut SWelsNeighAvail,
     pNonZeroCount: &mut [u8; 48],
     uiMbType: u32,
@@ -2931,7 +3374,7 @@ fn decode_mb_cavlc_intra_syntax(
 
     if 0 == uiMbType {
         let mut pIntraPredMode = [0i8; 48];
-        *pDec.pMbType.get_mut(iMbXy) = MB_TYPE_INTRA4x4;
+        *pDec.mb_type_mut(iMbXy) = MB_TYPE_INTRA4x4;
         if pCtx.bTransform8x8ModeFlag() {
             let ret = BsGetOneBit(buf, pBs, &mut uiCode);
             if ret != 0 {
@@ -2939,7 +3382,7 @@ fn decode_mb_cavlc_intra_syntax(
             }
             *dq.grid.transform_size8x8_flag.get_mut(iMbXy) = uiCode != 0;
             if uiCode != 0 {
-                *pDec.pMbType.get_mut(iMbXy) = MB_TYPE_INTRA8x8;
+                *pDec.mb_type_mut(iMbXy) = MB_TYPE_INTRA8x8;
             }
         }
         pCtx.eIntraPredConstraint.FillCacheIntraNxN(
@@ -2958,7 +3401,7 @@ fn decode_mb_cavlc_intra_syntax(
         }
         Ok(CavlcIntraOutcome::IntraNxN)
     } else {
-        *pDec.pMbType.get_mut(iMbXy) = MB_TYPE_INTRA16x16;
+        *pDec.mb_type_mut(iMbXy) = MB_TYPE_INTRA16x16;
         *dq.grid.transform_size8x8_flag.get_mut(iMbXy) = false;
         *dq.grid.no_sub_mb_part_size_less_than8x8_flag.get_mut(iMbXy) = true;
         dq.grid.intra_pred_mode.get_mut(iMbXy)[7] = ((uiMbType - 1) & 3) as i8;
@@ -2985,7 +3428,7 @@ fn decode_mb_cavlc_qp_and_residual(
     buf: &[u8],
     pBs: &mut BsCursor,
     dq: &mut DqLayerState,
-    pDec: &mut SPicture,
+    pDec: &mut PicWriter,
     pNonZeroCount: &mut [u8; 48],
     scaled_tcoeff_mb: &mut [i16; 384],
     uiCbpL: u32,
@@ -2998,7 +3441,7 @@ fn decode_mb_cavlc_qp_and_residual(
 
     dq.grid.nzc.get_mut(iMbXy).fill(0);
 
-    let mb_type = *pDec.pMbType.get(iMbXy);
+    let mb_type = pDec.mb_type(iMbXy);
     if *dq.grid.cbp.get(iMbXy) == 0 && !IS_INTRA16x16(mb_type) && mb_type != MB_TYPE_INTRA_BL {
         let last_qp = dq.sLayerInfo.sSliceInLayer.iLastMbQp;
         set_mb_luma_and_chroma_qp(pCtx, dq, iMbXy, last_qp);
@@ -3049,7 +3492,7 @@ pub fn WelsActualDecodeMbCavlcISlice(
     buf: &[u8],
     pBs: &mut BsCursor,
     dq: &mut DqLayerState,
-    pDec: &mut SPicture,
+    pDec: &mut PicWriter,
     scaled_tcoeff_mb: &mut [i16; 384],
 ) -> i32 {
     let iMbXy = dq.iMbXyIndex as usize;
@@ -3122,7 +3565,7 @@ fn WelsDecodeMbCavlcResidual(
     buf: &[u8],
     pBs: &mut BsCursor,
     dq: &mut DqLayerState,
-    pDec: &mut SPicture,
+    pDec: &mut PicWriter,
     pVlcTable: &SVlcTable,
     pNonZeroCount: &mut [u8; 48],
     scaled_tcoeff_mb: &mut [i16; 384],
@@ -3133,7 +3576,7 @@ fn WelsDecodeMbCavlcResidual(
 ) -> i32 {
     let iMbXy = dq.iMbXyIndex as usize;
     let pNzc = dq.grid.nzc.get_mut(iMbXy);
-    let mb_type = *pDec.pMbType.get(iMbXy);
+    let mb_type = pDec.mb_type(iMbXy);
     let is_intra = IS_INTRA(mb_type);
     let iLumaQp = dq.grid.luma_qp.get(iMbXy);
 
@@ -3366,14 +3809,14 @@ fn WelsDecodeMbCavlcResidual(
 pub fn WelsDecodeMbCavlcISlice(
     pCtx: &mut SliceCtx<'_>,
     dq: &mut DqLayerState,
-    pDec: &mut SPicture,
-    _pRefs: &SliceRefTable<'_>,
-    pNalCur: &mut SNalUnit,
+    pDec: &mut PicWriter,
+    _pRefs: &SliceRefBindings,
+    pBsRd: &mut BsReader,
     uiEosFlag: &mut u32,
     scaled_tcoeff: &mut [i16; 384],
 ) -> i32 {
     {
-        let (buf, pBs) = pNalCur.sNalData.sVclNal.sSliceBitsRead.split(pCtx.sRawData);
+        let (buf, pBs) = pBsRd.split(pCtx.sRawData);
         let mut uiCode = 0u32;
         let iBaseModeFlag;
         if dq
@@ -3396,7 +3839,7 @@ pub fn WelsDecodeMbCavlcISlice(
         if iBaseModeFlag {
             return GENERATE_ERROR_NO(ERR_LEVEL_SLICE_HEADER, ERR_INFO_UNSUPPORTED_ILP);
         }
-        let ret = WelsActualDecodeMbCavlcISlice(pCtx, buf, pBs, dq, &mut *pDec, scaled_tcoeff);
+        let ret = WelsActualDecodeMbCavlcISlice(pCtx, buf, pBs, dq, pDec, scaled_tcoeff);
         if ret != ERR_NONE {
             return ret;
         }
@@ -3420,13 +3863,13 @@ pub fn WelsDecodeMbCavlcISlice(
 fn decode_b_direct_16x16(
     pCtx: &mut SliceCtx<'_>,
     dq: &mut DqLayerState,
-    pDec: &mut SPicture,
-    pRefs: &SliceRefTable<'_>,
+    pDec: &mut PicWriter,
+    pRefs: &SliceRefBindings,
     pNeighAvail: &SWelsNeighAvail,
     pNonZeroCount: &mut [u8; 48],
 ) -> i32 {
     let iMbXy = dq.iMbXyIndex as usize;
-    *pDec.pMbType.get_mut(iMbXy) = MB_TYPE_DIRECT;
+    *pDec.mb_type_mut(iMbXy) = MB_TYPE_DIRECT;
     WelsFillCacheNonZeroCount(pNeighAvail, pNonZeroCount, Some(&*dq));
 
     let iDirectSpatialMvPredFlag = dq
@@ -3438,12 +3881,11 @@ fn decode_b_direct_16x16(
     let mut pMvDirect = [[0i16; 2]; LIST_A];
     let mut iRef = [0i8; LIST_A];
     let mut subMbType: SubMbType = 0;
-    if iDirectSpatialMvPredFlag != 0 {
+    let ret = if iDirectSpatialMvPredFlag != 0 {
         PredMvBDirectSpatial(
             pCtx,
             dq,
             pDec,
-            pRefs,
             &mut pMvDirect,
             &mut iRef,
             &mut subMbType,
@@ -3453,12 +3895,20 @@ fn decode_b_direct_16x16(
             pCtx,
             dq,
             pDec,
-            pRefs,
             &mut pMvDirect,
             &mut iRef,
             &mut subMbType,
         )
+    };
+    if ret == ERR_NONE && pRefs.needs_ref_tracking() {
+        let r_mb = pDec.ref_index_ref(LIST_0, iMbXy);
+        for &c in &[0usize, 2, 8, 10] {
+            if r_mb[c] >= 0 {
+                let _ = pRefs.note_ref_used(LIST_0, r_mb[c]);
+            }
+        }
     }
+    ret
 }
 
 /// Matches `WelsActualDecodeMbCavlcPSlice` (`IS_B = false`) and
@@ -3468,8 +3918,8 @@ fn WelsActualDecodeMbCavlcInterSlice<const IS_B: bool>(
     buf: &[u8],
     pBs: &mut BsCursor,
     dq: &mut DqLayerState,
-    pDec: &mut SPicture,
-    pRefs: &SliceRefTable<'_>,
+    pDec: &mut PicWriter,
+    pRefs: &SliceRefBindings,
     scaled_tcoeff_mb: &mut [i16; 384],
 ) -> i32 {
     let inter_limit: u32 = if IS_B { 23 } else { 5 };
@@ -3494,7 +3944,7 @@ fn WelsActualDecodeMbCavlcInterSlice<const IS_B: bool>(
         } else {
             let mut iMotionVector = [[[0i16; 2]; 30]; 2];
             let mut iRefIndex = [[0i8; 30]; 2];
-            *pDec.pMbType.get_mut(iMbXy) = if IS_B {
+            *pDec.mb_type_mut(iMbXy) = if IS_B {
                 g_ksInterBMbTypeInfo[uiMbType as usize].iType
             } else {
                 g_ksInterPMbTypeInfo[uiMbType as usize].iType
@@ -3579,7 +4029,7 @@ fn WelsActualDecodeMbCavlcInterSlice<const IS_B: bool>(
         }
     }
 
-    if MB_TYPE_INTRA16x16 != *pDec.pMbType.get(iMbXy) {
+    if MB_TYPE_INTRA16x16 != pDec.mb_type(iMbXy) {
         let ret = BsGetUe(buf, pBs, &mut uiCode);
         if ret != 0 {
             return ret as i32;
@@ -3591,7 +4041,7 @@ fn WelsActualDecodeMbCavlcInterSlice<const IS_B: bool>(
         if pCtx.uiChromaFormatIdc() == 0 && uiCbp > 15 {
             return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_CBP);
         }
-        let mb_type = *pDec.pMbType.get(iMbXy);
+        let mb_type = pDec.mb_type(iMbXy);
         uiCbp = if MB_TYPE_INTRA4x4 == mb_type || MB_TYPE_INTRA8x8 == mb_type {
             if pCtx.uiChromaFormatIdc() != 0 {
                 g_kuiIntra4x4CbpTable[uiCbp as usize] as u32
@@ -3613,8 +4063,7 @@ fn WelsActualDecodeMbCavlcInterSlice<const IS_B: bool>(
             uiCbpL,
             mb_type,
             *dq.grid.no_sub_mb_part_size_less_than8x8_flag.get(iMbXy),
-            pCtx.active_sps()
-                .is_some_and(|sps| sps.bDirect8x8InferenceFlag),
+            pCtx.sps.bDirect8x8InferenceFlag,
         );
 
         if bNeedParseTransformSize8x8Flag {
@@ -3641,14 +4090,14 @@ fn WelsActualDecodeMbCavlcInterSlice<const IS_B: bool>(
 pub fn WelsDecodeMbCavlcPSlice(
     pCtx: &mut SliceCtx<'_>,
     dq: &mut DqLayerState,
-    pDec: &mut SPicture,
-    pRefs: &SliceRefTable<'_>,
-    pNalCur: &mut SNalUnit,
+    pDec: &mut PicWriter,
+    pRefs: &SliceRefBindings,
+    pBsRd: &mut BsReader,
     uiEosFlag: &mut u32,
     scaled_tcoeff: &mut [i16; 384],
 ) -> i32 {
     {
-        let (buf, pBs) = pNalCur.sNalData.sVclNal.sSliceBitsRead.split(pCtx.sRawData);
+        let (buf, pBs) = pBsRd.split(pCtx.sRawData);
         let iMbXy = dq.iMbXyIndex as usize;
         let mut uiCode = 0u32;
 
@@ -3656,8 +4105,8 @@ pub fn WelsDecodeMbCavlcPSlice(
 
         // A P macroblock's unused list 1 gets its defined value here rather than the
         // pooled picture's leftovers (8.4.2.1), as in `WelsDecodeMbCabacPSlice`.
-        pDec.pRefIndex[LIST_1].get_mut(iMbXy).fill(REF_NOT_IN_LIST);
-        pDec.pMv[LIST_1].get_mut(iMbXy).fill([0; MV_A]);
+        pDec.ref_index_mut(LIST_1, iMbXy).fill(REF_NOT_IN_LIST);
+        pDec.mv_mut(LIST_1, iMbXy).fill([0; MV_A]);
 
         if dq.sLayerInfo.sSliceInLayer.iMbSkipRun == -1 {
             if BsGetUe(buf, pBs, &mut uiCode) != 0 {
@@ -3677,11 +4126,12 @@ pub fn WelsDecodeMbCavlcPSlice(
         if bSkip {
             let mut iMv = [0i16; 2];
 
-            *pDec.pMbType.get_mut(iMbXy) = MB_TYPE_SKIP;
+            *pDec.mb_type_mut(iMbXy) = MB_TYPE_SKIP;
             dq.grid.nzc.get_mut(iMbXy).fill(0);
-            pDec.pRefIndex[0].get_mut(iMbXy).fill(0);
+            pDec.ref_index_mut(0, iMbXy).fill(0);
+            let _ = pRefs.note_ref_used(LIST_0, 0);
             PredPSkipMvFromNeighbor(&mut *dq, &*pDec, &mut iMv);
-            pDec.pMv[0].get_mut(iMbXy).fill(iMv);
+            pDec.mv_mut(0, iMbXy).fill(iMv);
 
             let iLastMbQp = dq.sLayerInfo.sSliceInLayer.iLastMbQp;
             set_mb_luma_and_chroma_qp(pCtx, dq, iMbXy, iLastMbQp);
@@ -3740,14 +4190,14 @@ pub fn WelsDecodeMbCavlcPSlice(
 pub fn WelsDecodeMbCavlcBSlice(
     pCtx: &mut SliceCtx<'_>,
     dq: &mut DqLayerState,
-    pDec: &mut SPicture,
-    pRefs: &SliceRefTable<'_>,
-    pNalCur: &mut SNalUnit,
+    pDec: &mut PicWriter,
+    pRefs: &SliceRefBindings,
+    pBsRd: &mut BsReader,
     uiEosFlag: &mut u32,
     scaled_tcoeff: &mut [i16; 384],
 ) -> i32 {
     {
-        let (buf, pBs) = pNalCur.sNalData.sVclNal.sSliceBitsRead.split(pCtx.sRawData);
+        let (buf, pBs) = pBsRd.split(pCtx.sRawData);
         let iMbXy = dq.iMbXyIndex as usize;
         let mut uiCode = 0u32;
 
@@ -3773,22 +4223,17 @@ pub fn WelsDecodeMbCavlcBSlice(
             let mut iMv = [[0i16; 2]; LIST_A];
             let mut iRef = [0i8; LIST_A];
 
-            *pDec.pMbType.get_mut(iMbXy) = MB_TYPE_SKIP | MB_TYPE_DIRECT;
+            *pDec.mb_type_mut(iMbXy) = MB_TYPE_SKIP | MB_TYPE_DIRECT;
             let nzc_mb = dq.grid.nzc.get_mut(iMbXy);
             nzc_mb.fill(0);
 
-            (pDec.pRefIndex[LIST_0].get_mut(iMbXy)).fill(0);
-            (pDec.pRefIndex[LIST_1].get_mut(iMbXy)).fill(0);
+            (pDec.ref_index_mut(LIST_0, iMbXy)).fill(0);
+            (pDec.ref_index_mut(LIST_1, iMbXy)).fill(0);
 
-            let bIsPending = pCtx.iThreadCount > 1;
-            let is_complete0 = pRefs
-                .resolve_list(LIST_0, 0, Some(&*pDec))
-                .is_some_and(|p| p.bIsComplete || bIsPending);
-            let is_complete1 = pRefs
-                .resolve_list(LIST_1, 0, Some(&*pDec))
-                .is_some_and(|p| p.bIsComplete || bIsPending);
+            let concealed0 = pRefs.note_ref_used(LIST_0, 0);
+            let concealed1 = pRefs.note_ref_used(LIST_1, 0);
             *pCtx.bMbRefConcealed =
-                pCtx.bRPLRError || *pCtx.bMbRefConcealed || !is_complete0 || !is_complete1;
+                pCtx.bRPLRError || *pCtx.bMbRefConcealed || concealed0 || concealed1;
 
             // predict iMv
             let mut subMbType: SubMbType = 0;
@@ -3805,7 +4250,6 @@ pub fn WelsDecodeMbCavlcBSlice(
                     pCtx,
                     &mut *dq,
                     &mut *pDec,
-                    pRefs,
                     &mut iMv,
                     &mut iRef,
                     &mut subMbType,
@@ -3819,13 +4263,20 @@ pub fn WelsDecodeMbCavlcBSlice(
                     pCtx,
                     &mut *dq,
                     &mut *pDec,
-                    pRefs,
                     &mut iMv,
                     &mut iRef,
                     &mut subMbType,
                 );
                 if ret != ERR_NONE {
                     return ret;
+                }
+            }
+            if pRefs.needs_ref_tracking() {
+                let r_mb = pDec.ref_index_ref(LIST_0, iMbXy);
+                for &c in &[0usize, 2, 8, 10] {
+                    if r_mb[c] >= 0 {
+                        let _ = pRefs.note_ref_used(LIST_0, r_mb[c]);
+                    }
                 }
             }
 
@@ -3835,8 +4286,8 @@ pub fn WelsDecodeMbCavlcBSlice(
                 .sSliceInLayer
                 .sSliceHeaderExt
                 .bDefaultResidualPredFlag
-                || (pNalCur.sNalHeaderExt.uiQualityId == 0
-                    && pNalCur.sNalHeaderExt.uiDependencyId == 0)
+                || (dq.sLayerInfo.sNalHeaderExt.uiQualityId == 0
+                    && dq.sLayerInfo.sNalHeaderExt.uiDependencyId == 0)
             {
                 let iLastMbQp = dq.sLayerInfo.sSliceInLayer.iLastMbQp;
                 set_mb_luma_and_chroma_qp(pCtx, dq, iMbXy, iLastMbQp);
@@ -3899,7 +4350,7 @@ pub fn WelsDecodeMbCavlcBSlice(
 #[inline(always)]
 fn parse_intra_chroma_pred_mode(
     pCtx: &mut SliceCtx<'_>,
-    pDec: &SPicture,
+    pDec: &PicWriter,
     dq: &mut DqLayerState,
     iMbXy: usize,
     uiNeighAvail: u8,
@@ -3942,7 +4393,7 @@ fn parse_intra_chroma_pred_mode(
 
 pub fn ParseIntra4x4Mode(
     pCtx: &mut SliceCtx<'_>,
-    pDec: &mut SPicture,
+    pDec: &mut PicWriter,
     pNeighAvail: &mut SWelsNeighAvail,
     pIntraPredMode: &mut [i8; 48],
     buf: &[u8],
@@ -3961,9 +4412,7 @@ pub fn ParseIntra4x4Mode(
 
     uiNeighAvail = ((iSampleAvail[6] << 2) | (iSampleAvail[0] << 1) | (iSampleAvail[1])) as u8;
 
-    let pps_entropy = pCtx
-        .pps_of(dq.sLayerInfo.pps_id)
-        .is_some_and(|p| p.bEntropyCodingModeFlag);
+    let pps_entropy = pCtx.pps.bEntropyCodingModeFlag;
 
     let pIntra4x4FinalMode = dq.grid.intra4x4_final_mode.get_mut(iMbXy);
     for i in 0..16 {
@@ -4041,7 +4490,7 @@ pub fn ParseIntra4x4Mode(
 
 pub fn ParseIntra8x8Mode(
     pCtx: &mut SliceCtx<'_>,
-    pDec: &mut SPicture,
+    pDec: &mut PicWriter,
     pNeighAvail: &mut SWelsNeighAvail,
     pIntraPredMode: &mut [i8; 48],
     buf: &[u8],
@@ -4064,9 +4513,7 @@ pub fn ParseIntra8x8Mode(
         | (iSampleAvail[1])) as u8;
     *dq.grid.intra_nxn_avail_flag.get_mut(iMbXy) = uiNeighAvail;
 
-    let pps_entropy = pCtx
-        .pps_of(dq.sLayerInfo.pps_id)
-        .is_some_and(|p| p.bEntropyCodingModeFlag);
+    let pps_entropy = pCtx.pps.bEntropyCodingModeFlag;
 
     let pIntra4x4FinalMode = dq.grid.intra4x4_final_mode.get_mut(iMbXy);
     for i in 0..4usize {
@@ -4150,7 +4597,7 @@ pub fn ParseIntra8x8Mode(
 
 pub fn ParseIntra16x16Mode(
     pCtx: &mut SliceCtx<'_>,
-    pDec: &mut SPicture,
+    pDec: &mut PicWriter,
     pNeighAvail: &mut SWelsNeighAvail,
     buf: &[u8],
     pBsAux: &mut BsCursor,
@@ -4171,13 +4618,11 @@ pub fn ParseIntra16x16Mode(
         return ERR_NONE;
     }
 
-    let pps_entropy = pCtx
-        .pps_of(dq.sLayerInfo.pps_id)
-        .is_some_and(|p| p.bEntropyCodingModeFlag);
+    let pps_entropy = pCtx.pps.bEntropyCodingModeFlag;
 
     parse_intra_chroma_pred_mode(
         pCtx,
-        &*pDec,
+        pDec,
         dq,
         iMbXy,
         uiNeighAvail,
@@ -4189,25 +4634,22 @@ pub fn ParseIntra16x16Mode(
 
 fn WelsDecodeMbCabacIntraModeHelper(
     pCtx: &mut SliceCtx<'_>,
-    pNalCur: &mut SNalUnit,
+    pBsRd: &mut BsReader,
     dq: &mut DqLayerState,
-    pDec: &mut SPicture,
+    pDec: &mut PicWriter,
     pNeighAvail: &mut SWelsNeighAvail,
     pNonZeroCount: &mut [u8; 48],
     pIntraPredMode: &mut [i8; 48],
     uiMbType: u32,
 ) -> i32 {
     {
-        let pBsRd: &mut BsReader = &mut pNalCur.sNalData.sVclNal.sSliceBitsRead;
         let buf = pCtx.sRawData.window_from(pBsRd.start);
         let pBsAux: &mut BsCursor = &mut pBsRd.cursor;
         let iMbXy = dq.iMbXyIndex as usize;
 
         if uiMbType == 0 {
-            *pDec.pMbType.get_mut(iMbXy) = MB_TYPE_INTRA4x4;
-            let pps_transform8x8 = pCtx
-                .pps_of(dq.sLayerInfo.pps_id)
-                .is_some_and(|p| p.bTransform8x8ModeFlag);
+            *pDec.mb_type_mut(iMbXy) = MB_TYPE_INTRA4x4;
+            let pps_transform8x8 = pCtx.pps.bTransform8x8ModeFlag;
             if pps_transform8x8 {
                 let mut bTransformSize8x8Flag = false;
                 let ret = ParseTransformSize8x8FlagCabac(
@@ -4229,35 +4671,19 @@ fn WelsDecodeMbCabacIntraModeHelper(
             );
 
             if *dq.grid.transform_size8x8_flag.get(iMbXy) {
-                *pDec.pMbType.get_mut(iMbXy) = MB_TYPE_INTRA8x8;
-                ParseIntra8x8Mode(
-                    pCtx,
-                    &mut *pDec,
-                    pNeighAvail,
-                    pIntraPredMode,
-                    buf,
-                    pBsAux,
-                    dq,
-                )
+                *pDec.mb_type_mut(iMbXy) = MB_TYPE_INTRA8x8;
+                ParseIntra8x8Mode(pCtx, pDec, pNeighAvail, pIntraPredMode, buf, pBsAux, dq)
             } else {
-                ParseIntra4x4Mode(
-                    pCtx,
-                    &mut *pDec,
-                    pNeighAvail,
-                    pIntraPredMode,
-                    buf,
-                    pBsAux,
-                    dq,
-                )
+                ParseIntra4x4Mode(pCtx, pDec, pNeighAvail, pIntraPredMode, buf, pBsAux, dq)
             }
         } else {
-            *pDec.pMbType.get_mut(iMbXy) = MB_TYPE_INTRA16x16;
+            *pDec.mb_type_mut(iMbXy) = MB_TYPE_INTRA16x16;
             *dq.grid.transform_size8x8_flag.get_mut(iMbXy) = false;
             *dq.grid.no_sub_mb_part_size_less_than8x8_flag.get_mut(iMbXy) = true;
             dq.grid.intra_pred_mode.get_mut(iMbXy)[7] = ((uiMbType as i32 - 1) & 3) as i8;
             *dq.grid.cbp.get_mut(iMbXy) = g_kuiI16CbpTable[((uiMbType - 1) >> 2) as usize] as i8;
             WelsFillCacheNonZeroCount(pNeighAvail, pNonZeroCount, Some(&*dq));
-            ParseIntra16x16Mode(pCtx, &mut *pDec, pNeighAvail, buf, pBsAux, dq)
+            ParseIntra16x16Mode(pCtx, pDec, pNeighAvail, buf, pBsAux, dq)
         }
     }
 }
@@ -4265,20 +4691,18 @@ fn WelsDecodeMbCabacIntraModeHelper(
 fn WelsDecodeMbCabacResidualHelper(
     pCtx: &mut SliceCtx<'_>,
     dq: &mut DqLayerState,
-    pDec: &mut SPicture,
+    pDec: &mut PicWriter,
     pNeighAvail: &mut SWelsNeighAvail,
     pNonZeroCount: &mut [u8; 48],
     scaled_tcoeff_mb: &mut [i16; 384],
     iScanIdxStart: usize,
 ) -> i32 {
     {
-        let pps_layer_transform8x8 = pCtx
-            .pps_of(dq.sLayerInfo.pps_id)
-            .is_some_and(|p| p.bTransform8x8ModeFlag);
+        let pps_layer_transform8x8 = pCtx.pps.bTransform8x8ModeFlag;
         let iMbXy = dq.iMbXyIndex as usize;
         let iMbXyIndex = dq.iMbXyIndex;
         let iMbWidth = dq.iMbWidth;
-        let mb_type = *pDec.pMbType.get(iMbXy);
+        let mb_type = pDec.mb_type(iMbXy);
         let mut uiCbp = 0u32;
         let uiCbpLuma;
         let uiCbpChroma;
@@ -4315,8 +4739,7 @@ fn WelsDecodeMbCabacResidualHelper(
                     uiCbp & 0x0F,
                     mb_type,
                     *dq.grid.no_sub_mb_part_size_less_than8x8_flag.get(iMbXy),
-                    pCtx.active_sps()
-                        .is_some_and(|sps| sps.bDirect8x8InferenceFlag),
+                    pCtx.sps.bDirect8x8InferenceFlag,
                 );
 
                 if bNeedParseTransformSize8x8Flag {
@@ -4349,9 +4772,9 @@ fn WelsDecodeMbCabacResidualHelper(
 
             let default_cbf = IS_INTRA(mb_type) as u8;
             let top_is_pcm = pNeighAvail.iTopAvail != 0
-                && *pDec.pMbType.get(iMbXy - iMbWidth as usize) == MB_TYPE_INTRA_PCM;
-            let left_is_pcm = pNeighAvail.iLeftAvail != 0
-                && *pDec.pMbType.get(iMbXy - 1) == MB_TYPE_INTRA_PCM;
+                && pDec.mb_type(iMbXy - iMbWidth as usize) == MB_TYPE_INTRA_PCM;
+            let left_is_pcm =
+                pNeighAvail.iLeftAvail != 0 && pDec.mb_type(iMbXy - 1) == MB_TYPE_INTRA_PCM;
 
             if mb_type == MB_TYPE_INTRA16x16 {
                 scaled_tcoeff_mb[..256].fill(0);
@@ -4368,7 +4791,7 @@ fn WelsDecodeMbCabacResidualHelper(
                     iMbXyIndex,
                     iMbWidth,
                     &mut dq.grid.cbf_dc,
-                    &pDec.pMbType,
+                    pDec.mb_type_slice(),
                 );
                 if ret != ERR_NONE {
                     return ret;
@@ -4471,7 +4894,7 @@ fn WelsDecodeMbCabacResidualHelper(
                         iMbXyIndex,
                         iMbWidth,
                         &mut dq.grid.cbf_dc,
-                        &pDec.pMbType,
+                        pDec.mb_type_slice(),
                     );
                     if ret != ERR_NONE {
                         return ret;
@@ -4525,20 +4948,13 @@ fn WelsDecodeMbCabacResidualHelper(
 
 /// Parses `end_of_slice_flag` and restores the CABAC engine to the bitstream when set.
 #[inline(always)]
-fn finish_cabac_mb_eos(
-    pCtx: &mut SliceCtx<'_>,
-    pNalCur: &mut SNalUnit,
-    uiEosFlag: &mut u32,
-) -> i32 {
+fn finish_cabac_mb_eos(pCtx: &mut SliceCtx<'_>, pBsRd: &mut BsReader, uiEosFlag: &mut u32) -> i32 {
     let ret = ParseEndOfSliceCabac(pCtx, uiEosFlag);
     if ret != ERR_NONE {
         return ret;
     }
     if *uiEosFlag != 0 {
-        RestoreCabacDecEngineToBS(
-            &mut *pCtx.sCabacDecEngine,
-            &mut pNalCur.sNalData.sVclNal.sSliceBitsRead,
-        );
+        RestoreCabacDecEngineToBS(&mut *pCtx.sCabacDecEngine, pBsRd);
     }
     ERR_NONE
 }
@@ -4548,9 +4964,9 @@ fn finish_cabac_mb_eos(
 #[inline(always)]
 fn decode_cabac_intra_or_ipcm(
     pCtx: &mut SliceCtx<'_>,
-    pNalCur: &mut SNalUnit,
+    pBsRd: &mut BsReader,
     dq: &mut DqLayerState,
-    pDec: &mut SPicture,
+    pDec: &mut PicWriter,
     pNeighAvail: &mut SWelsNeighAvail,
     pNonZeroCount: &mut [u8; 48],
     pIntraPredMode: &mut [i8; 48],
@@ -4572,18 +4988,18 @@ fn decode_cabac_intra_or_ipcm(
         ));
     }
     if intra_type == 25 {
-        let ret = ParseIPCMInfoCabac(pCtx, &mut pNalCur.sNalData.sVclNal.sSliceBitsRead, dq, pDec);
+        let ret = ParseIPCMInfoCabac(pCtx, pBsRd, dq, pDec);
         if ret != ERR_NONE {
             return Err(ret);
         }
         dq.sLayerInfo.sSliceInLayer.iLastDeltaQp = 0;
-        let ret = finish_cabac_mb_eos(pCtx, pNalCur, uiEosFlag);
+        let ret = finish_cabac_mb_eos(pCtx, pBsRd, uiEosFlag);
         return if ret == ERR_NONE { Ok(true) } else { Err(ret) };
     }
 
     let ret = WelsDecodeMbCabacIntraModeHelper(
         pCtx,
-        pNalCur,
+        pBsRd,
         dq,
         pDec,
         pNeighAvail,
@@ -4601,9 +5017,9 @@ fn decode_cabac_intra_or_ipcm(
 #[inline(always)]
 fn decode_cabac_residual_and_eos(
     pCtx: &mut SliceCtx<'_>,
-    pNalCur: &mut SNalUnit,
+    pBsRd: &mut BsReader,
     dq: &mut DqLayerState,
-    pDec: &mut SPicture,
+    pDec: &mut PicWriter,
     pNeighAvail: &mut SWelsNeighAvail,
     pNonZeroCount: &mut [u8; 48],
     scaled_tcoeff_mb: &mut [i16; 384],
@@ -4627,15 +5043,15 @@ fn decode_cabac_residual_and_eos(
     if ret != ERR_NONE {
         return ret;
     }
-    finish_cabac_mb_eos(pCtx, pNalCur, uiEosFlag)
+    finish_cabac_mb_eos(pCtx, pBsRd, uiEosFlag)
 }
 
 pub fn WelsDecodeMbCabacISliceBaseMode0(
     pCtx: &mut SliceCtx<'_>,
-    pNalCur: &mut SNalUnit,
+    pBsRd: &mut BsReader,
     dq: &mut DqLayerState,
-    pDec: &mut SPicture,
-    _pRefs: &SliceRefTable<'_>,
+    pDec: &mut PicWriter,
+    _pRefs: &SliceRefBindings,
     uiEosFlag: &mut u32,
     scaled_tcoeff: &mut [i16; 384],
 ) -> i32 {
@@ -4654,7 +5070,7 @@ pub fn WelsDecodeMbCabacISliceBaseMode0(
 
     match decode_cabac_intra_or_ipcm(
         pCtx,
-        pNalCur,
+        pBsRd,
         dq,
         pDec,
         &mut sNeighAvail,
@@ -4670,7 +5086,7 @@ pub fn WelsDecodeMbCabacISliceBaseMode0(
 
     decode_cabac_residual_and_eos(
         pCtx,
-        pNalCur,
+        pBsRd,
         dq,
         pDec,
         &mut sNeighAvail,
@@ -4682,23 +5098,15 @@ pub fn WelsDecodeMbCabacISliceBaseMode0(
 pub fn WelsDecodeMbCabacISlice(
     pCtx: &mut SliceCtx<'_>,
     dq: &mut DqLayerState,
-    pDec: &mut SPicture,
-    pRefs: &SliceRefTable<'_>,
-    pNalCur: &mut SNalUnit,
+    pDec: &mut PicWriter,
+    pRefs: &SliceRefBindings,
+    pBsRd: &mut BsReader,
     uiEosFlag: &mut u32,
     scaled_tcoeff: &mut [i16; 384],
 ) -> i32 {
     {
         let ret = {
-            WelsDecodeMbCabacISliceBaseMode0(
-                pCtx,
-                pNalCur,
-                dq,
-                pDec,
-                pRefs,
-                uiEosFlag,
-                scaled_tcoeff,
-            )
+            WelsDecodeMbCabacISliceBaseMode0(pCtx, pBsRd, dq, pDec, pRefs, uiEosFlag, scaled_tcoeff)
         };
         if ret != ERR_NONE {
             return ret;
@@ -4710,10 +5118,10 @@ pub fn WelsDecodeMbCabacISlice(
 /// Shared CABAC `BaseMode0` MB decoder for P slices (`IS_B = false`) and B slices (`IS_B = true`).
 fn WelsDecodeMbCabacInterSliceBaseMode0<const IS_B: bool>(
     pCtx: &mut SliceCtx<'_>,
-    pNalCur: &mut SNalUnit,
+    pBsRd: &mut BsReader,
     dq: &mut DqLayerState,
-    pDec: &mut SPicture,
-    pRefs: &SliceRefTable<'_>,
+    pDec: &mut PicWriter,
+    pRefs: &SliceRefBindings,
     skip_avail: (i32, u32, i32, u32),
     uiEosFlag: &mut u32,
     scaled_tcoeff: &mut [i16; 384],
@@ -4752,7 +5160,7 @@ fn WelsDecodeMbCabacInterSliceBaseMode0<const IS_B: bool>(
             let mut pMotionVector = [[[0i16; 2]; 30]; LIST_A];
             let mut pMvdCache = [[[0i16; 2]; 30]; LIST_A];
             let mut pRefIndex = [[0i8; 30]; LIST_A];
-            *pDec.pMbType.get_mut(iMbXy) = if IS_B {
+            *pDec.mb_type_mut(iMbXy) = if IS_B {
                 g_ksInterBMbTypeInfo[uiMbType as usize].iType
             } else {
                 g_ksInterPMbTypeInfo[uiMbType as usize].iType
@@ -4801,7 +5209,7 @@ fn WelsDecodeMbCabacInterSliceBaseMode0<const IS_B: bool>(
     } else {
         match decode_cabac_intra_or_ipcm(
             pCtx,
-            pNalCur,
+            pBsRd,
             dq,
             pDec,
             pNeighAvail,
@@ -4818,7 +5226,7 @@ fn WelsDecodeMbCabacInterSliceBaseMode0<const IS_B: bool>(
 
     decode_cabac_residual_and_eos(
         pCtx,
-        pNalCur,
+        pBsRd,
         dq,
         pDec,
         pNeighAvail,
@@ -4830,9 +5238,9 @@ fn WelsDecodeMbCabacInterSliceBaseMode0<const IS_B: bool>(
 pub fn WelsDecodeMbCabacPSlice(
     pCtx: &mut SliceCtx<'_>,
     dq: &mut DqLayerState,
-    pDec: &mut SPicture,
-    pRefs: &SliceRefTable<'_>,
-    pNalCur: &mut SNalUnit,
+    pDec: &mut PicWriter,
+    pRefs: &SliceRefBindings,
+    pBsRd: &mut BsReader,
     uiEosFlag: &mut u32,
     scaled_tcoeff: &mut [i16; 384],
 ) -> i32 {
@@ -4851,8 +5259,8 @@ pub fn WelsDecodeMbCabacPSlice(
         // its previous use. A B slice below or right of this one compares list-1 motion
         // whenever the reference pictures match, so the unused list gets its defined
         // value: "no reference" and a zero vector.
-        pDec.pRefIndex[LIST_1].get_mut(iMbXy).fill(REF_NOT_IN_LIST);
-        pDec.pMv[LIST_1].get_mut(iMbXy).fill([0; MV_A]);
+        pDec.ref_index_mut(LIST_1, iMbXy).fill(REF_NOT_IN_LIST);
+        pDec.mv_mut(LIST_1, iMbXy).fill([0; MV_A]);
 
         let skip_avail = compute_skip_avail(dq, pDec);
         let mut ret = ParseSkipFlagCabac(
@@ -4869,26 +5277,18 @@ pub fn WelsDecodeMbCabacPSlice(
 
         if uiCode != 0 {
             let mut pMv = [0i16; 2];
-            *pDec.pMbType.get_mut(iMbXy) = MB_TYPE_SKIP;
+            *pDec.mb_type_mut(iMbXy) = MB_TYPE_SKIP;
             let nzc_mb = dq.grid.nzc.get_mut(iMbXy);
             nzc_mb.fill(0);
-            let ref_slice = pDec.pRefIndex[LIST_0].get_mut(iMbXy);
+            let ref_slice = pDec.ref_index_mut(LIST_0, iMbXy);
             ref_slice.fill(0);
 
-            let bIsPending = pCtx.iThreadCount > 1;
-            // Resolve and take the flag in one expression.
-            let is_complete0 = pRefs
-                .resolve_list(LIST_0, 0, Some(&*pDec))
-                .is_some_and(|p| p.bIsComplete || bIsPending);
-            *pCtx.bMbRefConcealed = pCtx.bRPLRError || *pCtx.bMbRefConcealed || !is_complete0;
+            let concealed0 = pRefs.note_ref_used(LIST_0, 0);
+            *pCtx.bMbRefConcealed = pCtx.bRPLRError || *pCtx.bMbRefConcealed || concealed0;
 
             PredPSkipMvFromNeighbor(&mut *dq, &*pDec, &mut pMv);
-            let mv_slice = pDec.pMv[LIST_0].get_mut(iMbXy);
-            let mvd_slice = dq.grid.mvd[LIST_0].get_mut(iMbXy);
-            for i in 0..16 {
-                mv_slice[i] = pMv;
-                mvd_slice[i] = [0, 0];
-            }
+            pDec.mv_mut(LIST_0, iMbXy).fill(pMv);
+            dq.grid.mvd[LIST_0].get_mut(iMbXy).fill([0, 0]);
 
             let last_qp = dq.sLayerInfo.sSliceInLayer.iLastMbQp;
             set_mb_luma_and_chroma_qp(pCtx, dq, iMbXy, last_qp);
@@ -4904,7 +5304,7 @@ pub fn WelsDecodeMbCabacPSlice(
 
         WelsDecodeMbCabacInterSliceBaseMode0::<false>(
             pCtx,
-            pNalCur,
+            pBsRd,
             dq,
             pDec,
             pRefs,
@@ -4917,9 +5317,9 @@ pub fn WelsDecodeMbCabacPSlice(
 pub fn WelsDecodeMbCabacBSlice(
     pCtx: &mut SliceCtx<'_>,
     dq: &mut DqLayerState,
-    pDec: &mut SPicture,
-    pRefs: &SliceRefTable<'_>,
-    pNalCur: &mut SNalUnit,
+    pDec: &mut PicWriter,
+    pRefs: &SliceRefBindings,
+    pBsRd: &mut BsReader,
     uiEosFlag: &mut u32,
     scaled_tcoeff: &mut [i16; 384],
 ) -> i32 {
@@ -4949,29 +5349,21 @@ pub fn WelsDecodeMbCabacBSlice(
         // would walk 16 rows per macroblock and write past the allocation.
         dq.grid.direct.get_mut(iMbXy).fill(0);
 
-        let bIsPending = pCtx.iThreadCount > 1;
-
         if uiCode != 0 {
             let mut pMv = [[0i16; 2]; 2];
             let mut ref_idx = [0i8; 2];
             let mut subMbType = 0u32;
 
-            *pDec.pMbType.get_mut(iMbXy) = MB_TYPE_SKIP | MB_TYPE_DIRECT;
+            *pDec.mb_type_mut(iMbXy) = MB_TYPE_SKIP | MB_TYPE_DIRECT;
             let nzc_mb = dq.grid.nzc.get_mut(iMbXy);
             nzc_mb.fill(0);
-            pDec.pRefIndex[LIST_0].get_mut(iMbXy).fill(0);
-            pDec.pRefIndex[LIST_1].get_mut(iMbXy).fill(0);
+            pDec.ref_index_mut(LIST_0, iMbXy).fill(0);
+            pDec.ref_index_mut(LIST_1, iMbXy).fill(0);
 
-            let is_complete0 = pRefs
-                .resolve_list(LIST_0, 0, Some(&*pDec))
-                .is_some_and(|p| p.bIsComplete || bIsPending);
-            let is_complete1 = pRefs
-                .resolve_list(LIST_1, 0, Some(&*pDec))
-                .is_some_and(|p| p.bIsComplete || bIsPending);
-            *pCtx.bMbRefConcealed =
-                pCtx.bRPLRError || *pCtx.bMbRefConcealed || !is_complete0 || !is_complete1;
-
-            if *pCtx.bMbRefConcealed {
+            let c0 = pRefs.note_ref_used(LIST_0, 0);
+            let c1 = pRefs.note_ref_used(LIST_1, 0);
+            if pRefs.rplr_error || c0 || c1 || *pCtx.bMbRefConcealed {
+                *pCtx.bMbRefConcealed = true;
                 return GENERATE_ERROR_NO(ERR_LEVEL_SLICE_DATA, ERR_INFO_REFERENCE_PIC_LOST);
             }
 
@@ -4987,7 +5379,6 @@ pub fn WelsDecodeMbCabacBSlice(
                     pCtx,
                     &mut *dq,
                     &mut *pDec,
-                    pRefs,
                     &mut pMv,
                     &mut ref_idx,
                     &mut subMbType,
@@ -4999,14 +5390,21 @@ pub fn WelsDecodeMbCabacBSlice(
                 ret = PredBDirectTemporal(
                     pCtx,
                     &mut *dq,
-                    pDec,
-                    pRefs,
+                    &mut *pDec,
                     &mut pMv,
                     &mut ref_idx,
                     &mut subMbType,
                 );
                 if ret != ERR_NONE {
                     return ret;
+                }
+            }
+            if pRefs.needs_ref_tracking() {
+                let r_mb = pDec.ref_index_ref(LIST_0, iMbXy);
+                for &c in &[0usize, 2, 8, 10] {
+                    if r_mb[c] >= 0 {
+                        let _ = pRefs.note_ref_used(LIST_0, r_mb[c]);
+                    }
                 }
             }
 
@@ -5024,7 +5422,7 @@ pub fn WelsDecodeMbCabacBSlice(
 
         WelsDecodeMbCabacInterSliceBaseMode0::<true>(
             pCtx,
-            pNalCur,
+            pBsRd,
             dq,
             pDec,
             pRefs,
@@ -5039,86 +5437,58 @@ pub fn WelsDecodeMbCabacBSlice(
 // Top-Level Slice Decoding Orchestrators
 // ============================================================================
 
-pub fn WelsDecodeSlice(
-    pCtx: &mut SWelsDecoderContext,
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_slice_worker<'a>(
+    pCtx: &mut SliceCtx<'_>,
     pCurDqLayer: &mut DqLayerState,
-    _bFirstSliceInLayer: bool,
-    nal_idx: Option<usize>,
+    pDec: &mut PicWriter,
+    pRefs: &'a SliceRefBindings,
+    pBsRd: &mut BsReader,
+    coeff_buf: &mut [[i16; 384]; RECON_COEFF_BATCH],
     bReconstruct: bool,
+    is_ref_nal: bool,
+    max_inline_deblock_row: usize,
+    allow_progressive_publish: bool,
+    slice_recon_damaged: &mut bool,
 ) -> i32 {
     pCurDqLayer.sLayerInfo.sSliceInLayer.iTotalMbInCurSlice = 0;
     pCurDqLayer.sLayerInfo.sSliceInLayer.iReconFailMbCount = -1;
+    debug_assert!(
+        pRefs
+            .ref_list
+            .iter()
+            .flatten()
+            .flatten()
+            .all(|r| !std::ptr::eq(r.pic(), pDec.pic())),
+        "destination picture must never alias a reference picture"
+    );
 
-    let pDecMbFunc: PWelsDecMbFunc = if active_pps(&pCtx.sSpsPpsCtx, pCtx.active_pps)
-        .is_some_and(|pps| pps.bEntropyCodingModeFlag)
-    {
-        if pCurDqLayer
-            .sLayerInfo
-            .sSliceInLayer
-            .sSliceHeaderExt
-            .sSliceHeader
-            .eSliceType
-            == EWelsSliceType::P_SLICE
-        {
-            WelsDecodeMbCabacPSlice
-        } else if pCurDqLayer
-            .sLayerInfo
-            .sSliceInLayer
-            .sSliceHeaderExt
-            .sSliceHeader
-            .eSliceType
-            == EWelsSliceType::B_SLICE
-        {
-            WelsDecodeMbCabacBSlice
-        } else {
-            WelsDecodeMbCabacISlice
-        }
-    } else {
-        if pCurDqLayer
-            .sLayerInfo
-            .sSliceInLayer
-            .sSliceHeaderExt
-            .sSliceHeader
-            .eSliceType
-            == EWelsSliceType::P_SLICE
-        {
-            WelsDecodeMbCavlcPSlice
-        } else if pCurDqLayer
-            .sLayerInfo
-            .sSliceInLayer
-            .sSliceHeaderExt
-            .sSliceHeader
-            .eSliceType
-            == EWelsSliceType::B_SLICE
-        {
-            WelsDecodeMbCavlcBSlice
-        } else {
-            WelsDecodeMbCavlcISlice
-        }
-    };
-
-    // `pSliceHeader->pPps` in decode_slice.cpp; the slice header stores it opaquely.
-    let bConstrainedIntra = pps_of(
-        &pCtx.sSpsPpsCtx,
-        pCurDqLayer
-            .sLayerInfo
-            .sSliceInLayer
-            .sSliceHeaderExt
-            .sSliceHeader
-            .pps_id,
-    )
-    .is_some_and(|pps| pps.bConstainedIntraPredFlag);
-    pCtx.eIntraPredConstraint = IntraPredConstraint::from_flag(bConstrainedIntra);
-
-    pCtx.eSliceType = pCurDqLayer
+    let slice_type = pCurDqLayer
         .sLayerInfo
         .sSliceInLayer
         .sSliceHeaderExt
         .sSliceHeader
         .eSliceType;
-    if pps_of(&pCtx.sSpsPpsCtx, pCurDqLayer.sLayerInfo.pps_id)
-        .is_some_and(|pps| pps.bEntropyCodingModeFlag)
-    {
+
+    let pDecMbFunc: PWelsDecMbFunc = if pCtx.pps.bEntropyCodingModeFlag {
+        if slice_type == EWelsSliceType::P_SLICE {
+            WelsDecodeMbCabacPSlice
+        } else if slice_type == EWelsSliceType::B_SLICE {
+            WelsDecodeMbCabacBSlice
+        } else {
+            WelsDecodeMbCabacISlice
+        }
+    } else if slice_type == EWelsSliceType::P_SLICE {
+        WelsDecodeMbCavlcPSlice
+    } else if slice_type == EWelsSliceType::B_SLICE {
+        WelsDecodeMbCavlcBSlice
+    } else {
+        WelsDecodeMbCavlcISlice
+    };
+
+    pCtx.eIntraPredConstraint = IntraPredConstraint::from_flag(pCtx.pps.bConstainedIntraPredFlag);
+    pCtx.eSliceType = slice_type;
+    if pCtx.pps.bEntropyCodingModeFlag {
         let iQp = pCurDqLayer
             .sLayerInfo
             .sSliceInLayer
@@ -5132,100 +5502,179 @@ pub fn WelsDecodeSlice(
             .sSliceHeader
             .iCabacInitIdc;
         WelsCabacContextInit(
-            &mut pCtx.pCabacCtx,
+            pCtx.pCabacCtx,
             pCurDqLayer.sLayerInfo.sSliceInLayer.eSliceType,
             iCabacInitIdc,
             iQp,
         );
         pCurDqLayer.sLayerInfo.sSliceInLayer.iLastDeltaQp = 0;
-        let err = match nal_idx
-            .and_then(|i| cur_au(&mut pCtx.access_unit).and_then(|au| au.node_mut(i)))
-        {
-            Some(nal) => {
-                let reader = &mut nal.sNalData.sVclNal.sSliceBitsRead;
-                InitCabacDecEngineFromBS(&mut pCtx.sCabacDecEngine, reader, &pCtx.sRawData)
-            }
-            None => return ERR_NONE,
-        };
+        let err = InitCabacDecEngineFromBS(pCtx.sCabacDecEngine, pBsRd, pCtx.sRawData);
         if err != ERR_NONE {
             return err;
         }
     }
-    WelsCalcDeqCoeffScalingList(pCtx, Some(&*pCurDqLayer));
-    let bEcEnabled = pCtx.pParam.eEcActiveIdc
-        != crate::decoder::error_concealment::ERROR_CON_IDC::ERROR_CON_DISABLE;
 
-    let (pDec, pRefs, mut view, nal, coeff_buf) = slice_split_decode(pCtx, nal_idx);
-    let Some(pNalCur) = nal else {
-        return ERR_NONE;
-    };
-    let Some(pDec) = pDec else {
-        return GENERATE_ERROR_NO(ERR_LEVEL_SLICE_DATA, ERR_INFO_REF_COUNT_OVERFLOW);
-    };
-    let pCtx = &mut view;
-    let slice_refs = SliceRefTable::new(
-        pRefs,
-        &pCtx.sRefPic.pRefList,
-        pCtx.eSliceType,
-        pCurDqLayer
-            .sLayerInfo
-            .sSliceInLayer
-            .sSliceHeaderExt
-            .sSliceHeader
-            .uiRefCount,
-    );
+    let bEcEnabled = pCtx.bEcActive;
 
-    let mut iNextMbXyIndex = pCurDqLayer
-        .sLayerInfo
-        .sSliceInLayer
-        .sSliceHeaderExt
-        .sSliceHeader
-        .iFirstMbInSlice;
+    let (filter_idc, e_slice_type, alpha_offset, beta_offset, first_mb) = {
+        let slice = &pCurDqLayer.sLayerInfo.sSliceInLayer;
+        let sh = &slice.sSliceHeaderExt.sSliceHeader;
+        (
+            sh.uiDisableDeblockingFilterIdc,
+            slice.eSliceType,
+            sh.iSliceAlphaC0Offset,
+            sh.iSliceBetaOffset,
+            sh.iFirstMbInSlice,
+        )
+    };
+    let mb_w = pCurDqLayer.iMbWidth.max(0) as usize;
+    let mb_h = pCurDqLayer.iMbHeight.max(0) as usize;
+
+    let mut iNextMbXyIndex = first_mb;
     if pCurDqLayer.iMbWidth > 0 {
         pCurDqLayer.iMbX = iNextMbXyIndex % pCurDqLayer.iMbWidth;
         pCurDqLayer.iMbY = iNextMbXyIndex / pCurDqLayer.iMbWidth;
     }
     pCurDqLayer.iMbXyIndex = iNextMbXyIndex;
     pCurDqLayer.sLayerInfo.sSliceInLayer.iMbSkipRun = -1;
-    let iSliceIdc = (pCurDqLayer
-        .sLayerInfo
-        .sSliceInLayer
-        .sSliceHeaderExt
-        .sSliceHeader
-        .iFirstMbInSlice
-        << 7)
-        + pCurDqLayer.uiLayerDqId as i32;
+    let iSliceIdc = (first_mb << 7) + pCurDqLayer.uiLayerDqId as i32;
 
-    let kiCountNumMb = pCtx
-        .sps_of(
-            pCurDqLayer
-                .sLayerInfo
-                .sSliceInLayer
-                .sSliceHeaderExt
-                .sSliceHeader
-                .sps_ref,
-        )
-        .map_or(0, |sps| sps.uiTotalMbCount as i32);
+    let kiCountNumMb = pCtx.sps.uiTotalMbCount as i32;
 
     let bDoRecon = bReconstruct
         && !pCtx.bParseOnly
-        && (pCtx.sSpsPpsCtx.bAvcBasedFlag
-            || (pCurDqLayer.iMbWidth << 4) == pCtx.iCurSeqIntervalMaxPicWidth);
+        && (pCtx.bAvcBasedFlag || (pCurDqLayer.iMbWidth << 4) == pCtx.iCurSeqIntervalMaxPicWidth);
     let recon_flags = SliceReconFlags {
         is_p_slice: pCtx.eSliceType == EWelsSliceType::P_SLICE,
-        sps_ok: pCtx.active_sps().is_some(),
-        weighted_bipred_idc_is_1: pCtx
-            .pps_of(pCurDqLayer.sLayerInfo.pps_id)
-            .is_some_and(|p| p.uiWeightedBipredIdc == 1),
-        ref_pics_ok: CheckRefPics(pCtx),
+        weighted_bipred_idc_is_1: pCtx.pps.uiWeightedBipredIdc == 1,
+        ref_pics_ok: pRefs.ref_pics_ok,
     };
 
-    // Micro-batch entropy decoding and sample reconstruction in bursts of up to
-    // 512 MBs / 128 coded-MB coefficient blocks (96 KiB, L2-resident). Zero-CBP
-    // MBs consume no coefficient slot, so entropy tables and inter-MB memory-level
-    // parallelism stay hot without a 6+ MB per-frame `scaled_tcoeff` allocation.
+    let is_ipb = e_slice_type == EWelsSliceType::I_SLICE as u8
+        || e_slice_type == EWelsSliceType::P_SLICE as u8
+        || e_slice_type == EWelsSliceType::B_SLICE as u8;
+    let is_p = e_slice_type == EWelsSliceType::P_SLICE as u8;
+    let is_b = e_slice_type == EWelsSliceType::B_SLICE as u8;
+    let clear_l0 = !is_p && !is_b && pCurDqLayer.ref_pic_written[LIST_0];
+    let clear_l1 = !is_b && pCurDqLayer.ref_pic_written[LIST_1];
+    let need_record_ref = bDoRecon
+        && is_ipb
+        && (filter_idc == 0 || filter_idc == 2)
+        && (is_p || is_b || clear_l0 || clear_l1);
+    let ref_lut0 = if need_record_ref {
+        build_ref_tag_lut256(&pRefs.ref_tag_lut[LIST_0])
+    } else {
+        [0u8; 256]
+    };
+    let ref_lut1 = if need_record_ref && is_b {
+        build_ref_tag_lut256(&pRefs.ref_tag_lut[LIST_1])
+    } else {
+        [0u8; 256]
+    };
+    let mut ref_written_end = 0usize;
+    let mut slice_idx: u16 = 0;
+    let mut slice_recon_end_mb = pCurDqLayer.row_state.contiguous_recon_end_mb;
+
+    if bDoRecon {
+        let params = SliceDeblockParams {
+            filter_idc: filter_idc as i8,
+            slice_type: e_slice_type,
+            alpha_offset: alpha_offset as i8,
+            beta_offset: beta_offset as i8,
+        };
+        let sp = &mut pCurDqLayer.row_state.slice_params;
+        slice_idx = if sp.last().is_some_and(|p| *p == params) {
+            (sp.len() - 1) as u16
+        } else if let Some(pos) = sp.iter().position(|p| *p == params) {
+            pos as u16
+        } else if sp.len() < u16::MAX as usize {
+            let idx = sp.len() as u16;
+            sp.push(params);
+            idx
+        } else {
+            (sp.len() - 1) as u16
+        };
+
+        if mb_w > 0 && first_mb >= 0 {
+            let first_mb_u = first_mb as usize;
+            if first_mb_u < slice_recon_end_mb {
+                slice_recon_end_mb = first_mb_u;
+            }
+        }
+
+        if need_record_ref {
+            if is_p || is_b {
+                if first_mb != 0 && pCurDqLayer.ref_pic_dirty[LIST_0] {
+                    pCurDqLayer.ref_picture[LIST_0].as_mut_slice().fill([0; 4]);
+                    pCurDqLayer.ref_pic_dirty[LIST_0] = false;
+                }
+                pCurDqLayer.ref_pic_written[LIST_0] = true;
+            }
+            if is_b {
+                if first_mb != 0 && pCurDqLayer.ref_pic_dirty[LIST_1] {
+                    pCurDqLayer.ref_picture[LIST_1].as_mut_slice().fill([0; 4]);
+                    pCurDqLayer.ref_pic_dirty[LIST_1] = false;
+                }
+                pCurDqLayer.ref_pic_written[LIST_1] = true;
+            }
+        }
+    }
+
+    let can_inline_deblock = bDoRecon
+        && is_ipb
+        && filter_idc <= 2
+        && pDec.pic().has_planes()
+        && mb_w > 0
+        && mb_h > 0
+        && first_mb >= 0
+        && first_mb as usize == pCurDqLayer.row_state.contiguous_recon_end_mb;
+
+    let finish_ref_pic_dirty = |dq: &mut DqLayerState, written_end: usize| {
+        if !(bDoRecon && need_record_ref && first_mb == 0) {
+            return;
+        }
+        let dq_len = dq.ref_picture[LIST_0].as_slice().len();
+        if (is_p || is_b) && dq.ref_pic_dirty[LIST_0] {
+            if written_end < dq_len {
+                dq.ref_picture[LIST_0].as_mut_slice()[written_end..].fill([0; 4]);
+            }
+            dq.ref_pic_dirty[LIST_0] = false;
+        }
+        if is_b && dq.ref_pic_dirty[LIST_1] {
+            if written_end < dq_len {
+                dq.ref_picture[LIST_1].as_mut_slice()[written_end..].fill([0; 4]);
+            }
+            dq.ref_pic_dirty[LIST_1] = false;
+        }
+    };
+
+    let advance_inline_rows = |dq: &mut DqLayerState, pDec: &mut PicWriter, recon_end_mb: usize| {
+        if !can_inline_deblock {
+            return;
+        }
+        advance_inline_rows(
+            dq,
+            pDec,
+            recon_end_mb,
+            mb_w,
+            mb_h,
+            filter_idc,
+            max_inline_deblock_row,
+            is_ref_nal,
+            allow_progressive_publish,
+        );
+    };
+
+    // Micro-batch entropy decode and reconstruction so CABAC state stays hot in
+    // registers/L1 during parsing and IDCT/MC stay hot during reconstruction,
+    // while hoisting all reference plane waits/resolutions to once per batch.
+    // Flush at every MB row boundary (or 128 coded MBs / 512 total MBs) so
+    // inline row deblocking, border expansion, and progressive publication
+    // happen immediately after each completed MB row.
     const MB_BATCH: usize = 512;
     static EMPTY_TCOEFF: [i16; 384] = [0i16; 384];
+    static EMPTY_BATCH_REFS: BatchRefPlanes<'static> = BatchRefPlanes::empty();
+
     #[derive(Copy, Clone)]
     struct PendingRecon {
         mb_xy: i32,
@@ -5235,25 +5684,39 @@ pub fn WelsDecodeSlice(
         coeff_slot: i16,
     }
 
-    let mut uiEosFlag: u32 = 0;
-    let mut pending = [PendingRecon {
-        mb_xy: 0,
-        mb_x: 0,
-        mb_y: 0,
-        mb_count: 0,
-        coeff_slot: -1,
-    }; MB_BATCH];
-    let mut pending_len = 0usize;
-    let mut coeff_used = 0usize;
-    let mut flushed_any = false;
+    struct BatchReconCfg<'a> {
+        recon_flags: SliceReconFlags,
+        slice_idx: u16,
+        first_mb: i32,
+        is_p: bool,
+        is_b: bool,
+        clear_l0: bool,
+        clear_l1: bool,
+        need_record_ref: bool,
+        can_inline_deblock: bool,
+        ref_lut0: &'a [u8; 256],
+        ref_lut1: &'a [u8; 256],
+    }
 
-    let flush_batch = |pCtx: &mut SliceCtx<'_>,
-                       dq: &mut DqLayerState,
-                       pDec: &mut SPicture,
-                       pending: &[PendingRecon],
-                       coeff_buf: &[[i16; 384]; RECON_COEFF_BATCH]| {
+    #[inline(never)]
+    fn reconstruct_pending_batch(
+        cfg: &BatchReconCfg<'_>,
+        pCtx: &mut SliceCtx<'_>,
+        dq: &mut DqLayerState,
+        pDec: &mut PicWriter,
+        batch: &[PendingRecon],
+        coeff_buf: &[[i16; 384]; RECON_COEFF_BATCH],
+        batch_refs: &BatchRefPlanes<'_>,
+        written_end: &mut usize,
+        recon_end_mb: &mut usize,
+    ) {
         let (saved_xy, saved_x, saved_y) = (dq.iMbXyIndex, dq.iMbX, dq.iMbY);
-        for item in pending {
+        let has_planes = pDec.pic().has_planes();
+        let (mut dst_planes, meta) = pDec.tail_planes_and_all_mb_meta();
+        let mut done_len = 0usize;
+        let start_xy = batch[0].mb_xy as usize;
+        let mut contiguous = true;
+        for (idx, &item) in batch.iter().enumerate() {
             if dq.sLayerInfo.sSliceInLayer.iReconFailMbCount >= 0 {
                 break;
             }
@@ -5268,19 +5731,213 @@ pub fn WelsDecodeSlice(
             let recon_ret = WelsTargetMbConstruction(
                 pCtx,
                 dq,
-                Some(&mut *pDec),
-                &slice_refs,
-                recon_flags,
+                has_planes,
+                &mut dst_planes,
+                &meta,
+                batch_refs,
+                cfg.recon_flags,
                 tc,
             );
             if recon_ret != ERR_NONE {
                 dq.sLayerInfo.sSliceInLayer.iReconFailMbCount = item.mb_count;
                 break;
             }
+            if item.mb_xy as usize != start_xy + idx {
+                contiguous = false;
+            }
+            done_len = idx + 1;
+        }
+        if done_len > 0 {
+            if contiguous {
+                let end_xy = start_xy + done_len;
+                dq.row_state.mb_slice_idx.as_mut_slice()[start_xy..end_xy].fill(cfg.slice_idx);
+                if cfg.can_inline_deblock && start_xy <= *recon_end_mb && *recon_end_mb < end_xy {
+                    *recon_end_mb = end_xy;
+                }
+                if cfg.need_record_ref {
+                    let mb_types = &meta.mb_type[start_xy..end_xy];
+                    if cfg.is_b {
+                        let r0s = &meta.ref_index[LIST_0][start_xy..end_xy];
+                        let r1s = &meta.ref_index[LIST_1][start_xy..end_xy];
+                        let [rp0, rp1] = &mut dq.ref_picture;
+                        let dst0 = &mut rp0.as_mut_slice()[start_xy..end_xy];
+                        let dst1 = &mut rp1.as_mut_slice()[start_xy..end_xy];
+                        for (((dst0_i, dst1_i), &mb_type), (r0, r1)) in dst0
+                            .iter_mut()
+                            .zip(dst1.iter_mut())
+                            .zip(mb_types)
+                            .zip(r0s.iter().zip(r1s))
+                        {
+                            if IS_INTRA(mb_type) {
+                                *dst0_i = [0; 4];
+                                *dst1_i = [0; 4];
+                            } else {
+                                *dst0_i = resolve_mb_ref_pics_lut256(r0, cfg.ref_lut0);
+                                *dst1_i = resolve_mb_ref_pics_lut256(r1, cfg.ref_lut1);
+                            }
+                        }
+                    } else if cfg.is_p {
+                        let r0s = &meta.ref_index[LIST_0][start_xy..end_xy];
+                        let dst0 = &mut dq.ref_picture[LIST_0].as_mut_slice()[start_xy..end_xy];
+                        for ((dst0_i, &mb_type), r0) in dst0.iter_mut().zip(mb_types).zip(r0s) {
+                            *dst0_i = if IS_INTRA(mb_type) {
+                                [0; 4]
+                            } else {
+                                resolve_mb_ref_pics_lut256(r0, cfg.ref_lut0)
+                            };
+                        }
+                        if cfg.clear_l1 {
+                            dq.ref_picture[LIST_1].as_mut_slice()[start_xy..end_xy].fill([0; 4]);
+                        }
+                    } else {
+                        if cfg.clear_l0 {
+                            dq.ref_picture[LIST_0].as_mut_slice()[start_xy..end_xy].fill([0; 4]);
+                        }
+                        if cfg.clear_l1 {
+                            dq.ref_picture[LIST_1].as_mut_slice()[start_xy..end_xy].fill([0; 4]);
+                        }
+                    }
+                    if cfg.first_mb == 0 && start_xy <= *written_end && *written_end < end_xy {
+                        *written_end = end_xy;
+                    }
+                }
+            } else {
+                for item in &batch[..done_len] {
+                    let mb_xy = item.mb_xy as usize;
+                    *dq.row_state.mb_slice_idx.get_mut(mb_xy) = cfg.slice_idx;
+                    if cfg.need_record_ref {
+                        let mb_type = meta.mb_type[mb_xy];
+                        let ref0 = &meta.ref_index[LIST_0][mb_xy];
+                        let ref1 = &meta.ref_index[LIST_1][mb_xy];
+                        record_mb_ref_pics_entry(
+                            cfg.is_p,
+                            cfg.is_b,
+                            cfg.clear_l0,
+                            cfg.clear_l1,
+                            cfg.ref_lut0,
+                            cfg.ref_lut1,
+                            dq,
+                            mb_type,
+                            ref0,
+                            ref1,
+                            mb_xy,
+                        );
+                        if cfg.first_mb == 0 && mb_xy == *written_end {
+                            *written_end = mb_xy + 1;
+                        }
+                    }
+                    if cfg.can_inline_deblock && mb_xy == *recon_end_mb {
+                        *recon_end_mb = mb_xy + 1;
+                    }
+                }
+            }
         }
         dq.iMbXyIndex = saved_xy;
         dq.iMbX = saved_x;
         dq.iMbY = saved_y;
+    }
+
+    let batch_cfg = BatchReconCfg {
+        recon_flags,
+        slice_idx,
+        first_mb,
+        is_p,
+        is_b,
+        clear_l0,
+        clear_l1,
+        need_record_ref,
+        can_inline_deblock,
+        ref_lut0: &ref_lut0,
+        ref_lut1: &ref_lut1,
+    };
+
+    let mut uiEosFlag: u32 = 0;
+    let mut pending = [PendingRecon {
+        mb_xy: 0,
+        mb_x: 0,
+        mb_y: 0,
+        mb_count: 0,
+        coeff_slot: -1,
+    }; MB_BATCH];
+    let mut pending_len = 0usize;
+    let mut coeff_used = 0usize;
+    let mut flushed_any = false;
+    let mut cur_max_qpel = [[i32::MIN; MAX_DPB_COUNT]; LIST_A];
+
+    const PADDING_LENGTH: i32 = 32;
+    let max_clip_y = ((pCurDqLayer.iMbHeight << 4) + PADDING_LENGTH - 19) * 4;
+    let mut in_flight_mask = if bDoRecon && (is_p || is_b) {
+        pRefs.refresh_in_flight_mask(is_p, is_b)
+    } else {
+        [0; LIST_A]
+    };
+    let mut track_in_flight = (in_flight_mask[0] | in_flight_mask[1]) != 0;
+    let mut batch_refs: BatchRefPlanes<'a> = BatchRefPlanes::empty();
+    // Skips the out-of-line `fill_cached_full` call and active-ref loop on rows 1..N once resolved.
+    let mut full_refs_ready = false;
+
+    let flush_batch = |pCtx: &mut SliceCtx<'_>,
+                       dq: &mut DqLayerState,
+                       pDec: &mut PicWriter,
+                       pRefs: &'a SliceRefBindings,
+                       batch: &[PendingRecon],
+                       coeff_buf: &[[i16; 384]; RECON_COEFF_BATCH],
+                       batch_refs: &mut BatchRefPlanes<'a>,
+                       full_refs_ready: &mut bool,
+                       in_flight_mask: &mut [u32; LIST_A],
+                       track_in_flight: &mut bool,
+                       cur_max_qpel: &mut [[i32; MAX_DPB_COUNT]; LIST_A],
+                       written_end: &mut usize,
+                       recon_end_mb: &mut usize| {
+        if batch.is_empty() {
+            return;
+        }
+        if !(is_p || is_b) {
+            reconstruct_pending_batch(
+                &batch_cfg,
+                pCtx,
+                dq,
+                pDec,
+                batch,
+                coeff_buf,
+                &EMPTY_BATCH_REFS,
+                written_end,
+                recon_end_mb,
+            );
+        } else if *track_in_flight {
+            let req_rows = finalize_batch_req_rows(pRefs, in_flight_mask, cur_max_qpel);
+            *cur_max_qpel = [[i32::MIN; MAX_DPB_COUNT]; LIST_A];
+            batch_refs.update_for_batch(pRefs, &req_rows, in_flight_mask, is_p, is_b);
+            reconstruct_pending_batch(
+                &batch_cfg,
+                pCtx,
+                dq,
+                pDec,
+                batch,
+                coeff_buf,
+                batch_refs,
+                written_end,
+                recon_end_mb,
+            );
+            *in_flight_mask = pRefs.refresh_in_flight_mask(is_p, is_b);
+            *track_in_flight = (in_flight_mask[0] | in_flight_mask[1]) != 0;
+        } else {
+            if !*full_refs_ready {
+                batch_refs.fill_cached_full(pRefs, is_p, is_b);
+                *full_refs_ready = true;
+            }
+            reconstruct_pending_batch(
+                &batch_cfg,
+                pCtx,
+                dq,
+                pDec,
+                batch,
+                coeff_buf,
+                batch_refs,
+                written_end,
+                recon_end_mb,
+            );
+        }
     };
 
     loop {
@@ -5294,9 +5951,9 @@ pub fn WelsDecodeSlice(
         let iRet = pDecMbFunc(
             pCtx,
             pCurDqLayer,
-            &mut *pDec,
-            &slice_refs,
-            pNalCur,
+            pDec,
+            pRefs,
+            pBsRd,
             &mut uiEosFlag,
             &mut coeff_buf[slot_idx],
         );
@@ -5308,11 +5965,27 @@ pub fn WelsDecodeSlice(
             if bDoRecon {
                 if bEcEnabled {
                     if pending_len > 0 {
-                        flush_batch(pCtx, pCurDqLayer, pDec, &pending[..pending_len], coeff_buf);
+                        flush_batch(
+                            pCtx,
+                            pCurDqLayer,
+                            pDec,
+                            pRefs,
+                            &pending[..pending_len],
+                            coeff_buf,
+                            &mut batch_refs,
+                            &mut full_refs_ready,
+                            &mut in_flight_mask,
+                            &mut track_in_flight,
+                            &mut cur_max_qpel,
+                            &mut ref_written_end,
+                            &mut slice_recon_end_mb,
+                        );
+                        advance_inline_rows(pCurDqLayer, pDec, slice_recon_end_mb);
                     }
                 } else if flushed_any {
-                    pDec.bSliceReconDamaged = true;
+                    *slice_recon_damaged = true;
                 }
+                finish_ref_pic_dirty(pCurDqLayer, ref_written_end);
             }
             return iRet;
         }
@@ -5320,7 +5993,7 @@ pub fn WelsDecodeSlice(
         let cur_mb_count = pCurDqLayer.sLayerInfo.sSliceInLayer.iTotalMbInCurSlice;
         if bDoRecon && pCurDqLayer.sLayerInfo.sSliceInLayer.iReconFailMbCount < 0 {
             let mb_xy = iNextMbXyIndex as usize;
-            let mb_type = *pDec.pMbType.get(mb_xy);
+            let mb_type = pDec.mb_type(mb_xy);
             let cbp = *pCurDqLayer.grid.cbp.get(mb_xy);
             let coeff_slot =
                 if mb_type != MB_TYPE_INTRA_PCM && (cbp != 0 || mb_type == MB_TYPE_INTRA16x16) {
@@ -5338,8 +6011,40 @@ pub fn WelsDecodeSlice(
                 coeff_slot,
             };
             pending_len += 1;
-            if pending_len == MB_BATCH || coeff_used == RECON_COEFF_BATCH {
-                flush_batch(pCtx, pCurDqLayer, pDec, &pending[..pending_len], coeff_buf);
+
+            if track_in_flight {
+                let meta = pDec.all_mb_meta();
+                accumulate_mb_ref_qpel(
+                    &in_flight_mask,
+                    max_clip_y,
+                    pCurDqLayer,
+                    &meta,
+                    recon_flags.is_p_slice,
+                    recon_flags.ref_pics_ok,
+                    mb_xy,
+                    pCurDqLayer.iMbY,
+                    &mut cur_max_qpel,
+                );
+            }
+
+            let at_row_end = can_inline_deblock && (pCurDqLayer.iMbX + 1 == pCurDqLayer.iMbWidth);
+            if pending_len == MB_BATCH || coeff_used == RECON_COEFF_BATCH || at_row_end {
+                flush_batch(
+                    pCtx,
+                    pCurDqLayer,
+                    pDec,
+                    pRefs,
+                    &pending[..pending_len],
+                    coeff_buf,
+                    &mut batch_refs,
+                    &mut full_refs_ready,
+                    &mut in_flight_mask,
+                    &mut track_in_flight,
+                    &mut cur_max_qpel,
+                    &mut ref_written_end,
+                    &mut slice_recon_end_mb,
+                );
+                advance_inline_rows(pCurDqLayer, pDec, slice_recon_end_mb);
                 flushed_any = true;
                 pending_len = 0;
                 coeff_used = 0;
@@ -5362,8 +6067,26 @@ pub fn WelsDecodeSlice(
         pCurDqLayer.iMbXyIndex = iNextMbXyIndex;
     }
 
-    if bDoRecon && pending_len > 0 {
-        flush_batch(pCtx, pCurDqLayer, pDec, &pending[..pending_len], coeff_buf);
+    if bDoRecon {
+        if pending_len > 0 {
+            flush_batch(
+                pCtx,
+                pCurDqLayer,
+                pDec,
+                pRefs,
+                &pending[..pending_len],
+                coeff_buf,
+                &mut batch_refs,
+                &mut full_refs_ready,
+                &mut in_flight_mask,
+                &mut track_in_flight,
+                &mut cur_max_qpel,
+                &mut ref_written_end,
+                &mut slice_recon_end_mb,
+            );
+            advance_inline_rows(pCurDqLayer, pDec, slice_recon_end_mb);
+        }
+        finish_ref_pic_dirty(pCurDqLayer, ref_written_end);
     }
 
     ERR_NONE
@@ -5372,12 +6095,15 @@ pub fn WelsDecodeSlice(
 use crate::decoder::cabac_decoder::{
     InitCabacDecEngineFromBS, RestoreCabacDecEngineToBS, WelsCabacContextInit,
 };
-use crate::decoder::deblocking::{WelsDeblockingFilterSlice, WelsRecordRefPicturesSlice};
+use crate::decoder::deblocking::{
+    WelsRecordRefPicturesSlice, build_ref_tag_lut256, deblock_mb_row_bands, expand_mb_row_planes,
+    record_mb_ref_pics_entry, resolve_mb_ref_pics_lut256,
+};
 use crate::decoder::dec_golomb::{
     BsGetBits, BsGetOneBit, BsGetSe, BsGetUe, g_kuiInterCbpTable, g_kuiInterCbpTable400,
 };
 pub use crate::decoder::dec_golomb::{g_kuiIntra4x4CbpTable, g_kuiIntra4x4CbpTable400};
-use crate::decoder::decoder_context::{parse_only, pic_split};
+use crate::decoder::decoder_core::SliceDeblockParams;
 use crate::decoder::mv_pred::{
     PredBDirectTemporal, PredMvBDirectSpatial, PredPSkipMvFromNeighbor, REF_NOT_IN_LIST, SubMbType,
 };
@@ -5400,154 +6126,126 @@ use crate::decoder::parse_mb_syn_cavlc::{
 mod tests {
     use super::*;
     use crate::decoder::decoder_context::SpsRef;
+    use crate::decoder::frame_job::WorkerState;
+    use crate::decoder::parameter_sets::{SPps, SSps};
 
     #[test]
-    fn test_wels_target_slice_construction_null_layer() {
-        {
-            {
-                let mut ctx = SWelsDecoderContext::new_boxed();
-                assert_eq!(
-                    crate::decoder::decoder_core::WelsTargetSliceConstruction(&mut ctx, None),
-                    ERR_NONE
-                );
-                assert_eq!(
-                    crate::decoder::decoder_core::WelsDecodeSlice(
-                        &mut ctx, None, false, None, true
-                    ),
-                    ERR_NONE
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn test_wels_calc_deq_coeff_scaling_list() {
-        {
-            {
-                let mut ctx = SWelsDecoderContext::new_boxed();
-                ctx.sSpsPpsCtx.sSpsBuffer[0].bSeqScalingMatrixPresentFlag = true;
-                ctx.sSpsPpsCtx.sSpsBuffer[0].iScalingList4x4[0][0] = 16;
-                ctx.sSpsPpsCtx.sSpsBuffer[0].iScalingList8x8[0][0] = 16;
-                ctx.sSpsPpsCtx.sPpsBuffer[1].iPpsId = 1;
-                ctx.active_sps = Some(SpsRef {
-                    id: 0,
-                    subset: false,
-                });
-                ctx.active_pps = Some(1);
-                let res = WelsCalcDeqCoeffScalingList(&mut ctx, None);
-                assert_eq!(res, ERR_NONE);
-                assert!(ctx.bUseScalingList);
-                assert!(ctx.bDequantCoeff4x4Init);
-                assert_eq!(
-                    ctx.pDequant_coeff_buffer4x4[0][51][0],
-                    16 * g_kuiDequantCoeff[51][0] as u32
-                );
-                assert_eq!(
-                    ctx.pDequant_coeff_buffer8x8[0][51 % 6][0],
-                    16 * g_kuiMatrixV[51 % 6][0][0] as u16
-                );
-            }
-        }
+    fn test_worker_ensure_dequant_tables() {
+        let mut worker = WorkerState::new_empty_boxed();
+        let mut sps = SSps::default();
+        sps.bSeqScalingMatrixPresentFlag = true;
+        sps.iScalingList4x4[0][0] = 16;
+        sps.iScalingList8x8[0][0] = 16;
+        let mut pps = SPps::default();
+        pps.iPpsId = 1;
+        let sps_ref = Some(SpsRef {
+            id: 0,
+            subset: false,
+        });
+        worker.ensure_dequant_tables(&sps, &pps, sps_ref, 0);
+        assert!(worker.use_scaling_list);
+        assert!(worker.dequant_coeff4x4_init);
+        assert_eq!(
+            worker.dequant_coeff_buffer4x4[0][51][0],
+            16 * g_kuiDequantCoeff[51][0] as u32
+        );
+        assert_eq!(
+            worker.dequant_coeff_buffer8x8[0][51 % 6][0],
+            16 * g_kuiMatrixV[51 % 6][0][0] as u16
+        );
     }
 
     #[test]
     fn test_dequant_4x4_scaling_list_max_entries_no_u16_truncation() {
-        let mut ctx = SWelsDecoderContext::new_boxed();
-        ctx.sSpsPpsCtx.sSpsBuffer[0].bSeqScalingMatrixPresentFlag = true;
-        ctx.sSpsPpsCtx.sSpsBuffer[0].iScalingList4x4 = [[255u8; 16]; 6];
-        ctx.sSpsPpsCtx.sPpsBuffer[0].iPpsId = 0;
-        ctx.active_sps = Some(SpsRef {
+        let mut worker = WorkerState::new_empty_boxed();
+        let mut sps = SSps::default();
+        sps.bSeqScalingMatrixPresentFlag = true;
+        sps.iScalingList4x4 = [[255u8; 16]; 6];
+        let pps = SPps::default();
+        let sps_ref = Some(SpsRef {
             id: 0,
             subset: false,
         });
-        ctx.active_pps = Some(0);
 
-        assert_eq!(WelsCalcDeqCoeffScalingList(&mut ctx, None), ERR_NONE);
+        worker.ensure_dequant_tables(&sps, &pps, sps_ref, 0);
         for list in 0..6 {
             for qp in 0..52 {
                 for x in 0..16 {
                     let expected = 255u32 * (g_kuiDequantCoeff[qp][x & 0x07] as u32);
                     assert_eq!(
-                        ctx.pDequant_coeff_buffer4x4[list][qp][x], expected,
+                        worker.dequant_coeff_buffer4x4[list][qp][x], expected,
                         "mismatch at list={list}, qp={qp}, x={x}"
                     );
                 }
             }
         }
-        assert!(ctx.pDequant_coeff_buffer4x4[0][51][0] > u16::MAX as u32);
+        assert!(worker.dequant_coeff_buffer4x4[0][51][0] > u16::MAX as u32);
     }
 
     #[test]
     fn test_dequant_tables_rebuild_when_same_pps_id_changes_scaling_lists() {
-        let mut ctx = SWelsDecoderContext::new_boxed();
-        ctx.sSpsPpsCtx.sPpsBuffer[0].iPpsId = 0;
-        ctx.sSpsPpsCtx.sPpsBuffer[0].bPicScalingMatrixPresentFlag = true;
-        ctx.sSpsPpsCtx.sPpsBuffer[0].iScalingList4x4 = [[20u8; 16]; 6];
-        ctx.sSpsPpsCtx.sPpsBuffer[0].iScalingList8x8 = [[25u8; 64]; 6];
-        ctx.active_sps = Some(SpsRef {
+        let mut worker = WorkerState::new_empty_boxed();
+        let sps = SSps::default();
+        let mut pps = SPps::default();
+        pps.iPpsId = 0;
+        pps.bPicScalingMatrixPresentFlag = true;
+        pps.iScalingList4x4 = [[20u8; 16]; 6];
+        pps.iScalingList8x8 = [[25u8; 64]; 6];
+        let sps_ref = Some(SpsRef {
             id: 0,
             subset: false,
         });
-        ctx.active_pps = Some(0);
 
-        assert_eq!(WelsCalcDeqCoeffScalingList(&mut ctx, None), ERR_NONE);
+        worker.ensure_dequant_tables(&sps, &pps, sps_ref, 1);
         assert_eq!(
-            ctx.pDequant_coeff_buffer4x4[0][26][0],
+            worker.dequant_coeff_buffer4x4[0][26][0],
             20u32 * g_kuiDequantCoeff[26][0] as u32
         );
         assert_eq!(
-            ctx.pDequant_coeff_buffer8x8[0][26 % 6][0],
+            worker.dequant_coeff_buffer8x8[0][26 % 6][0],
             25u16 * g_kuiMatrixV[26 % 6][0][0] as u16
         );
 
-        // Simulate replacing active PPS 0 via the parked slot + WriteBackActiveParameters.
-        let mut replacement = ctx.sSpsPpsCtx.sPpsBuffer[0];
+        let mut replacement = pps;
         replacement.iScalingList4x4 = [[40u8; 16]; 6];
         replacement.iScalingList8x8 = [[50u8; 64]; 6];
-        ctx.sSpsPpsCtx.sPpsBuffer[crate::decoder::parameter_sets::MAX_PPS_COUNT] = replacement;
-        ctx.sSpsPpsCtx.iOverwriteFlags = crate::decoder::decoder_core::OVERWRITE_PPS;
-        crate::decoder::decoder_core::WriteBackActiveParameters(&mut ctx);
-
-        assert_eq!(WelsCalcDeqCoeffScalingList(&mut ctx, None), ERR_NONE);
+        worker.ensure_dequant_tables(&sps, &replacement, sps_ref, 2);
         assert_eq!(
-            ctx.pDequant_coeff_buffer4x4[0][26][0],
+            worker.dequant_coeff_buffer4x4[0][26][0],
             40u32 * g_kuiDequantCoeff[26][0] as u32
         );
         assert_eq!(
-            ctx.pDequant_coeff_buffer8x8[0][26 % 6][0],
+            worker.dequant_coeff_buffer8x8[0][26 % 6][0],
             50u16 * g_kuiMatrixV[26 % 6][0][0] as u16
         );
     }
 
     #[test]
-    fn test_dequant_tables_use_passed_dq_layer_when_context_layer_is_taken() {
-        let mut ctx = SWelsDecoderContext::new_boxed();
-        ctx.sSpsPpsCtx.sPpsBuffer[0].iPpsId = 0;
-        ctx.sSpsPpsCtx.sPpsBuffer[0].bPicScalingMatrixPresentFlag = true;
-        ctx.sSpsPpsCtx.sPpsBuffer[0].iScalingList4x4 = [[16u8; 16]; 6];
-        ctx.sSpsPpsCtx.sPpsBuffer[1].iPpsId = 1;
-        ctx.sSpsPpsCtx.sPpsBuffer[1].bPicScalingMatrixPresentFlag = true;
-        ctx.sSpsPpsCtx.sPpsBuffer[1].iScalingList4x4 = [[32u8; 16]; 6];
+    fn test_dequant_tables_rebuild_on_pps_id_switch() {
+        let mut worker = WorkerState::new_empty_boxed();
+        let sps = SSps::default();
+        let mut pps0 = SPps::default();
+        pps0.iPpsId = 0;
+        pps0.bPicScalingMatrixPresentFlag = true;
+        pps0.iScalingList4x4 = [[16u8; 16]; 6];
+        let mut pps1 = SPps::default();
+        pps1.iPpsId = 1;
+        pps1.bPicScalingMatrixPresentFlag = true;
+        pps1.iScalingList4x4 = [[32u8; 16]; 6];
         let sps_ref = Some(SpsRef {
             id: 0,
             subset: false,
         });
-        ctx.active_sps = sps_ref;
-        ctx.active_pps = Some(0);
-        // Mirror `DecodeCurrentAccessUnit`: `pDqLayersList` is taken out of `ctx`.
-        assert!(ctx.pDqLayersList.is_none());
 
-        let mut dq = DqLayerState::for_grid(crate::safe::mb_grid::MbDims::none());
-        dq.sLayerInfo
-            .sSliceInLayer
-            .sSliceHeaderExt
-            .sSliceHeader
-            .sps_ref = sps_ref;
-        dq.sLayerInfo.pps_id = Some(1);
-
-        assert_eq!(WelsCalcDeqCoeffScalingList(&mut ctx, Some(&dq)), ERR_NONE);
+        worker.ensure_dequant_tables(&sps, &pps0, sps_ref, 1);
         assert_eq!(
-            ctx.pDequant_coeff_buffer4x4[0][26][0],
+            worker.dequant_coeff_buffer4x4[0][26][0],
+            16u32 * g_kuiDequantCoeff[26][0] as u32
+        );
+
+        worker.ensure_dequant_tables(&sps, &pps1, sps_ref, 1);
+        assert_eq!(
+            worker.dequant_coeff_buffer4x4[0][26][0],
             32u32 * g_kuiDequantCoeff[26][0] as u32
         );
     }
@@ -5701,69 +6399,21 @@ mod tests {
 
     #[test]
     fn test_should_record_ref_pics_mixed_and_incremental_slices() {
-        use crate::decoder::nalu::SAccessUnit;
-
-        let make_au = |idcs: &[u32]| -> Box<SAccessUnit> {
-            let mut au = SAccessUnit::with_nodes(idcs.len());
-            for (i, &idc) in idcs.iter().enumerate() {
-                au.nal(i)
-                    .sNalData
-                    .sVclNal
-                    .sSliceHeaderExt
-                    .sSliceHeader
-                    .uiDisableDeblockingFilterIdc = idc;
-            }
-            au.uiStartPos = 0;
-            au.uiEndPos = (idcs.len() - 1) as u32;
-            au
-        };
-
-        let single_idc1 = make_au(&[1]);
-        // Partial `idc == 1` slice under `bInstantDecFlag`: must record because a later
+        // Partial `idc == 1` slice under `instant_dec`: must record because a later
         // incremental slice for the same picture may have `idc == 0`.
-        assert!(should_record_ref_pics(
-            10,
-            true,
-            false,
-            true,
-            Some(&single_idc1)
-        ));
-        // Full-picture single `idc == 1` slice: safe to skip even under `bInstantDecFlag`.
-        assert!(!should_record_ref_pics(
-            10,
-            true,
-            true,
-            true,
-            Some(&single_idc1)
-        ));
+        assert!(should_record_ref_pics(10, true, false, true, true, false));
+        // Full-picture single `idc == 1` slice: safe to skip even under `instant_dec`.
+        assert!(!should_record_ref_pics(10, true, true, true, true, false));
         // Complete AU with all `idc == 1`: safe to skip.
-        let all_idc1 = make_au(&[1, 1]);
         assert!(!should_record_ref_pics(
-            10,
-            true,
-            false,
-            false,
-            Some(&all_idc1)
+            10, true, false, false, false, false
         ));
         // Complete AU with mixed `idc == 1` and `idc == 0`: must record even if `covers_whole_pic`.
-        let mixed = make_au(&[1, 0]);
-        assert!(should_record_ref_pics(10, true, false, false, Some(&mixed)));
-        assert!(should_record_ref_pics(10, true, true, false, Some(&mixed)));
+        assert!(should_record_ref_pics(10, true, false, false, false, true));
+        assert!(should_record_ref_pics(10, true, true, false, false, true));
         // Non-disabled slice always records when it decoded MBs; empty slice never records.
-        assert!(should_record_ref_pics(
-            10,
-            false,
-            true,
-            false,
-            Some(&single_idc1)
-        ));
-        assert!(!should_record_ref_pics(
-            0,
-            false,
-            false,
-            true,
-            Some(&single_idc1)
-        ));
+        assert!(should_record_ref_pics(10, false, true, false, true, true));
+        assert!(!should_record_ref_pics(0, false, false, true, true, true));
     }
 
     #[test]

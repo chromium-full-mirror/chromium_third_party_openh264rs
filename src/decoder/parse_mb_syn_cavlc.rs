@@ -264,6 +264,17 @@ pub struct SVlcTable {
     pub kpTotalZerosTable: [[&'static [[u8; 2]]; 15]; 2],
 }
 
+impl Default for SVlcTable {
+    fn default() -> Self {
+        Self {
+            kpCoeffTokenVlcTable: [[&[]; 8]; 4],
+            kpChromaCoeffTokenVlcTable: &[],
+            kpZeroTable: [&[]; 7],
+            kpTotalZerosTable: [[&[]; 15]; 2],
+        }
+    }
+}
+
 /// C++: `InitVlcTable`, `codec/decoder/core/inc/vlc_decoder.h`.
 pub fn InitVlcTable(pVlcTable: &mut SVlcTable) {
     use crate::decoder::vlc_tables::*;
@@ -323,8 +334,9 @@ pub fn InitVlcTable(pVlcTable: &mut SVlcTable) {
 }
 
 // Forward definitions of the decoder ABI structs
-use crate::decoder::decoder_context::{SliceCtx, SliceRefTable};
-pub use crate::decoder::picture::SPicture;
+use crate::decoder::decoder_context::SliceCtx;
+use crate::decoder::frame_job::SliceRefBindings;
+use crate::decoder::progressive_pic::PicWriter;
 
 use crate::decoder::dec_golomb::{BsGetOneBit, BsGetSe, BsGetTe0, BsGetUe};
 pub use crate::decoder::decode_slice::{g_ksInterBSubMbTypeInfo, g_ksInterPSubMbTypeInfo};
@@ -333,8 +345,8 @@ pub use crate::decoder::decode_slice::{
 };
 pub use crate::decoder::decoder_core::DqLayerState;
 use crate::decoder::mv_pred::{
-    FillSpatialDirect8x8Mv, FillTemporalDirect8x8Mv, MapColToList0, PredBDirectTemporal,
-    PredInter8x16Mv, PredInter16x8Mv, PredMv, PredMvBDirectSpatial, SubMbType, Update8x8RefIdx,
+    FillSpatialDirect8x8Mv, FillTemporalDirect8x8Mv, PredBDirectTemporal, PredInter8x16Mv,
+    PredInter16x8Mv, PredMv, PredMvBDirectSpatial, SubMbType, Update8x8RefIdx,
     UpdateP8x16MotionInfo, UpdateP16x8MotionInfo, UpdateP16x16MotionInfo,
 };
 use crate::decoder::parse_mb_syn_cabac::g_kuiDequantCoeff8x8;
@@ -576,9 +588,9 @@ pub static g_kuiVlcTrailingOneTotalCoeffTable: [[u8; 2]; 62] = [
 /// skip-flag and B-slice mb_type context derivation, avoiding `SWelsNeighAvail` stack
 /// STLF stalls and skipping `LeftTop`/`RightTop`/`Cbp` work on skipped macroblocks.
 #[inline(always)]
-pub fn compute_skip_avail(dq: &DqLayerState, pDec: &SPicture) -> (i32, u32, i32, u32) {
+pub fn compute_skip_avail(dq: &DqLayerState, pDec: &PicWriter) -> (i32, u32, i32, u32) {
     let slice_idc = dq.grid.slice_idc.as_slice();
-    let mb_type = pDec.pMbType.as_slice();
+    let mb_type = pDec.mb_type_slice();
     let iCurXy = dq.iMbXyIndex;
     let iCurSliceIdc = slice_idc[iCurXy as usize];
     let left_xy = iCurXy.wrapping_sub(1) as usize;
@@ -600,10 +612,10 @@ pub fn compute_skip_avail(dq: &DqLayerState, pDec: &SPicture) -> (i32, u32, i32,
 /// for the current macroblock across slice boundaries, returning [`SWelsNeighAvail`]
 /// by value.
 #[inline(never)]
-pub fn compute_neighbor_avail(dq: &DqLayerState, pDec: &SPicture) -> SWelsNeighAvail {
+pub fn compute_neighbor_avail(dq: &DqLayerState, pDec: &PicWriter) -> SWelsNeighAvail {
     let slice_idc = dq.grid.slice_idc.as_slice();
     let cbp = dq.grid.cbp.as_slice();
-    let mb_type = pDec.pMbType.as_slice();
+    let mb_type = pDec.mb_type_slice();
 
     let iCurXy = dq.iMbXyIndex;
     let iCurX = dq.iMbX;
@@ -789,7 +801,7 @@ pub fn WelsFillCacheInterCabac(
     iMvdCache: &mut [[[i16; 2]; 30]; LIST_A],
     iRefIdxArray: &mut [[i8; 30]; LIST_A],
     pCurDqLayer: &DqLayerState,
-    pDec: &SPicture,
+    pDec: &PicWriter,
 ) {
     let na = pNeighAvail;
     let dq = pCurDqLayer;
@@ -824,9 +836,9 @@ pub fn WelsFillCacheInterCabac(
 
     for listIdx in 0..listCount {
         if na.iLeftAvail != 0 && IS_INTER(na.iLeftType) {
-            let pMv = pDec.pMv[listIdx].get(iLeftXy);
+            let pMv = pDec.mv_ref(listIdx, iLeftXy);
             let pMvd = dq.grid.mvd[listIdx].get(iLeftXy);
-            let pRef = pDec.pRefIndex[listIdx].get(iLeftXy);
+            let pRef = pDec.ref_index_ref(listIdx, iLeftXy);
             iMvArray[listIdx][6] = pMv[3];
             iMvArray[listIdx][12] = pMv[7];
             iMvArray[listIdx][18] = pMv[11];
@@ -864,9 +876,9 @@ pub fn WelsFillCacheInterCabac(
         }
 
         if na.iLeftTopAvail != 0 && IS_INTER(na.iLeftTopType) {
-            let pMv = pDec.pMv[listIdx].get(iLeftTopXy);
+            let pMv = pDec.mv_ref(listIdx, iLeftTopXy);
             let pMvd = dq.grid.mvd[listIdx].get(iLeftTopXy);
-            let pRef = pDec.pRefIndex[listIdx].get(iLeftTopXy);
+            let pRef = pDec.ref_index_ref(listIdx, iLeftTopXy);
             iMvArray[listIdx][0] = pMv[15];
             iMvdCache[listIdx][0] = pMvd[15];
             iRefIdxArray[listIdx][0] = pRef[15];
@@ -882,9 +894,9 @@ pub fn WelsFillCacheInterCabac(
         }
 
         if na.iTopAvail != 0 && IS_INTER(na.iTopType) {
-            let pMv = pDec.pMv[listIdx].get(iTopXy);
+            let pMv = pDec.mv_ref(listIdx, iTopXy);
             let pMvd = dq.grid.mvd[listIdx].get(iTopXy);
-            let pRef = pDec.pRefIndex[listIdx].get(iTopXy);
+            let pRef = pDec.ref_index_ref(listIdx, iTopXy);
             iMvArray[listIdx][1] = pMv[12];
             iMvArray[listIdx][2] = pMv[13];
             iMvArray[listIdx][3] = pMv[14];
@@ -922,9 +934,9 @@ pub fn WelsFillCacheInterCabac(
         }
 
         if na.iRightTopAvail != 0 && IS_INTER(na.iRightTopType) {
-            let pMv = pDec.pMv[listIdx].get(iRightTopXy);
+            let pMv = pDec.mv_ref(listIdx, iRightTopXy);
             let pMvd = dq.grid.mvd[listIdx].get(iRightTopXy);
-            let pRef = pDec.pRefIndex[listIdx].get(iRightTopXy);
+            let pRef = pDec.ref_index_ref(listIdx, iRightTopXy);
             iMvArray[listIdx][5] = pMv[12];
             iMvdCache[listIdx][5] = pMvd[12];
             iRefIdxArray[listIdx][5] = pRef[12];
@@ -966,7 +978,7 @@ pub fn WelsFillCacheInter(
     iMvArray: &mut [[[i16; 2]; 30]; LIST_A],
     iRefIdxArray: &mut [[i8; 30]; LIST_A],
     pCurDqLayer: &DqLayerState,
-    pDec: &SPicture,
+    pDec: &PicWriter,
 ) {
     let na = pNeighAvail;
     let dq = pCurDqLayer;
@@ -1001,8 +1013,8 @@ pub fn WelsFillCacheInter(
 
     for listIdx in 0..listCount {
         if na.iLeftAvail != 0 && IS_INTER(na.iLeftType) {
-            let pMv = pDec.pMv[listIdx].get(iLeftXy);
-            let pRef = pDec.pRefIndex[listIdx].get(iLeftXy);
+            let pMv = pDec.mv_ref(listIdx, iLeftXy);
+            let pRef = pDec.ref_index_ref(listIdx, iLeftXy);
             iMvArray[listIdx][6] = pMv[3];
             iMvArray[listIdx][12] = pMv[7];
             iMvArray[listIdx][18] = pMv[11];
@@ -1028,8 +1040,8 @@ pub fn WelsFillCacheInter(
         }
 
         if na.iLeftTopAvail != 0 && IS_INTER(na.iLeftTopType) {
-            let pMv = pDec.pMv[listIdx].get(iLeftTopXy);
-            let pRef = pDec.pRefIndex[listIdx].get(iLeftTopXy);
+            let pMv = pDec.mv_ref(listIdx, iLeftTopXy);
+            let pRef = pDec.ref_index_ref(listIdx, iLeftTopXy);
             iMvArray[listIdx][0] = pMv[15];
             iRefIdxArray[listIdx][0] = pRef[15];
         } else {
@@ -1043,8 +1055,8 @@ pub fn WelsFillCacheInter(
         }
 
         if na.iTopAvail != 0 && IS_INTER(na.iTopType) {
-            let pMv = pDec.pMv[listIdx].get(iTopXy);
-            let pRef = pDec.pRefIndex[listIdx].get(iTopXy);
+            let pMv = pDec.mv_ref(listIdx, iTopXy);
+            let pRef = pDec.ref_index_ref(listIdx, iTopXy);
             iMvArray[listIdx][1] = pMv[12];
             iMvArray[listIdx][2] = pMv[13];
             iMvArray[listIdx][3] = pMv[14];
@@ -1070,8 +1082,8 @@ pub fn WelsFillCacheInter(
         }
 
         if na.iRightTopAvail != 0 && IS_INTER(na.iRightTopType) {
-            let pMv = pDec.pMv[listIdx].get(iRightTopXy);
-            let pRef = pDec.pRefIndex[listIdx].get(iRightTopXy);
+            let pMv = pDec.mv_ref(listIdx, iRightTopXy);
+            let pRef = pDec.ref_index_ref(listIdx, iRightTopXy);
             iMvArray[listIdx][5] = pMv[12];
             iRefIdxArray[listIdx][5] = pRef[12];
         } else {
@@ -1102,8 +1114,8 @@ pub fn WelsFillCacheInter(
 pub fn ParseInterInfo(
     pCtx: &mut SliceCtx<'_>,
     pCurDqLayer: &mut DqLayerState,
-    pDec: &mut SPicture,
-    pRefs: &SliceRefTable<'_>,
+    pDec: &mut PicWriter,
+    pRefs: &SliceRefBindings,
     iMvArray: &mut [[[i16; 2]; 30]; LIST_A],
     iRefIdxArray: &mut [[i8; 30]; LIST_A],
     buf: &[u8],
@@ -1125,7 +1137,6 @@ pub fn ParseInterInfo(
         .sSliceHeaderExt
         .sSliceHeader
         .uiRefCount;
-    let ppRefPic = &pCtx.sRefPic.pRefList[0];
     let mut iRefCount = [0i32; 2];
     let iMbXy = pCurDqLayer.iMbXyIndex as usize;
     let mut iMotionPredFlag = [if bDefaultMotionPredFlag { 1u32 } else { 0u32 }; 4];
@@ -1134,10 +1145,9 @@ pub fn ParseInterInfo(
     iRefCount[0] = uiRefCountHdr[0];
     iRefCount[1] = uiRefCountHdr[1];
 
-    let bIsPending = pCtx.iThreadCount > 1;
     let ec_active = pCtx.bEcActive;
 
-    let mb_type = *pDec.pMbType.get(iMbXy);
+    let mb_type = pDec.mb_type(iMbXy);
     match mb_type {
         MB_TYPE_16x16 => {
             let mut iRefIdx: i32;
@@ -1154,7 +1164,10 @@ pub fn ParseInterInfo(
                     return ret;
                 }
                 iRefIdx = uiCode as i32;
-                if iRefIdx < 0 || iRefIdx >= iRefCount[0] || ppRefPic[iRefIdx as usize].is_none() {
+                if iRefIdx < 0
+                    || iRefIdx >= iRefCount[0]
+                    || !pRefs.has_ref(LIST_0, iRefIdx as usize)
+                {
                     *pCtx.bMbRefConcealed = true;
                     if ec_active {
                         iRefIdx = 0;
@@ -1163,12 +1176,8 @@ pub fn ParseInterInfo(
                         return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_REF_INDEX);
                     }
                 }
-                let pRefPic = pRefs
-                    .resolve_list(LIST_0, iRefIdx as usize, Some(&*pDec))
-                    .map(|p| p.bIsComplete);
-                *pCtx.bMbRefConcealed = pCtx.bRPLRError
-                    || *pCtx.bMbRefConcealed
-                    || !pRefPic.is_some_and(|c| c || bIsPending);
+                let concealed = pRefs.note_ref_used(LIST_0, iRefIdx as i8);
+                *pCtx.bMbRefConcealed = pCtx.bRPLRError || *pCtx.bMbRefConcealed || concealed;
             } else {
                 return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_UNSUPPORTED_ILP);
             }
@@ -1209,7 +1218,7 @@ pub fn ParseInterInfo(
                 iRefIdx[i] = uiCode as i32;
                 if iRefIdx[i] < 0
                     || iRefIdx[i] >= iRefCount[0]
-                    || ppRefPic[iRefIdx[i] as usize].is_none()
+                    || !pRefs.has_ref(LIST_0, iRefIdx[i] as usize)
                 {
                     *pCtx.bMbRefConcealed = true;
                     if ec_active {
@@ -1219,12 +1228,8 @@ pub fn ParseInterInfo(
                         return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_REF_INDEX);
                     }
                 }
-                let pRefPic = pRefs
-                    .resolve_list(LIST_0, iRefIdx[i] as usize, Some(&*pDec))
-                    .map(|p| p.bIsComplete);
-                *pCtx.bMbRefConcealed = pCtx.bRPLRError
-                    || *pCtx.bMbRefConcealed
-                    || !pRefPic.is_some_and(|c| c || bIsPending);
+                let concealed = pRefs.note_ref_used(LIST_0, iRefIdx[i] as i8);
+                *pCtx.bMbRefConcealed = pCtx.bRPLRError || *pCtx.bMbRefConcealed || concealed;
             }
             for i in 0..2 {
                 let mut iMv = [0i16; 2];
@@ -1279,7 +1284,7 @@ pub fn ParseInterInfo(
                     iRefIdx[i] = uiCode as i32;
                     if iRefIdx[i] < 0
                         || iRefIdx[i] >= iRefCount[0]
-                        || ppRefPic[iRefIdx[i] as usize].is_none()
+                        || !pRefs.has_ref(LIST_0, iRefIdx[i] as usize)
                     {
                         *pCtx.bMbRefConcealed = true;
                         if ec_active {
@@ -1292,12 +1297,8 @@ pub fn ParseInterInfo(
                             );
                         }
                     }
-                    let pRefPic = pRefs
-                        .resolve_list(LIST_0, iRefIdx[i] as usize, Some(&*pDec))
-                        .map(|p| p.bIsComplete);
-                    *pCtx.bMbRefConcealed = pCtx.bRPLRError
-                        || *pCtx.bMbRefConcealed
-                        || !pRefPic.is_some_and(|c| c || bIsPending);
+                    let concealed = pRefs.note_ref_used(LIST_0, iRefIdx[i] as i8);
+                    *pCtx.bMbRefConcealed = pCtx.bRPLRError || *pCtx.bMbRefConcealed || concealed;
                 } else {
                     return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_UNSUPPORTED_ILP);
                 }
@@ -1378,8 +1379,9 @@ pub fn ParseInterInfo(
             }
 
             if MB_TYPE_8x8_REF0 == mb_type {
-                let ref_idx_mb = pDec.pRefIndex[0].get_mut(iMbXy);
+                let ref_idx_mb = pDec.ref_index_mut(0, iMbXy);
                 ref_idx_mb.fill(0);
+                let _ = pRefs.note_ref_used(LIST_0, 0);
             } else {
                 for i in 0..4 {
                     let iIndex8 = (i as i32) << 2;
@@ -1393,7 +1395,7 @@ pub fn ParseInterInfo(
                         iRefIdx[i] = uiCode as i32;
                         if iRefIdx[i] < 0
                             || iRefIdx[i] >= iRefCount[0]
-                            || ppRefPic[iRefIdx[i] as usize].is_none()
+                            || !pRefs.has_ref(LIST_0, iRefIdx[i] as usize)
                         {
                             *pCtx.bMbRefConcealed = true;
                             if ec_active {
@@ -1406,14 +1408,11 @@ pub fn ParseInterInfo(
                                 );
                             }
                         }
-                        let pRefPic = pRefs
-                            .resolve_list(LIST_0, iRefIdx[i] as usize, Some(&*pDec))
-                            .map(|p| p.bIsComplete);
-                        *pCtx.bMbRefConcealed = pCtx.bRPLRError
-                            || *pCtx.bMbRefConcealed
-                            || !pRefPic.is_some_and(|c| c || bIsPending);
+                        let concealed = pRefs.note_ref_used(LIST_0, iRefIdx[i] as i8);
+                        *pCtx.bMbRefConcealed =
+                            pCtx.bRPLRError || *pCtx.bMbRefConcealed || concealed;
 
-                        let ref_idx_mb = pDec.pRefIndex[0].get_mut(iMbXy);
+                        let ref_idx_mb = pDec.ref_index_mut(0, iMbXy);
                         ref_idx_mb[uiScan4Idx] = iRefIdx[i] as i8;
                         ref_idx_mb[uiScan4Idx + 1] = iRefIdx[i] as i8;
                         ref_idx_mb[uiScan4Idx + 4] = iRefIdx[i] as i8;
@@ -1462,7 +1461,7 @@ pub fn ParseInterInfo(
                     }
                     iMv[1] = iMv[1].wrapping_add(iCode as i16);
 
-                    let mv_mb = pDec.pMv[0].get_mut(iMbXy);
+                    let mv_mb = pDec.mv_mut(0, iMbXy);
                     if SUB_MB_TYPE_8x8 == uiSubMbType {
                         mv_mb[uiScan4Idx] = iMv;
                         mv_mb[uiScan4Idx + 1] = iMv;
@@ -1502,8 +1501,8 @@ pub fn ParseInterInfo(
 pub fn ParseInterBInfo(
     pCtx: &mut SliceCtx<'_>,
     pCurDqLayer: &mut DqLayerState,
-    pDec: &mut SPicture,
-    pRefs: &SliceRefTable<'_>,
+    pDec: &mut PicWriter,
+    pRefs: &SliceRefBindings,
     iMvArray: &mut [[[i16; 2]; 30]; LIST_A],
     iRefIdxArray: &mut [[i8; 30]; LIST_A],
     buf: &[u8],
@@ -1543,18 +1542,13 @@ pub fn ParseInterBInfo(
     iRefCount[0] = uiRefCountHdr[0];
     iRefCount[1] = uiRefCountHdr[1];
 
-    let bIsPending = pCtx.iThreadCount > 1;
     let ec_active = pCtx.bEcActive;
 
-    /// `pCtx->bMbRefConcealed = pCtx->bRPLRError || pCtx->bMbRefConcealed ||
-    ///  !(ppRefPic[list][ref] && (ppRefPic[list][ref]->bIsComplete || bIsPending))`
+    /// Records reference usage for `$listIdx[$iref]` and updates `bMbRefConcealed`.
     macro_rules! note_ref_concealed {
         ($listIdx:expr, $iref:expr) => {{
-            let p = pRefs
-                .resolve_list($listIdx, $iref as usize, Some(&*pDec))
-                .map(|p| p.bIsComplete);
-            *pCtx.bMbRefConcealed =
-                pCtx.bRPLRError || *pCtx.bMbRefConcealed || !p.is_some_and(|c| c || bIsPending);
+            let concealed = pRefs.note_ref_used($listIdx, $iref);
+            *pCtx.bMbRefConcealed = pCtx.bRPLRError || *pCtx.bMbRefConcealed || concealed;
         }};
     }
 
@@ -1562,27 +1556,26 @@ pub fn ParseInterBInfo(
     macro_rules! check_ref_idx {
         ($listIdx:expr, $iref:expr) => {{
             let list = $listIdx;
-            let ppRefPic = &pCtx.sRefPic.pRefList[list];
             if $iref < 0
                 || i32::from($iref) >= iRefCount[list]
-                || ppRefPic[$iref as usize].is_none()
+                || !pRefs.has_ref(list, $iref as usize)
             {
                 *pCtx.bMbRefConcealed = true;
                 if ec_active {
                     $iref = 0;
                     *pCtx.iErrorCode |= dsBitstreamError;
-                    if ppRefPic[$iref as usize].is_none() {
+                    if !pRefs.has_ref(list, $iref as usize) {
                         return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_REF_INDEX);
                     }
                 } else {
                     return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_INVALID_REF_INDEX);
                 }
             }
-            note_ref_concealed!(list, $iref);
+            note_ref_concealed!(list, $iref as i8);
         }};
     }
 
-    let mbType = *pDec.pMbType.get(iMbXy);
+    let mbType = pDec.mb_type(iMbXy);
     debug_assert!(
         !IS_DIRECT(mbType),
         "B_Direct_16x16 is handled by decode_b_direct_16x16"
@@ -1795,17 +1788,11 @@ pub fn ParseInterBInfo(
         let mut pPartW = [0i8; 4];
         // sub_mb_type, partition
         let mut pMvDirect = [[0i16; 2]; LIST_A];
-        if pCtx.sRefPic.pRefList[LIST_1][0].is_none() {
+        if !pRefs.has_ref(LIST_1, 0) {
             // "Colocated Ref Picture for B-Slice is lost, B-Slice decoding cannot be continued!"
             return GENERATE_ERROR_NO(ERR_LEVEL_SLICE_DATA, ERR_INFO_REFERENCE_PIC_LOST);
         }
-        let bIsLongRef = pRefs
-            .resolve_list(LIST_1, 0, Some(&*pDec))
-            .is_some_and(|p| p.bIsLongRef);
-        let ref0Count = std::cmp::min(
-            uiRefCountHdr[LIST_0],
-            pCtx.sRefPic.uiRefCount[LIST_0] as i32,
-        );
+        let bIsLongRef = pCurDqLayer.coloc_is_long_ref;
         let mut has_direct_called = false;
         let mut directSubMbType: SubMbType = 0;
 
@@ -1829,9 +1816,7 @@ pub fn ParseInterBInfo(
             // `parse_mb_syn_cavlc.cpp:1563`.
             if pSubPartCount[i] > 1
                 || (IS_DIRECT(g_ksInterBSubMbTypeInfo[uiSubMbType as usize].iType)
-                    && !pCtx
-                        .active_sps()
-                        .is_some_and(|sps| sps.bDirect8x8InferenceFlag))
+                    && !pCtx.sps.bDirect8x8InferenceFlag)
             {
                 *pCurDqLayer
                     .grid
@@ -1846,7 +1831,6 @@ pub fn ParseInterBInfo(
                             pCtx,
                             &mut *pCurDqLayer,
                             pDec,
-                            pRefs,
                             &mut pMvDirect,
                             &mut iRef,
                             &mut directSubMbType,
@@ -1860,7 +1844,6 @@ pub fn ParseInterBInfo(
                             pCtx,
                             &mut *pCurDqLayer,
                             pDec,
-                            pRefs,
                             &mut pMvDirect,
                             &mut iRef,
                             &mut directSubMbType,
@@ -1902,6 +1885,9 @@ pub fn ParseInterBInfo(
             let iIdx8 = (i << 2) as i16;
             if IS_DIRECT(pSubMbType[i]) {
                 if iDirectSpatialMvPredFlag != 0 {
+                    if iRef[LIST_0] >= 0 {
+                        let _ = pRefs.note_ref_used(LIST_0, iRef[LIST_0]);
+                    }
                     FillSpatialDirect8x8Mv(
                         &mut *pCurDqLayer,
                         &mut *pDec,
@@ -1925,19 +1911,16 @@ pub fn ParseInterBInfo(
                         iRef[LIST_0] = 0;
                         let colocRefIndexL0 = pCurDqLayer.iColocRefIndex[LIST_0][uiColoc4Idx];
                         if colocRefIndexL0 >= 0 {
-                            iRef[LIST_0] = MapColToList0(
-                                pCtx,
-                                pRefs,
-                                Some(&*pDec),
-                                colocRefIndexL0,
-                                ref0Count,
-                            );
+                            iRef[LIST_0] = pCurDqLayer.map_col_to_list0(colocRefIndexL0);
                         } else {
                             colocList = LIST_1;
                         }
                     }
                     Update8x8RefIdx(&mut *pCurDqLayer, &mut *pDec, iIdx8, LIST_0, iRef[LIST_0]);
                     Update8x8RefIdx(&mut *pCurDqLayer, &mut *pDec, iIdx8, LIST_1, iRef[LIST_1]);
+                    if iRef[LIST_0] >= 0 {
+                        let _ = pRefs.note_ref_used(LIST_0, iRef[LIST_0]);
+                    }
                     FillTemporalDirect8x8Mv(
                         &mut *pCurDqLayer,
                         &mut *pDec,
@@ -2044,7 +2027,7 @@ pub fn ParseInterBInfo(
                         iMv[1] = 0;
                     }
 
-                    let mv_mb = pDec.pMv[listIdx].get_mut(iMbXy);
+                    let mv_mb = pDec.mv_mut(listIdx, iMbXy);
                     if IS_SUB_8x8(subMbType) {
                         // MB_TYPE_8x8
                         mv_mb[uiScan4Idx] = iMv;
@@ -2815,9 +2798,7 @@ pub fn WelsResidualBlockCavlc(
     let custom_dequant = &pCtx.pDequant_coeff_buffer4x4[iMbResProperty as usize][uiQp as usize];
     let default_dequant = &g_kuiDequantCoeff[uiQp as usize];
 
-    let max_level_prefix = pCtx.active_sps().map_or(MAX_LEVEL_PREFIX, |sps| {
-        max_level_prefix_for_profile(sps.uiProfileIdc)
-    });
+    let max_level_prefix = max_level_prefix_for_profile(pCtx.sps.uiProfileIdc);
     let res = CavlcGetLevelVal(
         &mut iLevel,
         &mut sReadBitsCache,
@@ -2995,9 +2976,7 @@ pub fn WelsResidualBlockCavlc8x8(
         &g_kuiDequantCoeff8x8[qp_mod6][..]
     };
 
-    let max_level_prefix = pCtx.active_sps().map_or(MAX_LEVEL_PREFIX, |sps| {
-        max_level_prefix_for_profile(sps.uiProfileIdc)
-    });
+    let max_level_prefix = max_level_prefix_for_profile(pCtx.sps.uiProfileIdc);
     let res = CavlcGetLevelVal(
         &mut iLevel,
         &mut sReadBitsCache,
@@ -3071,7 +3050,74 @@ pub fn WelsResidualBlockCavlc8x8(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decoder::decoder_context::SWelsDecoderContext;
+    use crate::decoder::bit_stream::RawDataBuffer;
+    use crate::decoder::cabac_decoder::{SWelsCabacCtx, SWelsCabacDecEngine};
+    use crate::decoder::decode_slice::IntraPredConstraint;
+    use crate::decoder::decoder_context::{
+        PGetIntraPred8x8Func, PGetIntraPredFunc, WELS_CONTEXT_COUNT,
+    };
+    use crate::decoder::frame_job::WorkerState;
+    use crate::decoder::parameter_sets::{SPps, SSps};
+
+    fn with_test_slice_ctx<R>(
+        use_scaling: bool,
+        setup_worker: impl FnOnce(&mut WorkerState),
+        f: impl FnOnce(&mut SliceCtx<'_>) -> R,
+    ) -> R {
+        let mut sps = SSps::default();
+        sps.uiProfileIdc = 100;
+        let pps = SPps::default();
+        let raw_data = RawDataBuffer::default();
+        let mut worker = WorkerState::new_empty_boxed();
+        InitVlcTable(&mut worker.vlc_table);
+        setup_worker(&mut worker);
+        let mut mb_ref_concealed = false;
+        let mut err_code = 0i32;
+        let mut total_mb_rec = 0i32;
+        let mut cabac_engine = SWelsCabacDecEngine::default();
+        let mut cabac_ctx: Box<[SWelsCabacCtx; WELS_CONTEXT_COUNT]> =
+            vec![SWelsCabacCtx::default(); WELS_CONTEXT_COUNT]
+                .into_boxed_slice()
+                .try_into()
+                .ok()
+                .unwrap();
+        let p_i16: [PGetIntraPredFunc; 7] = [None; 7];
+        let p_i4: [PGetIntraPredFunc; 14] = [None; 14];
+        let p_chroma: [PGetIntraPredFunc; 7] = [None; 7];
+        let p_i8: [PGetIntraPred8x8Func; 14] = [None; 14];
+        let mut ctx = SliceCtx {
+            sRawData: &raw_data,
+            rbsp: &[],
+            sCabacDecEngine: &mut cabac_engine,
+            pCabacCtx: &mut cabac_ctx,
+            bMbRefConcealed: &mut mb_ref_concealed,
+            iErrorCode: &mut err_code,
+            iTotalNumMbRec: &mut total_mb_rec,
+            sps: &sps,
+            pps: &pps,
+            pVlcTable: &worker.vlc_table,
+            pDequant_coeff_buffer4x4: &worker.dequant_coeff_buffer4x4,
+            pDequant_coeff_buffer8x8: &worker.dequant_coeff_buffer8x8,
+            pGetI16x16LumaPredFunc: &p_i16,
+            pGetI4x4LumaPredFunc: &p_i4,
+            pGetIChromaPredFunc: &p_chroma,
+            pGetI8x8LumaPredFunc: &p_i8,
+            pIdctResAddPredFunc: None,
+            pIdctFourResAddPredFunc: None,
+            pIdctResAddPredFunc8x8: None,
+            eSliceType: EWelsSliceType::P_SLICE,
+            eIntraPredConstraint: IntraPredConstraint::Constrain0,
+            bAvcBasedFlag: true,
+            bUseScalingList: use_scaling,
+            bDequantCoeff4x4Init: use_scaling,
+            bRPLRError: false,
+            bParseOnly: false,
+            bEcActive: false,
+            iCurSeqIntervalMaxPicWidth: 0,
+            coloc_cache: crate::decoder::progressive_pic::ColocMetaCache::empty(),
+        };
+        f(&mut ctx)
+    }
 
     #[test]
     fn test_non_zero_count_average() {
@@ -3125,33 +3171,27 @@ mod tests {
         let mut non_zero_cache = [0u8; 48];
         let mut coeffs = [0i16; 16];
         let zigzag = [0u8; 16];
-        let mut vlc_table = SVlcTable {
-            kpCoeffTokenVlcTable: [[&[]; 8]; 4],
-            kpChromaCoeffTokenVlcTable: &[],
-            kpZeroTable: [&[]; 7],
-            kpTotalZerosTable: [[&[]; 15]; 2],
-        };
-        InitVlcTable(&mut vlc_table);
-
-        {
-            let mut ctx = SWelsDecoderContext::new_boxed();
-            let mut view = crate::decoder::decoder_context::test_slice_ctx(&mut ctx, &vlc_table);
-            let res = WelsResidualBlockCavlc(
-                view.pVlcTable,
-                &mut non_zero_cache,
-                &buf,
-                &mut bs,
-                0,
-                16,
-                &zigzag,
-                0,
-                &mut coeffs,
-                26,
-                &mut view,
-            );
-            assert_eq!(res, ERR_NONE);
-            assert_eq!(non_zero_cache[g_kuiCache48CountScan4Idx[0] as usize], 0);
-        }
+        with_test_slice_ctx(
+            false,
+            |_| {},
+            |view| {
+                let res = WelsResidualBlockCavlc(
+                    view.pVlcTable,
+                    &mut non_zero_cache,
+                    &buf,
+                    &mut bs,
+                    0,
+                    16,
+                    &zigzag,
+                    0,
+                    &mut coeffs,
+                    26,
+                    view,
+                );
+                assert_eq!(res, ERR_NONE);
+                assert_eq!(non_zero_cache[g_kuiCache48CountScan4Idx[0] as usize], 0);
+            },
+        );
     }
 
     #[test]
@@ -3162,30 +3202,27 @@ mod tests {
         let mut non_zero_cache = [0u8; 48];
         let mut coeffs = [0i16; 64];
         let zigzag = [0u8; 64];
-        let mut vlc_table = SVlcTable {
-            kpCoeffTokenVlcTable: [[&[]; 8]; 4],
-            kpChromaCoeffTokenVlcTable: &[],
-            kpZeroTable: [&[]; 7],
-            kpTotalZerosTable: [[&[]; 15]; 2],
-        };
-        InitVlcTable(&mut vlc_table);
 
-        let mut ctx = SWelsDecoderContext::new_boxed();
-        let mut view = crate::decoder::decoder_context::test_slice_ctx(&mut ctx, &vlc_table);
-        let res = WelsResidualBlockCavlc(
-            view.pVlcTable,
-            &mut non_zero_cache,
-            &buf,
-            &mut bs,
-            0,
-            16,
-            &zigzag,
-            0,
-            &mut coeffs,
-            26,
-            &mut view,
+        with_test_slice_ctx(
+            false,
+            |_| {},
+            |view| {
+                let res = WelsResidualBlockCavlc(
+                    view.pVlcTable,
+                    &mut non_zero_cache,
+                    &buf,
+                    &mut bs,
+                    0,
+                    16,
+                    &zigzag,
+                    0,
+                    &mut coeffs,
+                    26,
+                    view,
+                );
+                assert_ne!(res, ERR_NONE);
+            },
         );
-        assert_ne!(res, ERR_NONE);
         bs.end_cavlc(&buf);
     }
 
@@ -3436,29 +3473,11 @@ mod tests {
     #[test]
     fn test_cavlc_dc_blocks_no_premature_i16_truncation() {
         use crate::decoder::decode_slice::{g_kuiChromaDcScan, g_kuiLumaDcZigzagScan};
-        use crate::decoder::decoder_context::SpsRef;
 
-        let mut vlc_table = SVlcTable {
-            kpCoeffTokenVlcTable: [[&[]; 8]; 4],
-            kpChromaCoeffTokenVlcTable: &[],
-            kpZeroTable: [&[]; 7],
-            kpTotalZerosTable: [[&[]; 15]; 2],
-        };
-        InitVlcTable(&mut vlc_table);
-
-        let make_ctx = || {
-            let mut ctx = SWelsDecoderContext::new_boxed();
-            ctx.sSpsPpsCtx.sSpsBuffer[0].uiProfileIdc = 100; // High profile
-            ctx.active_sps = Some(SpsRef {
-                id: 0,
-                subset: false,
-            });
-            ctx.bUseScalingList = true;
-            ctx.bDequantCoeff4x4Init = true;
+        let setup_dequant = |w: &mut WorkerState| {
             // QP = 0 with custom scaling-list entry 1 -> `mul0 = 1 * 10 = 10`.
-            ctx.pDequant_coeff_buffer4x4[0][0][0] = 10; // I16_LUMA_DC
-            ctx.pDequant_coeff_buffer4x4[1][0][0] = 10; // CHROMA_DC_U
-            ctx
+            w.dequant_coeff_buffer4x4[0][0][0] = 10; // I16_LUMA_DC
+            w.dequant_coeff_buffer4x4[1][0][0] = 10; // CHROMA_DC_U
         };
 
         // 1. I16_LUMA_DC: single level -47,121 (prefix=19, suffix=0x8001) at QP=0, mul0=10.
@@ -3471,23 +3490,23 @@ mod tests {
             let mut bs = BsCursor::init(&packer.bytes, (packer.bytes.len() * 8) as i32).unwrap();
             bs.start_cavlc();
 
-            let mut ctx = make_ctx();
-            let mut view = crate::decoder::decoder_context::test_slice_ctx(&mut ctx, &vlc_table);
             let mut nzc = [0u8; 48];
             let mut coeffs = [0i16; 256];
-            let ret = WelsResidualBlockCavlc(
-                view.pVlcTable,
-                &mut nzc,
-                &packer.bytes,
-                &mut bs,
-                0,
-                16,
-                &g_kuiLumaDcZigzagScan,
-                I16_LUMA_DC,
-                &mut coeffs,
-                0,
-                &mut view,
-            );
+            let ret = with_test_slice_ctx(true, setup_dequant, |view| {
+                WelsResidualBlockCavlc(
+                    view.pVlcTable,
+                    &mut nzc,
+                    &packer.bytes,
+                    &mut bs,
+                    0,
+                    16,
+                    &g_kuiLumaDcZigzagScan,
+                    I16_LUMA_DC,
+                    &mut coeffs,
+                    0,
+                    view,
+                )
+            });
             assert_eq!(ret, ERR_NONE);
             for blk in 0..16 {
                 assert_eq!(coeffs[blk << 4], -7363, "luma DC block {blk}");
@@ -3504,23 +3523,23 @@ mod tests {
             let mut bs = BsCursor::init(&packer.bytes, (packer.bytes.len() * 8) as i32).unwrap();
             bs.start_cavlc();
 
-            let mut ctx = make_ctx();
-            let mut view = crate::decoder::decoder_context::test_slice_ctx(&mut ctx, &vlc_table);
             let mut nzc = [0u8; 48];
             let mut coeffs = [0i16; 64];
-            let ret = WelsResidualBlockCavlc(
-                view.pVlcTable,
-                &mut nzc,
-                &packer.bytes,
-                &mut bs,
-                16,
-                4,
-                &g_kuiChromaDcScan,
-                CHROMA_DC_U,
-                &mut coeffs,
-                0,
-                &mut view,
-            );
+            let ret = with_test_slice_ctx(true, setup_dequant, |view| {
+                WelsResidualBlockCavlc(
+                    view.pVlcTable,
+                    &mut nzc,
+                    &packer.bytes,
+                    &mut bs,
+                    16,
+                    4,
+                    &g_kuiChromaDcScan,
+                    CHROMA_DC_U,
+                    &mut coeffs,
+                    0,
+                    view,
+                )
+            });
             assert_eq!(ret, ERR_NONE);
             for &idx in &g_kuiChromaDcScan {
                 assert_eq!(coeffs[idx as usize], -14726, "chroma DC slot {idx}");
@@ -3541,23 +3560,23 @@ mod tests {
             let mut bs = BsCursor::init(&packer.bytes, (packer.bytes.len() * 8) as i32).unwrap();
             bs.start_cavlc();
 
-            let mut ctx = make_ctx();
-            let mut view = crate::decoder::decoder_context::test_slice_ctx(&mut ctx, &vlc_table);
             let mut nzc = [0u8; 48];
             let mut coeffs = [0i16; 64];
-            let ret = WelsResidualBlockCavlc(
-                view.pVlcTable,
-                &mut nzc,
-                &packer.bytes,
-                &mut bs,
-                16,
-                4,
-                &g_kuiChromaDcScan,
-                CHROMA_DC_U,
-                &mut coeffs,
-                0,
-                &mut view,
-            );
+            let ret = with_test_slice_ctx(true, setup_dequant, |view| {
+                WelsResidualBlockCavlc(
+                    view.pVlcTable,
+                    &mut nzc,
+                    &packer.bytes,
+                    &mut bs,
+                    16,
+                    4,
+                    &g_kuiChromaDcScan,
+                    CHROMA_DC_U,
+                    &mut coeffs,
+                    0,
+                    view,
+                )
+            });
             assert_eq!(ret, ERR_NONE);
             assert_eq!(coeffs[0], 12500);
             assert_eq!(coeffs[16], 0);

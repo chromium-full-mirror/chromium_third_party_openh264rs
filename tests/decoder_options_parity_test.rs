@@ -247,7 +247,14 @@ pub(crate) fn option_error_codes_match_the_reference() {
         0,
         "NUM_OF_THREADS is the object's field and works before Initialize"
     );
-    dec.set_num_of_threads(4);
+    assert_eq!(dec.set_num_of_threads(4), CM_RESULT_SUCCESS);
+    let max_cap = std::thread::available_parallelism()
+        .map(|n| n.get().min(8) as i32)
+        .unwrap_or(1);
+    assert!(dec.num_of_threads() <= max_cap);
+    assert_eq!(dec.num_of_threads(), 4.min(max_cap));
+    // Reset to default 0 before initializing for ST parity snapshot below.
+    assert_eq!(dec.set_num_of_threads(0), CM_RESULT_SUCCESS);
     assert_eq!(dec.num_of_threads(), 0);
     assert_eq!(dec.feedback_vcl_nal(), None, "no context yet");
     assert!(!dec.set_statistics_log_interval(77));
@@ -262,6 +269,8 @@ pub(crate) fn option_error_codes_match_the_reference() {
     param.eEcActiveIdc = ERROR_CON_IDC::ERROR_CON_SLICE_COPY;
     param.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_DEFAULT;
     assert_eq!(dec.initialize(&param), CM_RESULT_SUCCESS);
+    // Note: post-init `set_num_of_threads` intentionally diverges from upstream
+    // (returning `CM_INIT_PARA_ERROR`) and is tested in `multithread_decoder_test`.
 
     assert_eq!(dec.statistics_log_interval(), Some(1000));
     assert!(dec.set_statistics_log_interval(77));

@@ -4,7 +4,7 @@
 
 //! The decoder's module tree.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod bit_stream;
 pub mod cabac_decoder;
@@ -16,6 +16,8 @@ pub mod decoder_context;
 pub(crate) mod decoder_core;
 pub(crate) mod error_code;
 pub mod error_concealment;
+pub(crate) mod frame_job;
+pub(crate) mod frontier_buf;
 pub mod get_intra_predictor;
 pub mod manage_dec_ref;
 pub mod mv_pred;
@@ -25,5 +27,9 @@ pub mod parse_mb_syn_cabac;
 pub mod parse_mb_syn_cavlc;
 pub(crate) mod pic_queue;
 pub mod picture;
+pub(crate) mod progressive_pic;
+pub(crate) mod reorder_queue;
+pub(crate) mod row_split;
 pub(crate) mod slice;
+pub(crate) mod thread_pool;
 pub mod vlc_tables;

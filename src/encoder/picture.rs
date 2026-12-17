@@ -1056,13 +1056,6 @@ macro_rules! pic_pool {
                 $id(self.0.id(index))
             }
 
-            /// Handles to every slot, in order.
-            #[cfg(test)]
-            #[allow(dead_code)] // Used by `SrcPicPool` tests.
-            pub fn ids(&self) -> impl Iterator<Item = $id> + '_ {
-                self.0.ids().map($id)
-            }
-
             /// The picture `id` names.
             #[inline]
             pub fn get(&self, id: $id) -> &SPicture {

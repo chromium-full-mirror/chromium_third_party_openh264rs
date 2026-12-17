@@ -548,9 +548,37 @@ impl ISVCDecoder {
             log,
             DECODING_STATE::dsBitstreamError.0,
             {
-                let first = unsafe { self.decode_frame2(src, src_len, dst, dst_info) };
-                let second = unsafe { self.decode_frame2(ptr::null(), 0, dst, dst_info) };
-                first | second
+                let src_slice: Option<&[u8]> = if src.is_null() || src_len <= 0 {
+                    None
+                } else {
+                    Some(unsafe { std::slice::from_raw_parts(src, src_len as usize) })
+                };
+                if dst.is_null() || dst_info.is_null() {
+                    return DECODING_STATE::dsInitialOptExpected.0;
+                }
+                if !self.core.has_ctx() {
+                    return DECODING_STATE::dsInitialOptExpected.0;
+                }
+                // `dst` is pure out, and C++ callers may initialize only
+                // `dst_info->uiInBsTimeStamp` before calling `DecodeFrameNoDelay`. Stage
+                // into initialized locals so we never form `&mut` over uninitialized memory.
+                let mut dst_planes = [ptr::null(); 3];
+                let mut info = rust_types::SBufferInfo {
+                    uiInBsTimeStamp: unsafe { ptr::addr_of!((*dst_info).uiInBsTimeStamp).read() },
+                    ..rust_types::SBufferInfo::default()
+                };
+                let rc = self
+                    .core
+                    .decode_no_delay_raw(src_slice, &mut dst_planes, &mut info)
+                    .0;
+                unsafe {
+                    // C++ OpenH264 ABI uses `unsigned char**` / `*mut u8`, though
+                    // pointed-to decoded buffers are read-only internal decoder planes.
+                    dst.cast::<[*mut u8; 3]>()
+                        .write(dst_planes.map(|p| p.cast_mut()));
+                    dst_info.cast::<rust_types::SBufferInfo>().write(info);
+                }
+                rc
             }
         )
     }
@@ -583,7 +611,7 @@ impl ISVCDecoder {
                 // `dst` is pure out, and C++ callers may initialize only
                 // `dst_info->uiInBsTimeStamp` before calling `DecodeFrame2`. Stage into
                 // initialized locals so we never form `&mut` over uninitialized memory.
-                let mut dst_planes = [ptr::null_mut(); 3];
+                let mut dst_planes = [ptr::null(); 3];
                 let mut info = rust_types::SBufferInfo {
                     uiInBsTimeStamp: unsafe { ptr::addr_of!((*dst_info).uiInBsTimeStamp).read() },
                     ..rust_types::SBufferInfo::default()
@@ -593,7 +621,10 @@ impl ISVCDecoder {
                     .decode_raw(src_slice, &mut dst_planes, &mut info)
                     .0;
                 unsafe {
-                    dst.cast::<[*mut u8; 3]>().write(dst_planes);
+                    // C++ OpenH264 ABI uses `unsigned char**` / `*mut u8`, though
+                    // pointed-to decoded buffers are read-only internal decoder planes.
+                    dst.cast::<[*mut u8; 3]>()
+                        .write(dst_planes.map(|p| p.cast_mut()));
                     dst_info.cast::<rust_types::SBufferInfo>().write(info);
                 }
                 rc
@@ -617,11 +648,14 @@ impl ISVCDecoder {
                 }
                 // Upstream `FlushFrame` treats both `dst` and `dst_info` as pure
                 // out-parameters; stage into initialized locals and write via `ptr::write`.
-                let mut dst_planes = [ptr::null_mut(); 3];
+                let mut dst_planes = [ptr::null(); 3];
                 let mut info = rust_types::SBufferInfo::default();
                 let rc = self.core.flush_raw(&mut dst_planes, &mut info).0;
                 unsafe {
-                    dst.cast::<[*mut u8; 3]>().write(dst_planes);
+                    // C++ OpenH264 ABI uses `unsigned char**` / `*mut u8`, though
+                    // pointed-to decoded buffers are read-only internal decoder planes.
+                    dst.cast::<[*mut u8; 3]>()
+                        .write(dst_planes.map(|p| p.cast_mut()));
                     dst_info.cast::<rust_types::SBufferInfo>().write(info);
                 }
                 rc
@@ -925,6 +959,8 @@ pub mod ffi {
         DECODER_OPTION_STATISTICS_LOG_INTERVAL = 16,
         DECODER_OPTION_IS_REF_PIC = 17,
         DECODER_OPTION_NUM_OF_FRAMES_REMAINING_IN_BUFFER = 18,
+        /// Configures worker threads (`<= 1`: synchronous ST; `>= 2`: frame-pipelined MT
+        /// clamped to `min(GetCPUCount(), 8)`, with up to `N - 1` frames of pipeline latency).
         DECODER_OPTION_NUM_OF_THREADS = 19,
     }
 
@@ -1477,6 +1513,7 @@ pub mod ffi {
         #[cxx_name = "Uninitialize"]
         unsafe fn uninitialize(self: &mut ISVCDecoder) -> isize;
 
+        /// Decodes into read-only internal YUV plane buffers.
         #[cxx_name = "DecodeFrame"]
         unsafe fn decode_frame(
             self: &mut ISVCDecoder,
@@ -1488,6 +1525,8 @@ pub mod ffi {
             height: *mut i32,
         ) -> i32;
 
+        /// Forces immediate slice reconstruction into read-only internal buffers; when
+        /// `DECODER_OPTION_NUM_OF_THREADS >= 2`, output still has up to `N - 1` calls of MT pipeline latency.
         #[cxx_name = "DecodeFrameNoDelay"]
         unsafe fn decode_frame_no_delay(
             self: &mut ISVCDecoder,
@@ -1497,6 +1536,8 @@ pub mod ffi {
             dst_info: *mut SBufferInfo,
         ) -> i32;
 
+        /// Decodes one access unit into read-only internal buffers (when
+        /// `DECODER_OPTION_NUM_OF_THREADS >= 2`, up to `N - 1` frames of pipeline latency).
         #[cxx_name = "DecodeFrame2"]
         unsafe fn decode_frame2(
             self: &mut ISVCDecoder,
@@ -1506,6 +1547,7 @@ pub mod ffi {
             dst_info: *mut SBufferInfo,
         ) -> i32;
 
+        /// Drains pending reordered / MT-pipelined read-only frames after EOS.
         #[cxx_name = "FlushFrame"]
         unsafe fn flush_frame(
             self: &mut ISVCDecoder,
@@ -2007,12 +2049,10 @@ mod tests {
             assert_eq!(dec.initialize(&dec_param), CM_RESULT_SUCCESS as isize);
 
             for id in 0..=20 {
-                if id != ffi::DECODER_OPTION::DECODER_OPTION_NUM_OF_THREADS.repr {
-                    assert_ne!(
-                        dec.set_option(ffi::DECODER_OPTION { repr: id }, ptr::null_mut()),
-                        CM_RESULT_SUCCESS as isize
-                    );
-                }
+                assert_ne!(
+                    dec.set_option(ffi::DECODER_OPTION { repr: id }, ptr::null_mut()),
+                    CM_RESULT_SUCCESS as isize
+                );
                 assert_ne!(
                     dec.get_option(ffi::DECODER_OPTION { repr: id }, ptr::null_mut()),
                     CM_RESULT_SUCCESS as isize
@@ -2322,6 +2362,251 @@ mod tests {
                 (vx.uMajor, vx.uMinor, vx.uRevision, vx.uReserved)
             );
             assert_eq!((v.uMajor, v.uMinor, v.uRevision), (2, 6, 0));
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn cxx_decoder_num_of_threads_pre_init_set_post_init_reject_and_reinit() {
+        unsafe {
+            let mut decoder: *mut ISVCDecoder = ptr::null_mut();
+            assert_eq!(
+                wels_create_decoder(&mut decoder),
+                CM_RESULT_SUCCESS as isize
+            );
+            let dec = &mut *decoder;
+
+            let mut req: i32 = 4;
+            assert_eq!(
+                dec.set_option(
+                    ffi::DECODER_OPTION::DECODER_OPTION_NUM_OF_THREADS,
+                    ptr::from_mut(&mut req).cast(),
+                ),
+                CM_RESULT_SUCCESS as isize
+            );
+            let mut readback: i32 = -1;
+            assert_eq!(
+                dec.get_option(
+                    ffi::DECODER_OPTION::DECODER_OPTION_NUM_OF_THREADS,
+                    ptr::from_mut(&mut readback).cast(),
+                ),
+                CM_RESULT_SUCCESS as isize
+            );
+            let expected = crate::decoder::thread_pool::clamp_requested_threads(4);
+            assert_eq!(readback, expected);
+
+            let param = ffi::SDecodingParam {
+                uiTargetDqLayer: u8::MAX,
+                ..ffi::SDecodingParam::default()
+            };
+            assert_eq!(dec.initialize(&param), CM_RESULT_SUCCESS as isize);
+
+            let mut post_init_req: i32 = 2;
+            assert_eq!(
+                dec.set_option(
+                    ffi::DECODER_OPTION::DECODER_OPTION_NUM_OF_THREADS,
+                    ptr::from_mut(&mut post_init_req).cast(),
+                ),
+                CM_INIT_PARA_ERROR as isize
+            );
+            let mut after_reject: i32 = -1;
+            assert_eq!(
+                dec.get_option(
+                    ffi::DECODER_OPTION::DECODER_OPTION_NUM_OF_THREADS,
+                    ptr::from_mut(&mut after_reject).cast(),
+                ),
+                CM_RESULT_SUCCESS as isize
+            );
+            assert_eq!(after_reject, expected);
+
+            assert_eq!(dec.uninitialize(), CM_RESULT_SUCCESS as isize);
+            let mut reset_req: i32 = 0;
+            assert_eq!(
+                dec.set_option(
+                    ffi::DECODER_OPTION::DECODER_OPTION_NUM_OF_THREADS,
+                    ptr::from_mut(&mut reset_req).cast(),
+                ),
+                CM_RESULT_SUCCESS as isize
+            );
+            assert_eq!(
+                dec.get_option(
+                    ffi::DECODER_OPTION::DECODER_OPTION_NUM_OF_THREADS,
+                    ptr::from_mut(&mut readback).cast(),
+                ),
+                CM_RESULT_SUCCESS as isize
+            );
+            assert_eq!(readback, 0);
+
+            wels_destroy_decoder(decoder);
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn cxx_decode_frame_no_delay_mt_alternating_resolutions_no_drops() {
+        fn encode_segment(w: usize, h: usize, count: usize, qp: i32) -> Vec<Vec<u8>> {
+            let mut enc = Encoder::new();
+            let mut param = rust_types::SEncParamExt::default();
+            assert_eq!(enc.default_params(&mut param), CM_RESULT_SUCCESS);
+            param.iUsageType = rust_types::EUsageType::CAMERA_VIDEO_REAL_TIME;
+            param.iPicWidth = w as i32;
+            param.iPicHeight = h as i32;
+            param.fMaxFrameRate = 30.0;
+            param.iRCMode = rust_types::RC_MODES::RC_OFF_MODE;
+            param.uiIntraPeriod = 3;
+            param.iSpatialLayerNum = 1;
+            param.sSpatialLayers[0].iVideoWidth = w as i32;
+            param.sSpatialLayers[0].iVideoHeight = h as i32;
+            param.sSpatialLayers[0].fFrameRate = 30.0;
+            param.sSpatialLayers[0].iDLayerQp = qp;
+            param.sSpatialLayers[0].iSpatialBitrate = 400_000;
+            assert_eq!(enc.initialize_ext(&param), CM_RESULT_SUCCESS);
+
+            let mut yuv = vec![128u8; w * h * 3 / 2];
+            let aus = (0..count)
+                .map(|f| {
+                    for py in 0..h {
+                        for px in 0..w {
+                            yuv[py * w + px] = ((px * 7 + py * 11 + f * 23) & 0xFF) as u8;
+                        }
+                    }
+                    yuv[w * h..].fill((80 + ((f * 13) & 0x7F)) as u8);
+                    let pic = rust_types::SourcePicture::from_i420(&yuv, w as i32, h as i32);
+                    let mut bs = rust_types::SFrameBSInfo::default();
+                    assert_eq!(enc.encode_frame(&pic, &mut bs), CM_RESULT_SUCCESS);
+                    bs.layers()
+                        .iter()
+                        .flat_map(|l| l.bs_buf(&enc).iter().copied())
+                        .collect()
+                })
+                .collect();
+            assert_eq!(enc.uninitialize(), CM_RESULT_SUCCESS);
+            aus
+        }
+
+        fn copy_yuv_planes(
+            dst: &[*mut u8; 3],
+            info: &ffi::SBufferInfo,
+        ) -> (i32, i32, u64, Vec<u8>) {
+            unsafe {
+                let sys = &info.UsrData.sSystemBuffer;
+                let w = sys.iWidth as usize;
+                let h = sys.iHeight as usize;
+                let mut out = Vec::with_capacity(w * h * 3 / 2);
+                for r in 0..h {
+                    out.extend_from_slice(std::slice::from_raw_parts(
+                        dst[0].add(r * sys.iStride[0] as usize),
+                        w,
+                    ));
+                }
+                for plane in [1usize, 2usize] {
+                    let stride = sys.iStride[1] as usize;
+                    for r in 0..(h / 2) {
+                        out.extend_from_slice(std::slice::from_raw_parts(
+                            dst[plane].add(r * stride),
+                            w / 2,
+                        ));
+                    }
+                }
+                (sys.iWidth, sys.iHeight, info.uiOutYuvTimeStamp, out)
+            }
+        }
+
+        unsafe {
+            let seg_a = encode_segment(64, 64, 6, 22);
+            let seg_b = encode_segment(32, 32, 6, 26);
+            let mut aus = Vec::with_capacity(36);
+            for idx in 0..6 {
+                let seg = if idx % 2 == 0 { &seg_a } else { &seg_b };
+                aus.extend(seg.iter().cloned());
+            }
+            assert_eq!(aus.len(), 36);
+
+            let run_cxx = |req_threads: i32| {
+                let mut decoder: *mut ISVCDecoder = ptr::null_mut();
+                assert_eq!(
+                    wels_create_decoder(&mut decoder),
+                    CM_RESULT_SUCCESS as isize
+                );
+                let dec = &mut *decoder;
+                let mut t = req_threads;
+                assert_eq!(
+                    dec.set_option(
+                        ffi::DECODER_OPTION::DECODER_OPTION_NUM_OF_THREADS,
+                        ptr::from_mut(&mut t).cast(),
+                    ),
+                    CM_RESULT_SUCCESS as isize
+                );
+                let mut dparam = ffi::SDecodingParam::default();
+                dparam.uiTargetDqLayer = u8::MAX;
+                dparam.sVideoProperty.eVideoBsType = ffi::VIDEO_BITSTREAM_TYPE::VIDEO_BITSTREAM_SVC;
+                assert_eq!(dec.initialize(&dparam), CM_RESULT_SUCCESS as isize);
+
+                let mut frames = Vec::new();
+                for (i, au) in aus.iter().enumerate() {
+                    let mut dst = [ptr::null_mut(); 3];
+                    let mut info = ffi::SBufferInfo::default();
+                    info.uiInBsTimeStamp = (i as u64 + 1) * 100;
+                    assert_eq!(
+                        dec.decode_frame_no_delay(
+                            au.as_ptr(),
+                            au.len() as i32,
+                            dst.as_mut_ptr(),
+                            &mut info,
+                        ),
+                        ffi::DECODING_STATE::dsErrorFree.repr
+                    );
+                    if info.iBufferStatus == 1 {
+                        frames.push(copy_yuv_planes(&dst, &info));
+                    }
+                }
+
+                let mut eos_flag: i32 = 1;
+                assert_eq!(
+                    dec.set_option(
+                        ffi::DECODER_OPTION::DECODER_OPTION_END_OF_STREAM,
+                        ptr::from_mut(&mut eos_flag).cast(),
+                    ),
+                    CM_RESULT_SUCCESS as isize
+                );
+                let mut dst = [ptr::null_mut(); 3];
+                let mut info = ffi::SBufferInfo::default();
+                assert_eq!(
+                    dec.decode_frame_no_delay(ptr::null(), 0, dst.as_mut_ptr(), &mut info),
+                    ffi::DECODING_STATE::dsErrorFree.repr
+                );
+                if info.iBufferStatus == 1 {
+                    frames.push(copy_yuv_planes(&dst, &info));
+                }
+                let mut rem = 0i32;
+                assert_eq!(
+                    dec.get_option(
+                        ffi::DECODER_OPTION::DECODER_OPTION_NUM_OF_FRAMES_REMAINING_IN_BUFFER,
+                        ptr::from_mut(&mut rem).cast(),
+                    ),
+                    CM_RESULT_SUCCESS as isize
+                );
+                for _ in 0..rem {
+                    let mut fdst = [ptr::null_mut(); 3];
+                    let mut finfo = ffi::SBufferInfo::default();
+                    assert_eq!(
+                        dec.flush_frame(fdst.as_mut_ptr(), &mut finfo),
+                        ffi::DECODING_STATE::dsErrorFree.repr
+                    );
+                    if finfo.iBufferStatus == 1 {
+                        frames.push(copy_yuv_planes(&fdst, &finfo));
+                    }
+                }
+                assert_eq!(dec.uninitialize(), CM_RESULT_SUCCESS as isize);
+                wels_destroy_decoder(decoder);
+                frames
+            };
+
+            let st_frames = run_cxx(1);
+            let mt_frames = run_cxx(4);
+            assert_eq!(st_frames.len(), 36);
+            assert_eq!(mt_frames.len(), 36);
+            assert_eq!(mt_frames, st_frames);
         }
     }
 }

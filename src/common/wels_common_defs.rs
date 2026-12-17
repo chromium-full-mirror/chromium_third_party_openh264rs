@@ -208,6 +208,7 @@ pub enum EWelsSliceType {
     I_SLICE = 2,
     SP_SLICE = 3,
     SI_SLICE = 4,
+    #[allow(dead_code)]
     UNKNOWN_SLICE = 5,
 }
 

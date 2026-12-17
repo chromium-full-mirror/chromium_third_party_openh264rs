@@ -36,7 +36,9 @@
 #![deny(unsafe_code)]
 #![forbid(unsafe_code)]
 
-use crate::decoder::decoder_context::{active_sps, dec_pic, prev_dpb_id};
+use crate::decoder::frame_job::EcSnapshot;
+use crate::decoder::progressive_pic::{PicReader, PicWriter, ProgressivePic};
+use crate::safe::plane::{PlaneBand, PlaneBandMut};
 
 // ============================================================================
 // Constants and Error Concealment Modes
@@ -46,15 +48,12 @@ use crate::decoder::decoder_context::{active_sps, dec_pic, prev_dpb_id};
 pub use crate::api::codec_api::ERROR_CON_IDC;
 
 // Error status bitmask flags
-use crate::decoder::error_code::{ERR_NONE, dsBitstreamError, dsDataErrorConcealed};
-
-// Reference picture list index
-pub const LIST_0: usize = 0;
+use crate::decoder::error_code::{dsBitstreamError, dsDataErrorConcealed};
 
 // Macroblock type flags
 use crate::common::wels_common_defs::{
     MB_TYPE_8x8, MB_TYPE_8x8_REF0, MB_TYPE_8x16, MB_TYPE_16x8, MB_TYPE_16x16, MB_TYPE_INTER,
-    MB_TYPE_SKIP,
+    MB_TYPE_INTRA16x16, MB_TYPE_SKIP,
 };
 
 // Sub-Macroblock types
@@ -108,20 +107,14 @@ pub use crate::common::copy_mb::{copy_8x8, copy_16x16};
 // Core Decoder Context Structs
 // ============================================================================
 
-pub use crate::decoder::decoder_context::SPicture;
-use crate::decoder::decoder_context::ec_active_idc;
-pub use crate::decoder::decoder_context::pic_and_refs_mut;
-pub use crate::decoder::pic_queue::{PicId, RefSlot};
-
 pub use crate::decoder::decoder_context::SWelsDecoderContext;
 pub use crate::decoder::decoder_core::DqLayerState;
-pub use crate::decoder::parameter_sets::SPosOffset as SFrameCrop;
 
 // ============================================================================
 // Core Error Concealment Functions
 // ============================================================================
 
-/// Initializes error concealment function pointer dispatch table and resets freeze output flag.
+/// Enables error concealment copy dispatch (`sCopyFunc.bInstalled`) and resets freeze output flag.
 pub extern "C" fn InitErrorCon(pCtx: &mut SWelsDecoderContext) {
     let ec_mode = pCtx.pParam.eEcActiveIdc;
     if ec_mode == ERROR_CON_IDC::ERROR_CON_SLICE_COPY
@@ -141,22 +134,12 @@ pub extern "C" fn InitErrorCon(pCtx: &mut SWelsDecoderContext) {
 }
 
 /// Evaluates if error concealment is required by inspecting the macroblock decoding flags.
-pub extern "C" fn NeedErrorCon(
-    pCtx: &mut SWelsDecoderContext,
-    pCurDqLayer: Option<&mut DqLayerState>,
-) -> bool {
-    let Some(pCurDqLayer) = pCurDqLayer else {
-        return false;
-    };
-    let Some(sps) = active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps) else {
-        return false;
-    };
-
-    let sps_mb_num = (sps.iMbWidth as usize).saturating_mul(sps.iMbHeight as usize);
-    let decoded_flags = pCurDqLayer.grid.mb_correctly_decoded_flag.as_slice();
+pub(crate) fn need_error_con(dq: &DqLayerState, mb_w: usize, mb_h: usize) -> bool {
+    let sps_mb_num = mb_w.saturating_mul(mb_h);
+    let decoded_flags = dq.grid.mb_correctly_decoded_flag.as_slice();
     let grid_len = decoded_flags.len();
-    let layer_mb_num = if pCurDqLayer.iMbWidth > 0 && pCurDqLayer.iMbHeight > 0 {
-        (pCurDqLayer.iMbWidth as usize).saturating_mul(pCurDqLayer.iMbHeight as usize)
+    let layer_mb_num = if dq.iMbWidth > 0 && dq.iMbHeight > 0 {
+        (dq.iMbWidth as usize).saturating_mul(dq.iMbHeight as usize)
     } else {
         grid_len
     };
@@ -165,27 +148,22 @@ pub extern "C" fn NeedErrorCon(
         return true;
     }
 
-    for &decoded in &decoded_flags[..sps_mb_num] {
-        if !decoded {
-            return true;
-        }
-    }
-    false
+    decoded_flags[..sps_mb_num].iter().any(|&decoded| !decoded)
 }
 
 #[inline]
-pub fn GetEcPicWidthInPixel(pPic: &SPicture, sps_mb_width: i32) -> i32 {
-    if pPic.iWidthInPixel > 0 {
-        pPic.iWidthInPixel
+pub(crate) fn get_ec_pic_width_px(pic: &ProgressivePic, sps_mb_width: i32) -> i32 {
+    if pic.width_px() > 0 {
+        pic.width_px()
     } else {
         sps_mb_width << 4
     }
 }
 
 #[inline]
-pub fn GetEcPicHeightInPixel(pPic: &SPicture, sps_mb_height: i32) -> i32 {
-    if pPic.iHeightInPixel > 0 {
-        pPic.iHeightInPixel
+pub(crate) fn get_ec_pic_height_px(pic: &ProgressivePic, sps_mb_height: i32) -> i32 {
+    if pic.height_px() > 0 {
+        pic.height_px()
     } else {
         sps_mb_height << 4
     }
@@ -196,7 +174,7 @@ fn bound_ec_mb_dims(
     sps_mb_width: usize,
     sps_mb_height: usize,
     layer: &DqLayerState,
-    pic: &SPicture,
+    pic: &ProgressivePic,
 ) -> (usize, usize) {
     let mut mb_width = sps_mb_width.min(layer.grid.dims().mb_width());
     let mut mb_height = sps_mb_height.min(layer.grid.dims().mb_height());
@@ -206,209 +184,164 @@ fn bound_ec_mb_dims(
     if layer.iMbHeight > 0 {
         mb_height = mb_height.min(layer.iMbHeight as usize);
     }
-    if pic.iWidthInPixel > 0 {
-        mb_width = mb_width.min((pic.iWidthInPixel as usize) >> 4);
+    if pic.width_px() > 0 {
+        mb_width = mb_width.min((pic.width_px() as usize) >> 4);
     }
-    if pic.iHeightInPixel > 0 {
-        mb_height = mb_height.min((pic.iHeightInPixel as usize) >> 4);
+    if pic.height_px() > 0 {
+        mb_height = mb_height.min((pic.height_px() as usize) >> 4);
     }
-    let y_plane = pic.plane(0);
-    if !y_plane.is_empty() {
-        mb_width = mb_width.min(y_plane.width() >> 4);
-        mb_height = mb_height.min(y_plane.height() >> 4);
+    let (yw, yh) = pic.plane_dims(0);
+    if yw > 0 && yh > 0 {
+        mb_width = mb_width.min(yw >> 4);
+        mb_height = mb_height.min(yh >> 4);
     }
     for i in 1..3usize {
-        let uv_plane = pic.plane(i);
-        if !uv_plane.is_empty() {
-            mb_width = mb_width.min(uv_plane.width() >> 3);
-            mb_height = mb_height.min(uv_plane.height() >> 3);
+        let (uw, uh) = pic.plane_dims(i);
+        if uw > 0 && uh > 0 {
+            mb_width = mb_width.min(uw >> 3);
+            mb_height = mb_height.min(uh >> 3);
         }
     }
     (mb_width, mb_height)
 }
 
 #[inline]
-pub fn IsEcRefPicCompatible(
-    pDstPic: &SPicture,
-    pSrcPic: &SPicture,
+pub(crate) fn is_ec_ref_pic_compatible(
+    dst: &ProgressivePic,
+    src: &ProgressivePic,
     sps_mb_width: i32,
     sps_mb_height: i32,
 ) -> bool {
-    let iDstWidthInPixel = GetEcPicWidthInPixel(pDstPic, sps_mb_width);
-    let iDstHeightInPixel = GetEcPicHeightInPixel(pDstPic, sps_mb_height);
-    let iSrcWidthInPixel = GetEcPicWidthInPixel(pSrcPic, sps_mb_width);
-    let iSrcHeightInPixel = GetEcPicHeightInPixel(pSrcPic, sps_mb_height);
+    let dst_w = get_ec_pic_width_px(dst, sps_mb_width);
+    let dst_h = get_ec_pic_height_px(dst, sps_mb_height);
+    let src_w = get_ec_pic_width_px(src, sps_mb_width);
+    let src_h = get_ec_pic_height_px(src, sps_mb_height);
 
-    if iDstWidthInPixel != iSrcWidthInPixel || iDstHeightInPixel != iSrcHeightInPixel {
+    if dst_w != src_w || dst_h != src_h {
         return false;
     }
 
     for i in 0..3 {
-        let dst_plane = pDstPic.plane(i);
-        let src_plane = pSrcPic.plane(i);
-        if !dst_plane.is_empty()
-            && (src_plane.width() < dst_plane.width() || src_plane.height() < dst_plane.height())
-        {
+        let (dw, dh) = dst.plane_dims(i);
+        let (sw, sh) = src.plane_dims(i);
+        if (dw > 0 || dh > 0) && (sw < dw || sh < dh) {
             return false;
         }
     }
 
-    pSrcPic.linesize(0) >= pDstPic.linesize(0)
-        && pSrcPic.linesize(1) >= pDstPic.linesize(1)
-        && pSrcPic.linesize(2) >= pDstPic.linesize(2)
+    src.linesize(0) >= dst.linesize(0)
+        && src.linesize(1) >= dst.linesize(1)
+        && src.linesize(2) >= dst.linesize(2)
 }
 
 /// Performs full-frame error concealment by copying pixel planes from the previous reference picture.
-pub extern "C" fn DoErrorConFrameCopy(
-    pCtx: &mut SWelsDecoderContext,
-    pCurDqLayer: Option<&mut DqLayerState>,
+pub(crate) fn do_error_con_frame_copy(
+    pDec: &mut PicWriter,
+    ec: &EcSnapshot,
+    mb_w: usize,
+    mb_h: usize,
+    mb_eced_num: &mut i32,
 ) {
-    if pCtx.pDec.is_none() {
-        return;
-    }
-    let Some((iMbWidth, iMbHeight)) =
-        active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps).map(|sps| (sps.iMbWidth, sps.iMbHeight))
-    else {
-        return;
-    };
-
-    let prev = prev_dpb_id(&pCtx.pLastDecPicInfo);
-    let (pDstPic, pRefs) = pic_and_refs_mut(&mut pCtx.pPicBuff, pCtx.pDec);
-    let Some(pDstPic) = pDstPic else {
-        return;
-    };
-    let mut pSrcPic = pRefs.classify(prev);
-
-    let mut uiHeightInPixelY = GetEcPicHeightInPixel(pDstPic, iMbHeight as i32).max(0) as u32;
-    if !pDstPic.plane(0).is_empty() {
-        uiHeightInPixelY = uiHeightInPixelY.min(pDstPic.plane(0).height() as u32);
-    }
-    let iStrideY = pDstPic.linesize(0).max(0) as usize;
-    let iStrideUV = pDstPic.linesize(1).max(0) as usize;
-    let ec_mb_width = if pDstPic.iWidthInPixel > 0 {
-        (iMbWidth as usize).min((pDstPic.iWidthInPixel as usize) >> 4)
+    let dst_pic = pDec.pic();
+    let ec_mb_width = if dst_pic.width_px() > 0 {
+        mb_w.min((dst_pic.width_px() as usize) >> 4)
     } else {
-        iMbWidth as usize
+        mb_w
     };
-    let ec_mb_height = if pDstPic.iHeightInPixel > 0 {
-        (iMbHeight as usize).min((pDstPic.iHeightInPixel as usize) >> 4)
+    let ec_mb_height = if dst_pic.height_px() > 0 {
+        mb_h.min((dst_pic.height_px() as usize) >> 4)
     } else {
-        iMbHeight as usize
+        mb_h
     };
-    pDstPic.iMbEcedNum = ec_mb_width.saturating_mul(ec_mb_height) as i32;
+    *mb_eced_num = ec_mb_width.saturating_mul(ec_mb_height) as i32;
 
-    if let Some(layer) = pCurDqLayer.as_ref()
-        && ec_active_idc(&pCtx.pParam) == ERROR_CON_IDC::ERROR_CON_FRAME_COPY
-        && layer.sLayerInfo.sNalHeaderExt.bIdrFlag
-    {
-        pSrcPic = RefSlot::Empty;
+    let mut src = ec.prev_pic.as_ref().map(|(r, _)| r);
+    if ec.ec_mode == ERROR_CON_IDC::ERROR_CON_FRAME_COPY && ec.cur_idr_flag {
+        src = None;
     }
 
-    if let RefSlot::Other(src_pic) = pSrcPic {
-        if !IsEcRefPicCompatible(pDstPic, src_pic, iMbWidth as i32, iMbHeight as i32) {
-            pSrcPic = RefSlot::Empty;
+    if let Some(r) = src {
+        if pDec.same_pic(r) {
+            return;
+        }
+        if !is_ec_ref_pic_compatible(pDec.pic(), r.pic(), mb_w as i32, mb_h as i32)
+            || r.wait_complete().is_err()
+        {
+            src = None;
         }
     }
 
-    if matches!(pSrcPic, RefSlot::Empty) {
-        // Fill planes with neutral gray (128).
-        let spans = [
-            (0usize, (uiHeightInPixelY as usize).saturating_mul(iStrideY)),
-            (
-                1,
-                ((uiHeightInPixelY >> 1) as usize).saturating_mul(iStrideUV),
-            ),
-            (
-                2,
-                ((uiHeightInPixelY >> 1) as usize).saturating_mul(iStrideUV),
-            ),
-        ];
-        for (i, len) in spans {
-            let plane = pDstPic.plane_mut(i);
-            if !plane.is_empty() {
-                let base = plane.origin();
-                let buf = plane.as_mut_slice();
-                let avail = buf.len().saturating_sub(base);
-                let fill_len = len.min(avail);
-                buf[base..base + fill_len].fill(128);
-            }
+    if let Some(r) = src {
+        if !pDec.copy_active_planes_from(r) {
+            pDec.fill_active_planes(128);
         }
-    } else if let RefSlot::Other(pSrcPic) = pSrcPic {
-        let spans = [
-            (0usize, (uiHeightInPixelY as usize).saturating_mul(iStrideY)),
-            (
-                1,
-                ((uiHeightInPixelY >> 1) as usize).saturating_mul(iStrideUV),
-            ),
-            (
-                2,
-                ((uiHeightInPixelY >> 1) as usize).saturating_mul(iStrideUV),
-            ),
-        ];
-        for (i, len) in spans {
-            if pDstPic.plane(i).is_empty() || pSrcPic.plane(i).is_empty() {
-                continue;
+    } else {
+        pDec.fill_active_planes(128);
+    }
+    if pDec.published_rows() == 0 {
+        pDec.fill_all_mb_type(MB_TYPE_INTRA16x16);
+    }
+}
+
+/// Resets macroblock types on unpublished concealed macroblocks so stale inter
+/// metadata from recycled pool slots cannot pollute future colocated reads.
+fn clear_concealed_mb_types(
+    pDec: &mut PicWriter,
+    decoded_flags: &[bool],
+    iMbWidth: usize,
+    iMbHeight: usize,
+    published_rows: usize,
+) {
+    let min_mb_xy = published_rows * pDec.pic().mb_dims().mb_width();
+    let total_pic_mbs = pDec.pic().mb_dims().count();
+    for iMbY in published_rows..iMbHeight {
+        for iMbX in 0..iMbWidth {
+            let iMbXyIndex = iMbY * iMbWidth + iMbX;
+            if iMbXyIndex >= min_mb_xy
+                && iMbXyIndex < total_pic_mbs
+                && !decoded_flags.get(iMbXyIndex).copied().unwrap_or(false)
+            {
+                *pDec.mb_type_mut(iMbXyIndex) = MB_TYPE_INTRA16x16;
             }
-            let (src_base, dst_base) = (pSrcPic.plane(i).origin(), pDstPic.plane(i).origin());
-            let src_slice = pSrcPic.plane(i).as_slice();
-            let dst_avail = pDstPic.plane(i).as_slice().len().saturating_sub(dst_base);
-            let src_avail = src_slice.len().saturating_sub(src_base);
-            let copy_len = len.min(dst_avail).min(src_avail);
-            let src = &src_slice[src_base..src_base + copy_len];
-            pDstPic.plane_mut(i).as_mut_slice()[dst_base..dst_base + copy_len].copy_from_slice(src);
         }
     }
 }
 
 /// Performs macroblock-level error concealment by copying collocated undamaged macroblocks.
-pub extern "C" fn DoErrorConSliceCopy(
-    pCtx: &mut SWelsDecoderContext,
-    pCurDqLayer: Option<&mut DqLayerState>,
+pub(crate) fn do_error_con_slice_copy(
+    dq: &DqLayerState,
+    pDec: &mut PicWriter,
+    ec: &EcSnapshot,
+    mb_w: usize,
+    mb_h: usize,
+    mb_eced_num: &mut i32,
 ) {
-    let Some(pCurDqLayer) = pCurDqLayer else {
-        return;
-    };
-    if pCtx.pDec.is_none() {
-        return;
+    let (iMbWidth, iMbHeight) = bound_ec_mb_dims(mb_w, mb_h, dq, pDec.pic());
+    let mut src = ec.prev_pic.as_ref().map(|(r, _)| r);
+
+    if ec.ec_mode == ERROR_CON_IDC::ERROR_CON_SLICE_COPY && ec.cur_idr_flag {
+        src = None;
     }
 
-    let Some((sps_mb_width, sps_mb_height)) = active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps)
-        .map(|sps| (sps.iMbWidth as usize, sps.iMbHeight as usize))
-    else {
-        return;
-    };
-    let prev = prev_dpb_id(&pCtx.pLastDecPicInfo);
-    let (pDstPic, pRefs) = pic_and_refs_mut(&mut pCtx.pPicBuff, pCtx.pDec);
-    let Some(pDstPic) = pDstPic else {
-        return;
-    };
-    let (iMbWidth, iMbHeight) = bound_ec_mb_dims(sps_mb_width, sps_mb_height, pCurDqLayer, pDstPic);
-    let mut pSrcPic = pRefs.classify(prev);
-
-    if ec_active_idc(&pCtx.pParam) == ERROR_CON_IDC::ERROR_CON_SLICE_COPY
-        && pCurDqLayer.sLayerInfo.sNalHeaderExt.bIdrFlag
-    {
-        pSrcPic = RefSlot::Empty;
-    }
-
-    if let RefSlot::Other(src_pic) = pSrcPic {
-        if !IsEcRefPicCompatible(pDstPic, src_pic, iMbWidth as i32, iMbHeight as i32) {
-            pSrcPic = RefSlot::Empty;
+    if let Some(r) = src {
+        // Self-copy returns before the loop, so `mb_eced_num` stays untouched; an empty
+        // source instead conceals and counts every macroblock.
+        if pDec.same_pic(r) {
+            return;
+        }
+        if !is_ec_ref_pic_compatible(pDec.pic(), r.pic(), iMbWidth as i32, iMbHeight as i32)
+            || r.wait_complete().is_err()
+        {
+            src = None;
         }
     }
 
-    // Self-copy returns before the loop, so `iMbEcedNum` stays untouched; an empty
-    // slot instead conceals and counts every macroblock.
-    if matches!(pSrcPic, RefSlot::Current) {
-        return;
-    }
-    let pSrcPic = match pSrcPic {
-        RefSlot::Other(pic) => Some(pic),
-        _ => None,
-    };
-
-    let installed = pCtx.sCopyFunc.bInstalled;
-    let decoded_flags = pCurDqLayer.grid.mb_correctly_decoded_flag.as_slice();
+    let src_bands = src.and_then(|r| r.finalized_plane_bands());
+    let installed = ec.copy_installed;
+    let has_src = src.is_some();
+    let decoded_flags = dq.grid.mb_correctly_decoded_flag.as_slice();
+    let published_rows = pDec.published_rows();
+    let mut dst_bands = pDec.tail_planes_mut();
 
     for iMbY in 0..iMbHeight {
         for iMbX in 0..iMbWidth {
@@ -416,62 +349,50 @@ pub extern "C" fn DoErrorConSliceCopy(
             if decoded_flags.get(iMbXyIndex).copied().unwrap_or(false) {
                 continue;
             }
-            pDstPic.iMbEcedNum += 1;
-            match pSrcPic {
-                Some(pSrcPic) if installed => {
+            *mb_eced_num += 1;
+            if iMbY < published_rows {
+                continue;
+            }
+            if has_src {
+                if installed && let Some(ref sb) = src_bands {
                     for (plane, size) in [(0usize, 16isize), (1, 8), (2, 8)] {
-                        if pSrcPic.plane(plane).is_empty() || pDstPic.plane(plane).is_empty() {
+                        if sb[plane].is_empty() || dst_bands[plane].is_empty() {
                             continue;
                         }
                         let (x, y) = ((iMbX as isize) * size, (iMbY as isize) * size);
-                        let src = pSrcPic.plane(plane).cursor(x, y);
-                        let mut dst = pDstPic.plane_mut(plane).cursor_mut(x, y);
+                        let src_cur = sb[plane].cursor(x, y);
+                        let mut dst_cur = dst_bands[plane].cursor_mut(x, y);
                         if plane == 0 {
-                            copy_16x16(&src, &mut dst);
+                            copy_16x16(&src_cur, &mut dst_cur);
                         } else {
-                            copy_8x8(&src, &mut dst);
+                            copy_8x8(&src_cur, &mut dst_cur);
                         }
                     }
                 }
-                // No source gray-fills; a source with no kernels installed writes
-                // nothing.
-                None => {
-                    for (plane, size) in [(0usize, 16isize), (1, 8), (2, 8)] {
-                        let (x, y) = ((iMbX as isize) * size, (iMbY as isize) * size);
-                        let p = pDstPic.plane_mut(plane);
-                        if p.is_empty() {
-                            continue;
-                        }
-                        for r in 0..size {
-                            p.row_mut(y + r, x, size as usize).fill(128);
-                        }
+            } else {
+                for (plane, size) in [(0usize, 16isize), (1, 8), (2, 8)] {
+                    if dst_bands[plane].is_empty() {
+                        continue;
+                    }
+                    let (x, y) = ((iMbX as isize) * size, (iMbY as isize) * size);
+                    let mut cur = dst_bands[plane].cursor_mut(x, y);
+                    for r in 0..size {
+                        cur.row_mut(r, 0, size as usize).fill(128);
                     }
                 }
-                Some(_) => {}
             }
         }
     }
-}
-
-/// What the EC motion-copy family needs out of the context.
-#[derive(Clone, Copy)]
-pub struct EcMvCtx {
-    /// `pCtx->sCopyFunc.bInstalled`.
-    pub bCopyInstalled: bool,
-    /// `pCtx->pECRefPic[0]`.
-    pub ec_ref: Option<PicId>,
-    /// `pCtx->iECMVs[0]`.
-    pub iECMVs: [i32; 2],
-    /// `pCtx->sFrameCrop`, or `None` when `bFrameCroppingFlag` is unset.
-    pub crop: Option<SFrameCrop>,
+    drop(dst_bands);
+    clear_concealed_mb_types(pDec, decoded_flags, iMbWidth, iMbHeight, published_rows);
 }
 
 /// Fallback motion compensation handler for macroblock reconstruction.
 #[inline]
-fn BaseMC(
-    bCopyInstalled: bool,
-    src: &SPicture,
-    dst: &mut SPicture,
+fn base_mc_bands(
+    copy_installed: bool,
+    src: &[PlaneBand<'_>; 3],
+    dst: &mut [PlaneBandMut<'_>; 3],
     iXOffset: i32,
     iYOffset: i32,
     iMVs: [i16; 2],
@@ -486,34 +407,38 @@ fn BaseMC(
     let (dx_l, dy_l) = (iXOffset as isize, iYOffset as isize);
     let (dx_c, dy_c) = ((iXOffset >> 1) as isize, (iYOffset >> 1) as isize);
 
-    if !bCopyInstalled {
+    if !copy_installed {
         return;
     }
-    // Unallocated planes are skipped; a cursor over an empty plane panics.
-    if src.plane(0).is_empty() || dst.plane(0).is_empty() {
+    // Unallocated planes are skipped; a cursor over an empty band panics.
+    if src[0].is_empty() || dst[0].is_empty() {
         return;
     }
     copy_16x16(
-        &src.plane(0).cursor(sx_l, sy_l),
-        &mut dst.plane_mut(0).cursor_mut(dx_l, dy_l),
+        &src[0].cursor(sx_l, sy_l),
+        &mut dst[0].cursor_mut(dx_l, dy_l),
     );
     for i in 1..3usize {
-        if src.plane(i).is_empty() || dst.plane(i).is_empty() {
+        if src[i].is_empty() || dst[i].is_empty() {
             continue;
         }
         copy_8x8(
-            &src.plane(i).cursor(sx_c, sy_c),
-            &mut dst.plane_mut(i).cursor_mut(dx_c, dy_c),
+            &src[i].cursor(sx_c, sy_c),
+            &mut dst[i].cursor_mut(dx_c, dy_c),
         );
     }
 }
 
 /// Applies motion-compensated error concealment for a single lost macroblock.
-fn DoMbECMvCopy(
-    ec: &EcMvCtx,
-    pDec: &mut SPicture,
-    pRef: &SPicture,
-    iEcRefFramePoc: Option<i32>,
+#[allow(clippy::too_many_arguments)]
+fn do_mb_ec_mv_copy(
+    ec: &EcSnapshot,
+    ec_mv0: [i32; 2],
+    ec_ref0: Option<&(PicReader, i32)>,
+    src_bands: &[PlaneBand<'_>; 3],
+    src_reader: &PicReader,
+    src_poc: i32,
+    dst_bands: &mut [PlaneBandMut<'_>; 3],
     iMbX: i32,
     iMbY: i32,
     iPicWidth: i32,
@@ -522,33 +447,48 @@ fn DoMbECMvCopy(
     let mut iMVs = [0i16; 2];
     let iMbXInPix = iMbX << 4;
     let iMbYInPix = iMbY << 4;
-    let iCurrPoc = pDec.iFramePoc;
+    let iCurrPoc = ec.cur_frame_poc;
 
-    if !IsEcRefPicCompatible(pDec, pRef, iPicWidth >> 4, iPicHeight >> 4) {
+    let Some((ec_ref_reader, ec_ref_poc)) = ec_ref0 else {
+        // Zero-motion copy: source and destination at the same macroblock.
+        base_mc_bands(
+            ec.copy_installed,
+            src_bands,
+            dst_bands,
+            iMbXInPix,
+            iMbYInPix,
+            [0, 0],
+        );
+        return;
+    };
+
+    if ec.cur_idr_flag {
+        base_mc_bands(
+            ec.copy_installed,
+            src_bands,
+            dst_bands,
+            iMbXInPix,
+            iMbYInPix,
+            [0, 0],
+        );
         return;
     }
 
-    if pDec.bIdrFlag || ec.ec_ref.is_none() {
-        // The zero-motion copy: source and destination at the same macroblock.
-        BaseMC(ec.bCopyInstalled, pRef, pDec, iMbXInPix, iMbYInPix, [0, 0]);
-        return;
-    }
-
-    if ec.ec_ref == pRef.pic_id() {
-        iMVs[0] = ec.iECMVs[0] as i16;
-        iMVs[1] = ec.iECMVs[1] as i16;
+    if ec_ref_reader.same_pic(src_reader) {
+        iMVs[0] = ec_mv0[0] as i16;
+        iMVs[1] = ec_mv0[1] as i16;
     } else {
-        let iScale0 = (iEcRefFramePoc.unwrap_or(0) as i64) - (iCurrPoc as i64);
-        let iScale1 = (pRef.iFramePoc as i64) - (iCurrPoc as i64);
+        let iScale0 = (*ec_ref_poc as i64) - (iCurrPoc as i64);
+        let iScale1 = (src_poc as i64) - (iCurrPoc as i64);
         iMVs[0] = if iScale0 == 0 {
             0
         } else {
-            ((ec.iECMVs[0] as i64) * iScale1 / iScale0) as i16
+            ((ec_mv0[0] as i64) * iScale1 / iScale0) as i16
         };
         iMVs[1] = if iScale0 == 0 {
             0
         } else {
-            ((ec.iECMVs[1] as i64) * iScale1 / iScale0) as i16
+            ((ec_mv0[1] as i64) * iScale1 / iScale0) as i16
         };
     }
 
@@ -560,7 +500,7 @@ fn DoMbECMvCopy(
     let mut iPicWidthRightLimit = iPicWidth;
     let mut iPicHeightBottomLimit = iPicHeight;
 
-    if let Some(crop) = ec.crop {
+    if let Some(crop) = ec.frame_crop {
         iPicWidthLeftLimit = crop.iLeftOffset * 2;
         iPicWidthRightLimit = iPicWidth - crop.iRightOffset * 2;
         iPicHeightTopLimit = crop.iTopOffset * 2;
@@ -594,172 +534,155 @@ fn DoMbECMvCopy(
     iMVs[0] = (iFullMVx - (iMbXInPix << 2)) as i16;
     iMVs[1] = (iFullMVy - (iMbYInPix << 2)) as i16;
 
-    BaseMC(ec.bCopyInstalled, pRef, pDec, iMbXInPix, iMbYInPix, iMVs);
+    base_mc_bands(
+        ec.copy_installed,
+        src_bands,
+        dst_bands,
+        iMbXInPix,
+        iMbYInPix,
+        iMVs,
+    );
 }
 
 /// Gathers motion vector statistics from correctly decoded macroblocks in the current picture.
-pub extern "C" fn GetAvilInfoFromCorrectMb(
-    pCtx: &mut SWelsDecoderContext,
-    pCurDqLayer: Option<&mut DqLayerState>,
+pub(crate) fn get_avail_info_from_correct_mb(
+    dq: &DqLayerState,
+    pDec: &PicWriter,
+    mb_w: usize,
+    mb_h: usize,
+    ec_mvs: &mut [[i64; 2]; 16],
+    ec_ref_idx_map: &mut [Option<usize>; 16],
 ) {
-    let Some(pCurDqLayer) = pCurDqLayer else {
-        return;
-    };
-
-    let Some((sps_mb_width, sps_mb_height)) = active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps)
-        .map(|sps| (sps.iMbWidth as usize, sps.iMbHeight as usize))
-    else {
-        return;
-    };
-    let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec) else {
-        return;
-    };
-    let (iMbWidth, iMbHeight) = bound_ec_mb_dims(sps_mb_width, sps_mb_height, pCurDqLayer, pDec);
-
-    let mut iInterMbCorrectNum = [0i32; 16];
+    let (iMbWidth, iMbHeight) = bound_ec_mb_dims(mb_w, mb_h, dq, pDec.pic());
+    let mut iInterMbCorrectNum = [0i64; 16];
 
     for r in 0..16 {
-        pCtx.iECMVs[r][0] = 0;
-        pCtx.iECMVs[r][1] = 0;
-        pCtx.pECRefPic[r] = None;
+        ec_mvs[r] = [0, 0];
+        ec_ref_idx_map[r] = None;
     }
 
-    let decoded_flags = pCurDqLayer.grid.mb_correctly_decoded_flag.as_slice();
-    let sub_mb_types = pCurDqLayer.grid.sub_mb_type.as_slice();
-    let mb_types = pDec.pMbType.as_slice();
-    let ref_indices = pDec.pRefIndex[0].as_slice();
-    let mvs = pDec.pMv[0].as_slice();
+    let decoded_flags = dq.grid.mb_correctly_decoded_flag.as_slice();
+    let sub_mb_types = dq.grid.sub_mb_type.as_slice();
+    let meta = pDec.all_mb_meta();
+    let mb_types = meta.mb_type;
+    let ref_indices = meta.ref_index[0];
+    let mvs = meta.mv[0];
 
     for iMbY in 0..iMbHeight {
         for iMbX in 0..iMbWidth {
             let iMbXyIndex = iMbY * iMbWidth + iMbX;
             if decoded_flags.get(iMbXyIndex).copied().unwrap_or(false)
                 && let Some(&iMBType) = mb_types.get(iMbXyIndex)
+                && IS_INTER(iMBType)
             {
-                if IS_INTER(iMBType) {
-                    match iMBType {
-                        MB_TYPE_SKIP | MB_TYPE_16x16 => {
-                            if let (Some(&ref_row), Some(&mv_row)) =
-                                (ref_indices.get(iMbXyIndex), mvs.get(iMbXyIndex))
-                            {
-                                let iRefIdx = ref_row[0] as usize;
-                                if iRefIdx < 16 {
-                                    let mv = mv_row[0];
-                                    pCtx.iECMVs[iRefIdx][0] += mv[0] as i32;
-                                    pCtx.iECMVs[iRefIdx][1] += mv[1] as i32;
-                                    pCtx.pECRefPic[iRefIdx] =
-                                        pCtx.sRefPic.pRefList[LIST_0][iRefIdx];
-                                    iInterMbCorrectNum[iRefIdx] += 1;
-                                }
+                match iMBType {
+                    MB_TYPE_SKIP | MB_TYPE_16x16 => {
+                        if let (Some(&ref_row), Some(&mv_row)) =
+                            (ref_indices.get(iMbXyIndex), mvs.get(iMbXyIndex))
+                        {
+                            let iRefIdx = ref_row[0] as usize;
+                            if iRefIdx < 16 {
+                                let mv = mv_row[0];
+                                ec_mvs[iRefIdx][0] += mv[0] as i64;
+                                ec_mvs[iRefIdx][1] += mv[1] as i64;
+                                ec_ref_idx_map[iRefIdx] = Some(iRefIdx);
+                                iInterMbCorrectNum[iRefIdx] += 1;
                             }
                         }
-                        MB_TYPE_16x8 => {
-                            if let (Some(&ref_row), Some(&mv_row)) =
-                                (ref_indices.get(iMbXyIndex), mvs.get(iMbXyIndex))
-                            {
-                                // Partition 0
-                                let mut iRefIdx = ref_row[0] as usize;
-                                if iRefIdx < 16 {
-                                    let mv0 = mv_row[0];
-                                    pCtx.iECMVs[iRefIdx][0] += mv0[0] as i32;
-                                    pCtx.iECMVs[iRefIdx][1] += mv0[1] as i32;
-                                    pCtx.pECRefPic[iRefIdx] =
-                                        pCtx.sRefPic.pRefList[LIST_0][iRefIdx];
-                                    iInterMbCorrectNum[iRefIdx] += 1;
-                                }
-                                // Partition 1
-                                iRefIdx = ref_row[8] as usize;
-                                if iRefIdx < 16 {
-                                    let mv8 = mv_row[8];
-                                    pCtx.iECMVs[iRefIdx][0] += mv8[0] as i32;
-                                    pCtx.iECMVs[iRefIdx][1] += mv8[1] as i32;
-                                    pCtx.pECRefPic[iRefIdx] =
-                                        pCtx.sRefPic.pRefList[LIST_0][iRefIdx];
-                                    iInterMbCorrectNum[iRefIdx] += 1;
-                                }
+                    }
+                    MB_TYPE_16x8 => {
+                        if let (Some(&ref_row), Some(&mv_row)) =
+                            (ref_indices.get(iMbXyIndex), mvs.get(iMbXyIndex))
+                        {
+                            let mut iRefIdx = ref_row[0] as usize;
+                            if iRefIdx < 16 {
+                                let mv0 = mv_row[0];
+                                ec_mvs[iRefIdx][0] += mv0[0] as i64;
+                                ec_mvs[iRefIdx][1] += mv0[1] as i64;
+                                ec_ref_idx_map[iRefIdx] = Some(iRefIdx);
+                                iInterMbCorrectNum[iRefIdx] += 1;
+                            }
+                            iRefIdx = ref_row[8] as usize;
+                            if iRefIdx < 16 {
+                                let mv8 = mv_row[8];
+                                ec_mvs[iRefIdx][0] += mv8[0] as i64;
+                                ec_mvs[iRefIdx][1] += mv8[1] as i64;
+                                ec_ref_idx_map[iRefIdx] = Some(iRefIdx);
+                                iInterMbCorrectNum[iRefIdx] += 1;
                             }
                         }
-                        MB_TYPE_8x16 => {
-                            if let (Some(&ref_row), Some(&mv_row)) =
-                                (ref_indices.get(iMbXyIndex), mvs.get(iMbXyIndex))
-                            {
-                                // Partition 0
-                                let mut iRefIdx = ref_row[0] as usize;
-                                if iRefIdx < 16 {
-                                    let mv0 = mv_row[0];
-                                    pCtx.iECMVs[iRefIdx][0] += mv0[0] as i32;
-                                    pCtx.iECMVs[iRefIdx][1] += mv0[1] as i32;
-                                    pCtx.pECRefPic[iRefIdx] =
-                                        pCtx.sRefPic.pRefList[LIST_0][iRefIdx];
-                                    iInterMbCorrectNum[iRefIdx] += 1;
-                                }
-                                // Partition 1
-                                iRefIdx = ref_row[2] as usize;
-                                if iRefIdx < 16 {
-                                    let mv2 = mv_row[2];
-                                    pCtx.iECMVs[iRefIdx][0] += mv2[0] as i32;
-                                    pCtx.iECMVs[iRefIdx][1] += mv2[1] as i32;
-                                    pCtx.pECRefPic[iRefIdx] =
-                                        pCtx.sRefPic.pRefList[LIST_0][iRefIdx];
-                                    iInterMbCorrectNum[iRefIdx] += 1;
-                                }
+                    }
+                    MB_TYPE_8x16 => {
+                        if let (Some(&ref_row), Some(&mv_row)) =
+                            (ref_indices.get(iMbXyIndex), mvs.get(iMbXyIndex))
+                        {
+                            let mut iRefIdx = ref_row[0] as usize;
+                            if iRefIdx < 16 {
+                                let mv0 = mv_row[0];
+                                ec_mvs[iRefIdx][0] += mv0[0] as i64;
+                                ec_mvs[iRefIdx][1] += mv0[1] as i64;
+                                ec_ref_idx_map[iRefIdx] = Some(iRefIdx);
+                                iInterMbCorrectNum[iRefIdx] += 1;
+                            }
+                            iRefIdx = ref_row[2] as usize;
+                            if iRefIdx < 16 {
+                                let mv2 = mv_row[2];
+                                ec_mvs[iRefIdx][0] += mv2[0] as i64;
+                                ec_mvs[iRefIdx][1] += mv2[1] as i64;
+                                ec_ref_idx_map[iRefIdx] = Some(iRefIdx);
+                                iInterMbCorrectNum[iRefIdx] += 1;
                             }
                         }
-                        MB_TYPE_8x8 | MB_TYPE_8x8_REF0 => {
-                            if let (Some(&sub_types), Some(&ref_row), Some(&mv_row)) = (
-                                sub_mb_types.get(iMbXyIndex),
-                                ref_indices.get(iMbXyIndex),
-                                mvs.get(iMbXyIndex),
-                            ) {
-                                for i in 0..4 {
-                                    let iSubMBType = sub_types[i];
-                                    let iIIdx = ((i >> 1) << 3) + ((i & 1) << 1);
-                                    let iRefIdx = ref_row[iIIdx] as usize;
-                                    if iRefIdx < 16 {
-                                        pCtx.pECRefPic[iRefIdx] =
-                                            pCtx.sRefPic.pRefList[LIST_0][iRefIdx];
-                                        match iSubMBType {
-                                            SUB_MB_TYPE_8x8 => {
-                                                let mv = mv_row[iIIdx];
-                                                pCtx.iECMVs[iRefIdx][0] += mv[0] as i32;
-                                                pCtx.iECMVs[iRefIdx][1] += mv[1] as i32;
-                                                iInterMbCorrectNum[iRefIdx] += 1;
-                                            }
-                                            SUB_MB_TYPE_8x4 => {
-                                                let mv0 = mv_row[iIIdx];
-                                                let mv4 = mv_row[iIIdx + 4];
-                                                pCtx.iECMVs[iRefIdx][0] +=
-                                                    (mv0[0] as i32) + (mv4[0] as i32);
-                                                pCtx.iECMVs[iRefIdx][1] +=
-                                                    (mv0[1] as i32) + (mv4[1] as i32);
-                                                iInterMbCorrectNum[iRefIdx] += 2;
-                                            }
-                                            SUB_MB_TYPE_4x8 => {
-                                                let mv0 = mv_row[iIIdx];
-                                                let mv1 = mv_row[iIIdx + 1];
-                                                pCtx.iECMVs[iRefIdx][0] +=
-                                                    (mv0[0] as i32) + (mv1[0] as i32);
-                                                pCtx.iECMVs[iRefIdx][1] +=
-                                                    (mv0[1] as i32) + (mv1[1] as i32);
-                                                iInterMbCorrectNum[iRefIdx] += 2;
-                                            }
-                                            SUB_MB_TYPE_4x4 => {
-                                                for j in 0..4 {
-                                                    let iJIdx = ((j >> 1) << 2) + (j & 1);
-                                                    let mv = mv_row[iIIdx + iJIdx];
-                                                    pCtx.iECMVs[iRefIdx][0] += mv[0] as i32;
-                                                    pCtx.iECMVs[iRefIdx][1] += mv[1] as i32;
-                                                }
-                                                iInterMbCorrectNum[iRefIdx] += 4;
-                                            }
-                                            _ => {}
+                    }
+                    MB_TYPE_8x8 | MB_TYPE_8x8_REF0 => {
+                        if let (Some(&sub_types), Some(&ref_row), Some(&mv_row)) = (
+                            sub_mb_types.get(iMbXyIndex),
+                            ref_indices.get(iMbXyIndex),
+                            mvs.get(iMbXyIndex),
+                        ) {
+                            for i in 0..4 {
+                                let iSubMBType = sub_types[i];
+                                let iIIdx = ((i >> 1) << 3) + ((i & 1) << 1);
+                                let iRefIdx = ref_row[iIIdx] as usize;
+                                if iRefIdx < 16 {
+                                    ec_ref_idx_map[iRefIdx] = Some(iRefIdx);
+                                    match iSubMBType {
+                                        SUB_MB_TYPE_8x8 => {
+                                            let mv = mv_row[iIIdx];
+                                            ec_mvs[iRefIdx][0] += mv[0] as i64;
+                                            ec_mvs[iRefIdx][1] += mv[1] as i64;
+                                            iInterMbCorrectNum[iRefIdx] += 1;
                                         }
+                                        SUB_MB_TYPE_8x4 => {
+                                            let mv0 = mv_row[iIIdx];
+                                            let mv4 = mv_row[iIIdx + 4];
+                                            ec_mvs[iRefIdx][0] += (mv0[0] as i64) + (mv4[0] as i64);
+                                            ec_mvs[iRefIdx][1] += (mv0[1] as i64) + (mv4[1] as i64);
+                                            iInterMbCorrectNum[iRefIdx] += 2;
+                                        }
+                                        SUB_MB_TYPE_4x8 => {
+                                            let mv0 = mv_row[iIIdx];
+                                            let mv1 = mv_row[iIIdx + 1];
+                                            ec_mvs[iRefIdx][0] += (mv0[0] as i64) + (mv1[0] as i64);
+                                            ec_mvs[iRefIdx][1] += (mv0[1] as i64) + (mv1[1] as i64);
+                                            iInterMbCorrectNum[iRefIdx] += 2;
+                                        }
+                                        SUB_MB_TYPE_4x4 => {
+                                            for j in 0..4 {
+                                                let iJIdx = ((j >> 1) << 2) + (j & 1);
+                                                let mv = mv_row[iIIdx + iJIdx];
+                                                ec_mvs[iRefIdx][0] += mv[0] as i64;
+                                                ec_mvs[iRefIdx][1] += mv[1] as i64;
+                                            }
+                                            iInterMbCorrectNum[iRefIdx] += 4;
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }
                         }
-                        _ => {}
                     }
+                    _ => {}
                 }
             }
         }
@@ -767,163 +690,144 @@ pub extern "C" fn GetAvilInfoFromCorrectMb(
 
     for i in 0..16 {
         if iInterMbCorrectNum[i] > 0 {
-            pCtx.iECMVs[i][0] /= iInterMbCorrectNum[i];
-            pCtx.iECMVs[i][1] /= iInterMbCorrectNum[i];
+            ec_mvs[i][0] /= iInterMbCorrectNum[i];
+            ec_mvs[i][1] /= iInterMbCorrectNum[i];
         }
     }
 }
 
 /// Driver for motion-compensated slice error concealment across all corrupted macroblocks.
-pub fn DoErrorConSliceMVCopy(
-    pCtx: &mut SWelsDecoderContext,
-    pCurDqLayer: Option<&mut DqLayerState>,
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn do_error_con_slice_mv_copy(
+    dq: &DqLayerState,
+    pDec: &mut PicWriter,
+    ec: &EcSnapshot,
+    ec_mv0: [i32; 2],
+    ec_ref0: Option<&(PicReader, i32)>,
+    mb_w: usize,
+    mb_h: usize,
+    mb_eced_num: &mut i32,
 ) {
-    let Some(pCurDqLayer) = pCurDqLayer else {
-        return;
-    };
-    if pCtx.pDec.is_none() {
-        return;
-    }
+    let (iMbWidth, iMbHeight) = bound_ec_mb_dims(mb_w, mb_h, dq, pDec.pic());
+    let mut prev = ec.prev_pic.as_ref();
 
-    let Some((sps_mb_width, sps_mb_height)) = active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps)
-        .map(|sps| (sps.iMbWidth as usize, sps.iMbHeight as usize))
-    else {
-        return;
-    };
-    let ec = EcMvCtx {
-        bCopyInstalled: pCtx.sCopyFunc.bInstalled,
-        ec_ref: pCtx.pECRefPic[0],
-        iECMVs: [pCtx.iECMVs[0][0], pCtx.iECMVs[0][1]],
-        crop: active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps)
-            .filter(|sps| sps.bFrameCroppingFlag)
-            .map(|_| pCtx.sFrameCrop),
-    };
-    let prev = prev_dpb_id(&pCtx.pLastDecPicInfo);
-    let ec_ref = pCtx.pECRefPic[0];
-    let (pDstPic, pRefs) = pic_and_refs_mut(&mut pCtx.pPicBuff, pCtx.pDec);
-    let Some(pDstPic) = pDstPic else {
-        return;
-    };
-    let (iMbWidth, iMbHeight) = bound_ec_mb_dims(sps_mb_width, sps_mb_height, pCurDqLayer, pDstPic);
-    let iEcRefFramePoc = pRefs.classify(ec_ref).poc();
-
-    let mut pSrcPic = pRefs.classify(prev);
-    if let RefSlot::Other(src_pic) = pSrcPic {
-        if !IsEcRefPicCompatible(pDstPic, src_pic, iMbWidth as i32, iMbHeight as i32) {
-            pSrcPic = RefSlot::Empty;
+    if let Some((prev_r, _)) = prev {
+        if pDec.same_pic(prev_r) {
+            return;
+        }
+        if !is_ec_ref_pic_compatible(pDec.pic(), prev_r.pic(), iMbWidth as i32, iMbHeight as i32)
+            || prev_r.wait_complete().is_err()
+        {
+            prev = None;
         }
     }
+    let prev_src =
+        prev.and_then(|(r, poc)| r.finalized_plane_bands().map(|bands| (r, *poc, bands)));
 
-    // No source picture falls through to the grey fill below.
-    let pSrcPic = match pSrcPic {
-        RefSlot::Current => return,
-        RefSlot::Other(pic) => Some(pic),
-        RefSlot::Empty => None,
-    };
     let iPicWidth = (iMbWidth << 4) as i32;
     let iPicHeight = (iMbHeight << 4) as i32;
-    let decoded_flags = pCurDqLayer.grid.mb_correctly_decoded_flag.as_slice();
+    let decoded_flags = dq.grid.mb_correctly_decoded_flag.as_slice();
+    let published_rows = pDec.published_rows();
+    let mut dst_bands = pDec.tail_planes_mut();
 
     for iMbY in 0..iMbHeight {
         for iMbX in 0..iMbWidth {
             let iMbXyIndex = iMbY * iMbWidth + iMbX;
-            if !decoded_flags.get(iMbXyIndex).copied().unwrap_or(false) {
-                pDstPic.iMbEcedNum += 1;
-                match pSrcPic {
-                    Some(pSrcPic) => DoMbECMvCopy(
-                        &ec,
-                        pDstPic,
-                        pSrcPic,
-                        iEcRefFramePoc,
-                        iMbX as i32,
-                        iMbY as i32,
-                        iPicWidth,
-                        iPicHeight,
-                    ),
-                    // Grey fill.
-                    None => {
-                        let (x, y) = ((iMbX as isize) << 4, (iMbY as isize) << 4);
-                        if !pDstPic.plane(0).is_empty() {
-                            let mut cur = pDstPic.plane_mut(0).cursor_mut(x, y);
-                            for dy in 0..16 {
-                                cur.row_mut(dy, 0, 16).fill(128);
-                            }
-                        }
-                        let (x, y) = ((iMbX as isize) << 3, (iMbY as isize) << 3);
-                        for i in 1..3usize {
-                            if !pDstPic.plane(i).is_empty() {
-                                let mut cur = pDstPic.plane_mut(i).cursor_mut(x, y);
-                                for dy in 0..8 {
-                                    cur.row_mut(dy, 0, 8).fill(128);
-                                }
-                            }
+            if decoded_flags.get(iMbXyIndex).copied().unwrap_or(false) {
+                continue;
+            }
+            *mb_eced_num += 1;
+            if iMbY < published_rows {
+                continue;
+            }
+            if let Some((src_reader, src_poc, ref src_bands)) = prev_src {
+                do_mb_ec_mv_copy(
+                    ec,
+                    ec_mv0,
+                    ec_ref0,
+                    src_bands,
+                    src_reader,
+                    src_poc,
+                    &mut dst_bands,
+                    iMbX as i32,
+                    iMbY as i32,
+                    iPicWidth,
+                    iPicHeight,
+                );
+            } else {
+                // Grey fill.
+                let (x, y) = ((iMbX as isize) << 4, (iMbY as isize) << 4);
+                if !dst_bands[0].is_empty() {
+                    let mut cur = dst_bands[0].cursor_mut(x, y);
+                    for dy in 0..16 {
+                        cur.row_mut(dy, 0, 16).fill(128);
+                    }
+                }
+                let (x, y) = ((iMbX as isize) << 3, (iMbY as isize) << 3);
+                for band in dst_bands.iter_mut().skip(1) {
+                    if !band.is_empty() {
+                        let mut cur = band.cursor_mut(x, y);
+                        for dy in 0..8 {
+                            cur.row_mut(dy, 0, 8).fill(128);
                         }
                     }
                 }
             }
         }
     }
+    drop(dst_bands);
+    clear_concealed_mb_types(pDec, decoded_flags, iMbWidth, iMbHeight, published_rows);
 }
 
-/// Fallback DPB reference marking routine.
-pub extern "C" fn WelsMarkAsRef(
-    pCtx: &mut SWelsDecoderContext,
-    pCurDqLayer: Option<&mut DqLayerState>,
-) -> i32 {
-    crate::decoder::manage_dec_ref::WelsMarkAsRef(pCtx, pCurDqLayer, None)
-}
-
-/// Marks an error-concealed frame as a reference picture in the DPB and expands its borders.
-pub extern "C" fn MarkECFrameAsRef(
-    pCtx: &mut SWelsDecoderContext,
-    pCurDqLayer: Option<&mut DqLayerState>,
-) -> i32 {
-    let iRet = WelsMarkAsRef(pCtx, pCurDqLayer);
-    if iRet != ERR_NONE {
-        return iRet;
-    }
-
-    if pCtx.pDec.is_some() {
-        if let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec) {
-            pDec.expand_as_reference();
-        }
-    }
-
-    ERR_NONE
-}
-
-/// Top-level error concealment dispatcher.
-pub extern "C" fn ImplementErrorCon(
-    pCtx: &mut SWelsDecoderContext,
-    mut pCurDqLayer: Option<&mut DqLayerState>,
-) {
-    let ec_mode = pCtx.pParam.eEcActiveIdc;
+/// Top-level worker error concealment dispatcher.
+///
+/// Returns `true` if concealment ran (`dsDataErrorConcealed` set); returns `false`
+/// when `ERROR_CON_DISABLE` sets `dsBitstreamError`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn implement_error_con_worker(
+    dq: &DqLayerState,
+    pDec: &mut PicWriter,
+    ec: &EcSnapshot,
+    ec_mvs: &mut [[i64; 2]; 16],
+    ec_ref_idx_map: &mut [Option<usize>; 16],
+    mb_w: usize,
+    mb_h: usize,
+    mb_eced_num: &mut i32,
+    err_code: &mut i32,
+) -> bool {
+    let ec_mode = ec.ec_mode;
 
     if ec_mode == ERROR_CON_IDC::ERROR_CON_DISABLE {
-        pCtx.iErrorCode |= dsBitstreamError;
-        return;
+        *err_code |= dsBitstreamError;
+        return false;
     } else if ec_mode == ERROR_CON_IDC::ERROR_CON_FRAME_COPY
         || ec_mode == ERROR_CON_IDC::ERROR_CON_FRAME_COPY_CROSS_IDR
     {
-        DoErrorConFrameCopy(pCtx, pCurDqLayer.as_deref_mut());
+        do_error_con_frame_copy(pDec, ec, mb_w, mb_h, mb_eced_num);
     } else if ec_mode == ERROR_CON_IDC::ERROR_CON_SLICE_COPY
         || ec_mode == ERROR_CON_IDC::ERROR_CON_SLICE_COPY_CROSS_IDR
         || ec_mode == ERROR_CON_IDC::ERROR_CON_SLICE_COPY_CROSS_IDR_FREEZE_RES_CHANGE
     {
-        DoErrorConSliceCopy(pCtx, pCurDqLayer.as_deref_mut());
+        do_error_con_slice_copy(dq, pDec, ec, mb_w, mb_h, mb_eced_num);
     } else if ec_mode == ERROR_CON_IDC::ERROR_CON_SLICE_MV_COPY_CROSS_IDR
         || ec_mode == ERROR_CON_IDC::ERROR_CON_SLICE_MV_COPY_CROSS_IDR_FREEZE_RES_CHANGE
     {
-        GetAvilInfoFromCorrectMb(pCtx, pCurDqLayer.as_deref_mut());
-        {
-            DoErrorConSliceMVCopy(pCtx, pCurDqLayer);
-        }
+        get_avail_info_from_correct_mb(dq, pDec, mb_w, mb_h, ec_mvs, ec_ref_idx_map);
+        let ec_ref0 = ec_ref_idx_map[0].and_then(|idx| ec.ec_ref_l0[idx].as_ref());
+        do_error_con_slice_mv_copy(
+            dq,
+            pDec,
+            ec,
+            [ec_mvs[0][0] as i32, ec_mvs[0][1] as i32],
+            ec_ref0,
+            mb_w,
+            mb_h,
+            mb_eced_num,
+        );
     }
 
-    pCtx.iErrorCode |= dsDataErrorConcealed;
-    if let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec) {
-        pDec.bIsComplete = false;
-    }
+    *err_code |= dsDataErrorConcealed;
+    true
 }
 
 // ============================================================================
@@ -933,117 +837,82 @@ pub extern "C" fn ImplementErrorCon(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SDecodingParam;
-    use crate::decoder::decoder_context::SpsRef;
-    use crate::decoder::parameter_sets::SSps;
     use crate::safe::mb_grid::MbDims;
-    use crate::safe::plane::PaddedPlane;
+
+    fn alloc_writer(
+        w_px: i32,
+        h_px: i32,
+        frame_id: u64,
+        _poc: i32,
+        fill: u8,
+    ) -> (std::sync::Arc<ProgressivePic>, PicWriter, PicReader) {
+        let mut pic = ProgressivePic::try_new(w_px, h_px).expect("alloc progressive pic");
+        let (mut pw, pr) = ProgressivePic::open(&mut pic, frame_id, true).expect("open");
+        pw.fill_active_planes(fill);
+        (pic, pw, pr)
+    }
+
+    fn alloc_finalized(w_px: i32, h_px: i32, frame_id: u64, poc: i32, fill: u8) -> PicReader {
+        let (_pic, pw, pr) = alloc_writer(w_px, h_px, frame_id, poc, fill);
+        pw.finish();
+        pr
+    }
+
+    fn read_origin(pr: &PicReader, plane: usize) -> u8 {
+        let planes = pr.finalized_planes().expect("finalized planes");
+        planes[plane][pr.origin(plane)]
+    }
 
     #[test]
     fn test_need_error_con() {
-        let sps = SSps {
-            iMbWidth: 2,
-            iMbHeight: 2,
-            ..Default::default()
-        };
-        let mut dq_layer = { DqLayerState::for_grid(MbDims::new(2, 2)) };
+        let mut dq_layer = DqLayerState::for_grid(MbDims::new(2, 2));
         dq_layer
             .grid
             .mb_correctly_decoded_flag
             .as_mut_slice()
             .fill(true);
-        let mut ctx = SWelsDecoderContext::new_boxed();
 
-        ctx.sSpsPpsCtx.sSpsBuffer[0] = sps;
-        ctx.active_sps = Some(SpsRef {
-            id: 0,
-            subset: false,
-        });
-
-        {
-            assert!(!NeedErrorCon(&mut ctx, Some(&mut dq_layer)));
-            *dq_layer.grid.mb_correctly_decoded_flag.get_mut(2) = false;
-            assert!(NeedErrorCon(&mut ctx, Some(&mut dq_layer)));
-        }
+        assert!(!need_error_con(&dq_layer, 2, 2));
+        *dq_layer.grid.mb_correctly_decoded_flag.get_mut(2) = false;
+        assert!(need_error_con(&dq_layer, 2, 2));
     }
 
-    /// `DoErrorConSliceCopy` returns before writing anything when the previous
+    /// `do_error_con_slice_copy` returns before writing anything when the previous
     /// decoded picture is the destination. A distinct picture with the same POC is
     /// still a valid concealment source.
     #[test]
     fn p3_slice_copy_self_copy_guard_is_by_identity() {
         const W: usize = 2;
         const H: usize = 2;
-        const STRIDE: usize = W * 16;
-        // The copy kernels advance the row pointer past the last row, so every
-        // plane carries one spare row.
-        const PLANE: usize = STRIDE * (H * 16 + 1);
 
-        // Unpadded and `STRIDE`-wide: the chroma stride is derived as luma / 2,
-        // never read from `linesize(1)`.
-        let planes = |fill: u8| {
-            [
-                PaddedPlane::from_parts(vec![fill; PLANE], STRIDE, 0, W * 16, H * 16),
-                PaddedPlane::from_parts(vec![fill; PLANE], STRIDE / 2, 0, W * 8, H * 8),
-                PaddedPlane::from_parts(vec![fill; PLANE], STRIDE / 2, 0, W * 8, H * 8),
-            ]
-        };
+        let run = |same_object: bool| -> (u8, i32) {
+            let (_dst_arc, mut dst_w, dst_r) =
+                alloc_writer((W * 16) as i32, (H * 16) as i32, 1, 7, 0xAA);
+            let src_r = alloc_finalized((W * 16) as i32, (H * 16) as i32, 2, 7, 0x11);
+            let dq_layer = DqLayerState::for_grid(MbDims::new(W, H));
 
-        let run = |same_object: bool| -> u8 {
-            // `dst` carries a marker; a real copy overwrites it with `src`'s.
-            let mut dst = SPicture::with_planes(planes(0xAA), MbDims::none());
-            dst.iWidthInPixel = (W * 16) as i32;
-            dst.iHeightInPixel = (H * 16) as i32;
-            dst.iFramePoc = 7;
-
-            let mut src = SPicture::with_planes(planes(0x11), MbDims::none());
-            src.iFramePoc = 7; // duplicate POC on purpose
-
-            let sps = SSps {
-                iMbWidth: W as u32,
-                iMbHeight: H as u32,
-                ..Default::default()
+            let ec = EcSnapshot {
+                ec_mode: ERROR_CON_IDC::ERROR_CON_SLICE_COPY_CROSS_IDR,
+                prev_pic: Some((if same_object { dst_r.clone() } else { src_r }, 7)),
+                cur_frame_poc: 7,
+                cur_idr_flag: false,
+                copy_installed: true,
+                ..EcSnapshot::default()
             };
-            // every MB lost, so EC has work to do.
-            let mut dq_layer = { DqLayerState::for_grid(MbDims::new(W, H)) };
-            let mut last = crate::decoder::decoder_context::SWelsLastDecPicInfo::default();
-            let mut ctx = SWelsDecoderContext::new_boxed();
-
-            {
-                // Slot 0 is the destination, slot 1 the source; each is stamped
-                // with its own `PicId`.
-                let pool = crate::decoder::pic_queue::PicPool::over(vec![
-                    Some(Box::new(dst)),
-                    Some(Box::new(src)),
-                ]);
-                let dst_id = pool.id(0);
-                let src_id = pool.id(1);
-                last.pPreviousDecodedPictureInDpb = Some(if same_object { dst_id } else { src_id });
-                ctx.sSpsPpsCtx.sSpsBuffer[0] = sps;
-                ctx.active_sps = Some(SpsRef {
-                    id: 0,
-                    subset: false,
-                });
-                ctx.pPicBuff = Some(pool);
-                ctx.pDec = Some(dst_id);
-                ctx.pLastDecPicInfo = last;
-                // `new_boxed()` leaves the copy table zeroed, which would make both
-                // arms write nothing and the test vacuous.
-                ctx.sCopyFunc = SCopyFunc::default();
-                DoErrorConSliceCopy(&mut ctx, Some(&mut dq_layer));
-                // Read the marker back out of the pool slot.
-                let pool = ctx.pPicBuff.as_deref().expect("the fixture's pool");
-                pool.slot(dst_id)
-                    .expect("the fixture's slot")
-                    .plane(0)
-                    .at(0, 0)
-            }
+            let mut mb_eced = 0;
+            do_error_con_slice_copy(&dq_layer, &mut dst_w, &ec, W, H, &mut mb_eced);
+            dst_w.finish();
+            (read_origin(&dst_r, 0), mb_eced)
         };
 
-        assert_eq!(run(true), 0xAA, "src == dst must return before any write");
+        assert_eq!(
+            run(true),
+            (0xAA, 0),
+            "src == dst must return before any write"
+        );
         assert_eq!(
             run(false),
-            0x11,
+            (0x11, 4),
             "a distinct picture with the same POC is a valid concealment source"
         );
     }
@@ -1054,90 +923,71 @@ mod tests {
     fn p3_mb_ec_mv_copy_self_reference_guard_is_by_identity() {
         const W: usize = 2;
         const H: usize = 2;
-        const STRIDE: usize = W * 16;
-        const PLANE: usize = STRIDE * H * 16;
 
-        let planes = |fill: u8| {
-            [
-                PaddedPlane::from_parts(vec![fill; PLANE], STRIDE, 0, W * 16, H * 16),
-                PaddedPlane::from_parts(vec![fill; PLANE], STRIDE / 2, 0, W * 8, H * 8),
-                PaddedPlane::from_parts(vec![fill; PLANE], STRIDE / 2, 0, W * 8, H * 8),
-            ]
+        let run = |same_object: bool| -> (u8, i32) {
+            let (_dst_arc, mut dst_w, dst_r) =
+                alloc_writer((W * 16) as i32, (H * 16) as i32, 1, 7, 0xAA);
+            let src_r = alloc_finalized((W * 16) as i32, (H * 16) as i32, 2, 7, 0x11);
+            let dq_layer = DqLayerState::for_grid(MbDims::new(W, H));
+
+            let ec = EcSnapshot {
+                ec_mode: ERROR_CON_IDC::ERROR_CON_SLICE_MV_COPY_CROSS_IDR,
+                prev_pic: Some((if same_object { dst_r.clone() } else { src_r }, 7)),
+                cur_frame_poc: 7,
+                cur_idr_flag: false,
+                copy_installed: true,
+                ..EcSnapshot::default()
+            };
+            let mut mb_eced = 0;
+            do_error_con_slice_mv_copy(
+                &dq_layer,
+                &mut dst_w,
+                &ec,
+                [0, 0],
+                None,
+                W,
+                H,
+                &mut mb_eced,
+            );
+            dst_w.finish();
+            (read_origin(&dst_r, 0), mb_eced)
         };
 
-        let run = |same_object: bool| -> u8 {
-            let mut dst = SPicture::with_planes(planes(0xAA), MbDims::none());
-            dst.iWidthInPixel = (W * 16) as i32;
-            dst.iHeightInPixel = (H * 16) as i32;
-            dst.iFramePoc = 7;
-            let mut src = SPicture::with_planes(planes(0x11), MbDims::none());
-            src.iFramePoc = 7; // duplicate POC on purpose
-
-            let sps = SSps {
-                iMbWidth: W as u32,
-                iMbHeight: H as u32,
-                ..Default::default()
-            };
-            let mut dq_layer = { DqLayerState::for_grid(MbDims::new(W, H)) };
-            let mut last = crate::decoder::decoder_context::SWelsLastDecPicInfo::default();
-            let mut ctx = SWelsDecoderContext::new_boxed();
-
-            let dst_id = {
-                let pool = crate::decoder::pic_queue::PicPool::over(vec![
-                    Some(Box::new(dst)),
-                    Some(Box::new(src)),
-                ]);
-                let dst_id = pool.id(0);
-                let src_id = pool.id(1);
-                last.pPreviousDecodedPictureInDpb = Some(if same_object { dst_id } else { src_id });
-                ctx.sSpsPpsCtx.sSpsBuffer[0] = sps;
-                ctx.active_sps = Some(SpsRef {
-                    id: 0,
-                    subset: false,
-                });
-                // `bInstalled` starts `false`; without this the copy arm below
-                // would pass for the wrong reason.
-                ctx.sCopyFunc.bInstalled = true;
-                ctx.pPicBuff = Some(pool);
-                ctx.pDec = Some(dst_id);
-                ctx.pLastDecPicInfo = last;
-                dst_id
-            };
-
-            DoErrorConSliceMVCopy(&mut ctx, Some(&mut dq_layer));
-            let out = ctx
-                .pPicBuff
-                .as_deref()
-                .expect("the fixture's pool")
-                .slot(dst_id)
-                .expect("the fixture's slot")
-                .plane(0)
-                .at(0, 0);
-            ctx.pLastDecPicInfo = Default::default();
-            out
-        };
-
-        assert_eq!(run(true), 0xAA, "src == dst must return before any write");
+        assert_eq!(
+            run(true),
+            (0xAA, 0),
+            "src == dst must return before any write"
+        );
         assert_eq!(
             run(false),
-            0x11,
+            (0x11, 4),
             "a distinct picture with the same POC is a valid concealment source"
         );
     }
 
     #[test]
     fn test_implement_error_con_disable() {
-        let param = SDecodingParam {
-            eEcActiveIdc: ERROR_CON_IDC::ERROR_CON_DISABLE,
-            ..Default::default()
-        };
-        let mut ctx = SWelsDecoderContext::new_boxed();
-        ctx.pParam = param;
+        let (_dst_arc, mut dst_w, _dst_r) = alloc_writer(32, 32, 1, 0, 0);
+        let dq_layer = DqLayerState::for_grid(MbDims::new(2, 2));
+        let ec = EcSnapshot::default();
+        let mut ec_mvs = [[0i64; 2]; 16];
+        let mut ec_ref_idx_map = [None; 16];
+        let mut mb_eced = 0;
+        let mut err_code = 0;
 
-        {
-            ImplementErrorCon(&mut ctx, None);
-            assert_eq!(ctx.iErrorCode & dsBitstreamError, dsBitstreamError);
-        }
+        assert!(!implement_error_con_worker(
+            &dq_layer,
+            &mut dst_w,
+            &ec,
+            &mut ec_mvs,
+            &mut ec_ref_idx_map,
+            2,
+            2,
+            &mut mb_eced,
+            &mut err_code,
+        ));
+        assert_eq!(err_code & dsBitstreamError, dsBitstreamError);
+        dst_w.finish();
     }
 
     #[test]
@@ -1145,58 +995,24 @@ mod tests {
         // C++ test: ErrorConTest.DoErrorConFrameCopyResolutionMismatchFallsBackToFill
         const W: usize = 2;
         const H: usize = 2;
-        const STRIDE: usize = W * 16;
-        const PLANE: usize = STRIDE * (H * 16 + 1);
 
-        let planes = |fill: u8| {
-            [
-                PaddedPlane::from_parts(vec![fill; PLANE], STRIDE, 0, W * 16, H * 16),
-                PaddedPlane::from_parts(vec![fill; PLANE], STRIDE / 2, 0, W * 8, H * 8),
-                PaddedPlane::from_parts(vec![fill; PLANE], STRIDE / 2, 0, W * 8, H * 8),
-            ]
-        };
-
-        let mut dst = SPicture::with_planes(planes(7), MbDims::none());
-        dst.iWidthInPixel = (W * 16) as i32;
-        dst.iHeightInPixel = (H * 16) as i32;
-
-        let mut src = SPicture::with_planes(planes(0x11), MbDims::none());
+        let (_dst_arc, mut dst_w, dst_r) = alloc_writer((W * 16) as i32, (H * 16) as i32, 1, 0, 7);
         // Mismatch width:
-        src.iWidthInPixel = (W * 16 - 16) as i32;
-        src.iHeightInPixel = (H * 16) as i32;
-
-        let sps = SSps {
-            iMbWidth: W as u32,
-            iMbHeight: H as u32,
-            ..Default::default()
+        let src_r = alloc_finalized((W * 16 - 16) as i32, (H * 16) as i32, 2, 0, 0x11);
+        let ec = EcSnapshot {
+            ec_mode: ERROR_CON_IDC::ERROR_CON_FRAME_COPY_CROSS_IDR,
+            prev_pic: Some((src_r, 0)),
+            copy_installed: true,
+            ..EcSnapshot::default()
         };
-        let mut last = crate::decoder::decoder_context::SWelsLastDecPicInfo::default();
-        let mut ctx = SWelsDecoderContext::new_boxed();
-        ctx.pParam.eEcActiveIdc = ERROR_CON_IDC::ERROR_CON_FRAME_COPY_CROSS_IDR;
 
-        let pool = crate::decoder::pic_queue::PicPool::over(vec![
-            Some(Box::new(dst)),
-            Some(Box::new(src)),
-        ]);
-        let dst_id = pool.id(0);
-        let src_id = pool.id(1);
-        last.pPreviousDecodedPictureInDpb = Some(src_id);
-        ctx.sSpsPpsCtx.sSpsBuffer[0] = sps;
-        ctx.active_sps = Some(SpsRef {
-            id: 0,
-            subset: false,
-        });
-        ctx.pPicBuff = Some(pool);
-        ctx.pDec = Some(dst_id);
-        ctx.pLastDecPicInfo = last;
+        let mut mb_eced = 0;
+        do_error_con_frame_copy(&mut dst_w, &ec, W, H, &mut mb_eced);
+        dst_w.finish();
 
-        DoErrorConFrameCopy(&mut ctx, None);
-
-        let pool = ctx.pPicBuff.as_deref().unwrap();
-        let dst_pic = pool.slot(dst_id).unwrap();
-        assert_eq!(dst_pic.plane(0).at(0, 0), 128);
-        assert_eq!(dst_pic.plane(1).at(0, 0), 128);
-        assert_eq!(dst_pic.plane(2).at(0, 0), 128);
+        assert_eq!(read_origin(&dst_r, 0), 128);
+        assert_eq!(read_origin(&dst_r, 1), 128);
+        assert_eq!(read_origin(&dst_r, 2), 128);
     }
 
     #[test]
@@ -1204,232 +1020,116 @@ mod tests {
         // C++ test: ErrorConTest.DoErrorConSliceCopyResolutionMismatchFallsBackToFill
         const W: usize = 2;
         const H: usize = 2;
-        const STRIDE: usize = W * 16;
-        const PLANE: usize = STRIDE * (H * 16 + 1);
 
-        let planes = |fill: u8| {
-            [
-                PaddedPlane::from_parts(vec![fill; PLANE], STRIDE, 0, W * 16, H * 16),
-                PaddedPlane::from_parts(vec![fill; PLANE], STRIDE / 2, 0, W * 8, H * 8),
-                PaddedPlane::from_parts(vec![fill; PLANE], STRIDE / 2, 0, W * 8, H * 8),
-            ]
-        };
-
-        let mut dst = SPicture::with_planes(planes(7), MbDims::none());
-        dst.iWidthInPixel = (W * 16) as i32;
-        dst.iHeightInPixel = (H * 16) as i32;
-
-        let mut src = SPicture::with_planes(planes(0x11), MbDims::none());
+        let (_dst_arc, mut dst_w, dst_r) = alloc_writer((W * 16) as i32, (H * 16) as i32, 1, 0, 7);
         // Mismatch height:
-        src.iWidthInPixel = (W * 16) as i32;
-        src.iHeightInPixel = (H * 16 - 16) as i32;
-
-        let sps = SSps {
-            iMbWidth: W as u32,
-            iMbHeight: H as u32,
-            ..Default::default()
-        };
+        let src_r = alloc_finalized((W * 16) as i32, (H * 16 - 16) as i32, 2, 0, 0x11);
         let mut dq_layer = DqLayerState::for_grid(MbDims::new(W, H));
         dq_layer
             .grid
             .mb_correctly_decoded_flag
             .as_mut_slice()
             .fill(false);
-        let mut last = crate::decoder::decoder_context::SWelsLastDecPicInfo::default();
-        let mut ctx = SWelsDecoderContext::new_boxed();
-        ctx.pParam.eEcActiveIdc = ERROR_CON_IDC::ERROR_CON_SLICE_COPY_CROSS_IDR;
-        ctx.sCopyFunc = SCopyFunc::default();
 
-        let pool = crate::decoder::pic_queue::PicPool::over(vec![
-            Some(Box::new(dst)),
-            Some(Box::new(src)),
-        ]);
-        let dst_id = pool.id(0);
-        let src_id = pool.id(1);
-        last.pPreviousDecodedPictureInDpb = Some(src_id);
-        ctx.sSpsPpsCtx.sSpsBuffer[0] = sps;
-        ctx.active_sps = Some(SpsRef {
-            id: 0,
-            subset: false,
-        });
-        ctx.pPicBuff = Some(pool);
-        ctx.pDec = Some(dst_id);
-        ctx.pLastDecPicInfo = last;
+        let ec = EcSnapshot {
+            ec_mode: ERROR_CON_IDC::ERROR_CON_SLICE_COPY_CROSS_IDR,
+            prev_pic: Some((src_r, 0)),
+            copy_installed: true,
+            ..EcSnapshot::default()
+        };
+        let mut mb_eced = 0;
+        do_error_con_slice_copy(&dq_layer, &mut dst_w, &ec, W, H, &mut mb_eced);
+        dst_w.finish();
 
-        DoErrorConSliceCopy(&mut ctx, Some(&mut dq_layer));
-
-        let pool = ctx.pPicBuff.as_deref().unwrap();
-        let dst_pic = pool.slot(dst_id).unwrap();
-        assert_eq!(dst_pic.plane(0).at(0, 0), 128);
-        assert_eq!(dst_pic.plane(1).at(0, 0), 128);
-        assert_eq!(dst_pic.plane(2).at(0, 0), 128);
+        assert_eq!(read_origin(&dst_r, 0), 128);
+        assert_eq!(read_origin(&dst_r, 1), 128);
+        assert_eq!(read_origin(&dst_r, 2), 128);
     }
 
     #[test]
     fn test_do_error_con_slice_mv_copy_resolution_mismatch_falls_back_to_fill() {
         const W: usize = 2;
         const H: usize = 2;
-        const STRIDE: usize = W * 16;
-        const PLANE: usize = STRIDE * (H * 16 + 1);
 
-        let planes = |fill: u8, w: usize, h: usize| {
-            [
-                PaddedPlane::from_parts(
-                    vec![fill; w * 16 * (h * 16 + 1)],
-                    w * 16,
-                    0,
-                    w * 16,
-                    h * 16,
-                ),
-                PaddedPlane::from_parts(vec![fill; w * 8 * (h * 8 + 1)], w * 8, 0, w * 8, h * 8),
-                PaddedPlane::from_parts(vec![fill; w * 8 * (h * 8 + 1)], w * 8, 0, w * 8, h * 8),
-            ]
-        };
-
-        let mut dst = SPicture::with_planes(planes(7, W, H), MbDims::none());
-        dst.iWidthInPixel = (W * 16) as i32;
-        dst.iHeightInPixel = (H * 16) as i32;
-
+        let (_dst_arc, mut dst_w, dst_r) = alloc_writer((W * 16) as i32, (H * 16) as i32, 1, 0, 7);
         // Smaller source picture (1x1 MB) that would panic if sliced at (1, 1) MB without compatibility check:
-        let mut src = SPicture::with_planes(planes(0x11, 1, 1), MbDims::none());
-        src.iWidthInPixel = 16;
-        src.iHeightInPixel = 16;
+        let src_r = alloc_finalized(16, 16, 2, 0, 0x11);
 
-        let sps = SSps {
-            iMbWidth: W as u32,
-            iMbHeight: H as u32,
-            ..Default::default()
-        };
         let mut dq_layer = DqLayerState::for_grid(MbDims::new(W, H));
         dq_layer
             .grid
             .mb_correctly_decoded_flag
             .as_mut_slice()
             .fill(false);
-        let mut last = crate::decoder::decoder_context::SWelsLastDecPicInfo::default();
-        let mut ctx = SWelsDecoderContext::new_boxed();
-        ctx.pParam.eEcActiveIdc = ERROR_CON_IDC::ERROR_CON_SLICE_MV_COPY_CROSS_IDR;
-        ctx.sCopyFunc = SCopyFunc::default();
 
-        let pool = crate::decoder::pic_queue::PicPool::over(vec![
-            Some(Box::new(dst)),
-            Some(Box::new(src)),
-        ]);
-        let dst_id = pool.id(0);
-        let src_id = pool.id(1);
-        last.pPreviousDecodedPictureInDpb = Some(src_id);
-        ctx.sSpsPpsCtx.sSpsBuffer[0] = sps;
-        ctx.active_sps = Some(SpsRef {
-            id: 0,
-            subset: false,
-        });
-        ctx.pPicBuff = Some(pool);
-        ctx.pDec = Some(dst_id);
-        ctx.pLastDecPicInfo = last;
+        let ec = EcSnapshot {
+            ec_mode: ERROR_CON_IDC::ERROR_CON_SLICE_MV_COPY_CROSS_IDR,
+            prev_pic: Some((src_r, 0)),
+            copy_installed: true,
+            ..EcSnapshot::default()
+        };
+        let mut mb_eced = 0;
+        do_error_con_slice_mv_copy(&dq_layer, &mut dst_w, &ec, [0, 0], None, W, H, &mut mb_eced);
+        dst_w.finish();
 
-        DoErrorConSliceMVCopy(&mut ctx, Some(&mut dq_layer));
-
-        let pool = ctx.pPicBuff.as_deref().unwrap();
-        let dst_pic = pool.slot(dst_id).unwrap();
-        assert_eq!(dst_pic.plane(0).at(0, 0), 128);
-        assert_eq!(dst_pic.plane(1).at(0, 0), 128);
-        assert_eq!(dst_pic.plane(2).at(0, 0), 128);
-        let _ = PLANE;
+        assert_eq!(read_origin(&dst_r, 0), 128);
+        assert_eq!(read_origin(&dst_r, 1), 128);
+        assert_eq!(read_origin(&dst_r, 2), 128);
     }
 
     #[test]
     fn test_do_mb_ec_mv_copy_large_poc_delta_no_overflow() {
         const W: usize = 2;
         const H: usize = 2;
-        const STRIDE: usize = W * 16;
-        const PLANE: usize = STRIDE * (H * 16 + 1);
 
-        let planes = |fill: u8| {
-            [
-                PaddedPlane::from_parts(vec![fill; PLANE], STRIDE, 0, W * 16, H * 16),
-                PaddedPlane::from_parts(vec![fill; PLANE], STRIDE / 2, 0, W * 8, H * 8),
-                PaddedPlane::from_parts(vec![fill; PLANE], STRIDE / 2, 0, W * 8, H * 8),
-            ]
-        };
+        let (_dst_arc, mut dst_w, dst_r) =
+            alloc_writer((W * 16) as i32, (H * 16) as i32, 1, i32::MIN + 10, 0xAA);
+        let src_r = alloc_finalized((W * 16) as i32, (H * 16) as i32, 2, i32::MAX - 10, 0x33);
+        let ec_ref_r = alloc_finalized((W * 16) as i32, (H * 16) as i32, 3, i32::MIN + 9, 0x55);
 
-        let mut dst = SPicture::with_planes(planes(0xAA), MbDims::none());
-        dst.iWidthInPixel = (W * 16) as i32;
-        dst.iHeightInPixel = (H * 16) as i32;
-        dst.iFramePoc = i32::MIN + 10;
-
-        let mut src = SPicture::with_planes(planes(0x33), MbDims::none());
-        src.iWidthInPixel = (W * 16) as i32;
-        src.iHeightInPixel = (H * 16) as i32;
-        src.iFramePoc = i32::MAX - 10;
-
-        let mut ec_ref_pic = SPicture::with_planes(planes(0x55), MbDims::none());
-        ec_ref_pic.iWidthInPixel = (W * 16) as i32;
-        ec_ref_pic.iHeightInPixel = (H * 16) as i32;
-        ec_ref_pic.iFramePoc = i32::MIN + 9; // iScale0 == -1
-
-        let pool = crate::decoder::pic_queue::PicPool::over(vec![
-            Some(Box::new(dst)),
-            Some(Box::new(src)),
-            Some(Box::new(ec_ref_pic)),
-        ]);
-        let dst_id = pool.id(0);
-        let src_id = pool.id(1);
-        let ec_ref_id = pool.id(2);
-
-        let sps = SSps {
-            iMbWidth: W as u32,
-            iMbHeight: H as u32,
-            ..Default::default()
-        };
         let mut dq_layer = DqLayerState::for_grid(MbDims::new(W, H));
         dq_layer
             .grid
             .mb_correctly_decoded_flag
             .as_mut_slice()
             .fill(false);
-        let mut last = crate::decoder::decoder_context::SWelsLastDecPicInfo::default();
-        last.pPreviousDecodedPictureInDpb = Some(src_id);
 
-        let mut ctx = SWelsDecoderContext::new_boxed();
-        ctx.sSpsPpsCtx.sSpsBuffer[0] = sps;
-        ctx.active_sps = Some(SpsRef {
-            id: 0,
-            subset: false,
-        });
-        ctx.sCopyFunc = SCopyFunc::default();
-        ctx.pECRefPic[0] = Some(ec_ref_id);
-        ctx.iECMVs[0] = [16384, -16384];
-        ctx.pPicBuff = Some(pool);
-        ctx.pDec = Some(dst_id);
-        ctx.pLastDecPicInfo = last;
+        let mut ec = EcSnapshot {
+            ec_mode: ERROR_CON_IDC::ERROR_CON_SLICE_MV_COPY_CROSS_IDR,
+            prev_pic: Some((src_r, i32::MAX - 10)),
+            cur_frame_poc: i32::MIN + 10,
+            cur_idr_flag: false,
+            copy_installed: true,
+            ..EcSnapshot::default()
+        };
+        ec.ec_ref_l0[0] = Some((ec_ref_r, i32::MIN + 9));
+        let ec_ref0 = ec.ec_ref_l0[0].as_ref();
 
-        DoErrorConSliceMVCopy(&mut ctx, Some(&mut dq_layer));
+        let mut mb_eced = 0;
+        do_error_con_slice_mv_copy(
+            &dq_layer,
+            &mut dst_w,
+            &ec,
+            [16384, -16384],
+            ec_ref0,
+            W,
+            H,
+            &mut mb_eced,
+        );
+        dst_w.finish();
 
-        let pool = ctx.pPicBuff.as_deref().unwrap();
-        let dst_pic = pool.slot(dst_id).unwrap();
-        assert_eq!(dst_pic.plane(0).at(0, 0), 0x33);
+        assert_eq!(read_origin(&dst_r, 0), 0x33);
     }
 
     #[test]
     fn test_need_error_con_and_implement_ec_with_expanded_active_sps_dims() {
         const LAYER_W: usize = 2;
         const LAYER_H: usize = 2;
-        const SPS_W: u32 = 4;
-        const SPS_H: u32 = 4;
-        const STRIDE: usize = LAYER_W * 16;
-        const PLANE: usize = STRIDE * (LAYER_H * 16 + 1);
+        const SPS_W: usize = 4;
+        const SPS_H: usize = 4;
 
-        let planes = |fill: u8| {
-            [
-                PaddedPlane::from_parts(vec![fill; PLANE], STRIDE, 0, LAYER_W * 16, LAYER_H * 16),
-                PaddedPlane::from_parts(vec![fill; PLANE], STRIDE / 2, 0, LAYER_W * 8, LAYER_H * 8),
-                PaddedPlane::from_parts(vec![fill; PLANE], STRIDE / 2, 0, LAYER_W * 8, LAYER_H * 8),
-            ]
-        };
-
-        let mut dst = SPicture::with_planes(planes(0x22), MbDims::new(LAYER_W, LAYER_H));
-        dst.iWidthInPixel = (LAYER_W * 16) as i32;
-        dst.iHeightInPixel = (LAYER_H * 16) as i32;
+        let (_dst_arc, mut dst_w, _dst_r) =
+            alloc_writer((LAYER_W * 16) as i32, (LAYER_H * 16) as i32, 1, 0, 0x22);
 
         let mut dq_layer = DqLayerState::for_grid(MbDims::new(LAYER_W, LAYER_H));
         dq_layer.iMbWidth = LAYER_W as i32;
@@ -1442,33 +1142,97 @@ mod tests {
             .as_mut_slice()
             .fill(true);
 
-        let mut ctx = SWelsDecoderContext::new_boxed();
-        ctx.sSpsPpsCtx.sSpsBuffer[0] = SSps {
-            iMbWidth: SPS_W,
-            iMbHeight: SPS_H,
-            ..Default::default()
-        };
-        ctx.active_sps = Some(SpsRef {
-            id: 0,
-            subset: false,
-        });
-        let pool = crate::decoder::pic_queue::PicPool::over(vec![Some(Box::new(dst))]);
-        let dst_id = pool.id(0);
-        ctx.pPicBuff = Some(pool);
-        ctx.pDec = Some(dst_id);
-
-        assert!(NeedErrorCon(&mut ctx, Some(&mut dq_layer)));
+        assert!(need_error_con(&dq_layer, SPS_W, SPS_H));
 
         // Also verify all EC routines clamp to the allocated layer/picture bounds without panicking.
         dq_layer.grid.mb_correctly_decoded_flag.as_mut_slice()[3] = false;
+        let mut ec_mvs = [[0i64; 2]; 16];
+        let mut ec_ref_idx_map = [None; 16];
         for mode in [
             ERROR_CON_IDC::ERROR_CON_FRAME_COPY,
             ERROR_CON_IDC::ERROR_CON_SLICE_COPY,
             ERROR_CON_IDC::ERROR_CON_SLICE_MV_COPY_CROSS_IDR,
         ] {
-            ctx.pParam.eEcActiveIdc = mode;
-            InitErrorCon(&mut ctx);
-            ImplementErrorCon(&mut ctx, Some(&mut dq_layer));
+            let ec = EcSnapshot {
+                ec_mode: mode,
+                copy_installed: true,
+                ..EcSnapshot::default()
+            };
+            let mut mb_eced = 0;
+            let mut err_code = 0;
+            assert!(implement_error_con_worker(
+                &dq_layer,
+                &mut dst_w,
+                &ec,
+                &mut ec_mvs,
+                &mut ec_ref_idx_map,
+                SPS_W,
+                SPS_H,
+                &mut mb_eced,
+                &mut err_code,
+            ));
+        }
+        dst_w.finish();
+    }
+
+    #[test]
+    fn ec_clears_stale_recycled_slot_inter_mb_type_on_concealed_mbs() {
+        const W: usize = 2;
+        const H: usize = 2;
+        let mut pic = ProgressivePic::try_new((W * 16) as i32, (H * 16) as i32).expect("alloc");
+
+        // Pre-populate slot with inter MB types in round 1, then recycle slot for round 2.
+        {
+            let (mut pw, pr) = ProgressivePic::open(&mut pic, 1, true).expect("open 1");
+            for idx in 0..(W * H) {
+                *pw.mb_type_mut(idx) = MB_TYPE_16x16;
+            }
+            pw.finish();
+            drop(pr);
+        }
+
+        for mode in [
+            ERROR_CON_IDC::ERROR_CON_FRAME_COPY,
+            ERROR_CON_IDC::ERROR_CON_SLICE_COPY,
+            ERROR_CON_IDC::ERROR_CON_SLICE_MV_COPY_CROSS_IDR,
+        ] {
+            let (mut pw, pr) = ProgressivePic::open(&mut pic, 2, true).expect("open 2");
+            let mut dq = DqLayerState::for_grid(MbDims::new(W, H));
+            dq.iMbWidth = W as i32;
+            dq.iMbHeight = H as i32;
+            dq.grid.mb_correctly_decoded_flag.as_mut_slice()[0] = true;
+            *pw.mb_type_mut(0) = MB_TYPE_16x16;
+
+            let ec = EcSnapshot {
+                ec_mode: mode,
+                copy_installed: true,
+                ..EcSnapshot::default()
+            };
+            let mut ec_mvs = [[0i64; 2]; 16];
+            let mut ec_ref_idx_map = [None; 16];
+            let mut mb_eced = 0;
+            let mut err_code = 0;
+            assert!(implement_error_con_worker(
+                &dq,
+                &mut pw,
+                &ec,
+                &mut ec_mvs,
+                &mut ec_ref_idx_map,
+                W,
+                H,
+                &mut mb_eced,
+                &mut err_code,
+            ));
+            pw.finish();
+            let meta = pr.finalized_mb_meta().expect("meta");
+            if mode == ERROR_CON_IDC::ERROR_CON_FRAME_COPY {
+                assert!(meta.mb_type.iter().all(|&t| t == MB_TYPE_INTRA16x16));
+            } else {
+                assert_eq!(meta.mb_type[0], MB_TYPE_16x16);
+                assert_eq!(meta.mb_type[1], MB_TYPE_INTRA16x16);
+                assert_eq!(meta.mb_type[2], MB_TYPE_INTRA16x16);
+                assert_eq!(meta.mb_type[3], MB_TYPE_INTRA16x16);
+            }
         }
     }
 }

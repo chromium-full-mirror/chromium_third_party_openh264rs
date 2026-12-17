@@ -38,6 +38,8 @@ use std::ffi::c_void;
 // Constants
 pub const MIN_ACCESS_UNIT_CAPACITY: usize = 262144;
 pub const MAX_ACCESS_UNIT_CAPACITY: usize = 4194304;
+/// Hard ceiling on single-AU raw RBSP buffer growth shared across ST and MT (10 MiB).
+pub const MAX_AU_RAW_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_BUFFERED_NUM: usize = 8;
 pub use crate::decoder::nalu::MAX_NAL_UNIT_NUM_IN_AU;
 pub const MAX_NAL_UNITS_IN_LAYER: usize = 128;
@@ -63,11 +65,6 @@ pub const SLICE_HEADER_CABAC_INIT_IDC_MAX: u32 = 2;
 pub const LIST_0: usize = 0;
 pub const LIST_1: usize = 1;
 pub const LIST_A: usize = 2;
-
-// Macroblock Types -- `wels_common_defs.h:276-283`.
-pub use crate::decoder::decode_slice::{
-    MB_TYPE_8x8, MB_TYPE_8x8_REF0, MB_TYPE_8x16, MB_TYPE_16x8, MB_TYPE_16x16, MB_TYPE_SKIP,
-};
 
 // Error Codes & Decoding Status Flags
 pub use crate::decoder::error_code::ERR_NONE;
@@ -97,7 +94,7 @@ pub use crate::common::wels_trace::{
 
 pub const videoFormatI420: i32 = 23;
 
-pub use crate::common::macros::{WELS_ABS, WELS_MIN};
+pub use crate::common::macros::{WELS_ABS, WELS_CLIP3, WELS_MIN};
 
 #[inline]
 pub fn IS_VCL_NAL(t: EWelsNalUnitType, _unused: i32) -> bool {
@@ -119,12 +116,11 @@ pub use crate::decoder::nalu::EWelsNalUnitType::*;
 
 // Data Structures
 
-use crate::decoder::decoder_context::{
-    IMinInt32, PICT_INFO_LIST_SIZE, SPictInfo, SPictReoderingStatus, ec_active_idc, slice_split,
-};
+use crate::decoder::decoder_context::{IMinInt32, ec_active_idc};
 
 pub use crate::decoder::decoder_context::ParseOnlyBsBuffers;
 
+use crate::decoder::parameter_sets::SPosOffset;
 pub use crate::decoder::parameter_sets::{SPps, SSps};
 
 pub use crate::decoder::slice::SPredWeightTable;
@@ -140,32 +136,22 @@ use crate::safe::bits::BsCursor;
 pub use crate::safe::mb_grid::{MbDims, MbGrid};
 
 use crate::decoder::decoder_context::{
-    SpsRef, active_pps, active_sps, au_has_nals, cur_and_refs, cur_au, dec_pic, parser_bs,
-    pic_pool_mut, pps_of, ref_id, ref_pic, sps_of, sps_ref_of, subset_sps_of,
+    SRefPic, SpsRef, active_pps, active_sps, au_has_nals, cur_au, parser_bs, pps_of, sps_of,
+    sps_ref_of, subset_sps_of,
+};
+use crate::decoder::frame_job::{
+    EcSnapshot, FrameQpStats, FrameRefTagMap, FrontendCheckpoint, InlinePartialPic, SliceJob,
+    SliceRefBindings, WorkerState, compute_frame_qp_stats,
 };
 pub use crate::decoder::nalu::SAccessUnit;
+use crate::decoder::pic_queue::{DpbEntry, ProgressivePicPool};
+use crate::decoder::reorder_queue::{FrameDpbSnapshot, stamp_dst_planes_reader};
 
 #[repr(C)]
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, Default)]
 pub struct SLayerInfo {
     pub sNalHeaderExt: SNalUnitHeaderExt,
     pub sSliceInLayer: SSlice,
-    /// The layer's copies of the slice header's parameter-set ids.
-    pub sps_ref: Option<SpsRef>,
-    pub pps_id: Option<i32>,
-    pub subset_sps_id: Option<i32>,
-}
-
-impl Default for SLayerInfo {
-    fn default() -> Self {
-        Self {
-            sNalHeaderExt: SNalUnitHeaderExt::default(),
-            sSliceInLayer: SSlice::default(),
-            sps_ref: None,
-            pps_id: None,
-            subset_sps_id: None,
-        }
-    }
 }
 
 /// The decoder's DQ-layer state.
@@ -183,24 +169,92 @@ pub struct DqLayerState {
     pub iMbWidth: i32,
     pub iMbHeight: i32,
 
-    pub sRefPicListReordering: Option<SRefPicListReorderSyn>,
     pub sPredWeightTable: Option<SPredWeightTable>,
-    pub sRefPicMarking: Option<SRefPicMarking>,
 
     pub iColocMv: [[[i16; 2]; 16]; 2],
     pub iColocRefIndex: [[i8; 16]; 2],
     pub iColocIntra: [i8; 16],
+    pub coloc_is_long_ref: bool,
+    pub col_to_l0_map: [i8; MAX_DPB_COUNT],
 
     pub bUseWeightPredictionFlag: bool,
     pub bUseWeightedBiPredIdc: bool,
     pub uiLayerDqId: u8,
     /// 16-byte-aligned 384-byte scratchpad for B-slice LIST_1 bi-prediction.
     pub bi_pred_scratch: crate::decoder::decode_slice::BiPredScratch,
+    /// Frame-scoped bijective reference tags (`0` if unused, `1..=64` via
+    /// [`FrameRefTagMap`]) for each 8x8 block of each macroblock, resolved through the
+    /// owning slice's reference lists for deblocking boundary-strength calculation.
+    pub ref_picture: [crate::safe::mb_grid::MbArray<[u8; 4]>; LIST_A],
+    /// Tracks whether `ref_picture[l]` may hold stale tags from an earlier frame
+    /// that have not yet been cleared or fully overwritten for the current picture.
+    pub ref_pic_dirty: [bool; LIST_A],
+    /// Tracks whether at least one slice of the current picture wrote into
+    /// `ref_picture[l]`.
+    pub ref_pic_written: [bool; LIST_A],
+    /// Per-frame incremental slice metadata, contiguous reconstruction frontier,
+    /// and 1-/2-row-lag deblocking & padding progress.
+    pub row_state: FrameRowState,
+}
+
+/// Deblocking parameters captured once per slice in `WelsDecodeSlice` so row-level
+/// deblocking handles mixed-slice frames cleanly without touching slice headers again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SliceDeblockParams {
+    pub filter_idc: i8,
+    pub slice_type: u8,
+    pub alpha_offset: i8,
+    pub beta_offset: i8,
+}
+
+/// Per-frame state shared across slices of one picture for row-batched decoding,
+/// 1-row-lag deblocking, and 2-row-lag border padding.
+#[derive(Debug, Clone)]
+pub struct FrameRowState {
+    pub slice_params: Vec<SliceDeblockParams>,
+    pub mb_slice_idx: crate::safe::mb_grid::MbArray<u16>,
+    pub contiguous_recon_end_mb: usize,
+    pub deblocked_rows: usize,
+    pub padded_rows: usize,
+}
+
+impl FrameRowState {
+    pub fn new(dims: MbDims) -> Self {
+        Self {
+            slice_params: Vec::with_capacity(16),
+            mb_slice_idx: crate::safe::mb_grid::MbArray::new(dims, 0),
+            contiguous_recon_end_mb: 0,
+            deblocked_rows: 0,
+            padded_rows: 0,
+        }
+    }
+
+    /// Resets per-frame counters in O(1) without memset-clearing `mb_slice_idx`
+    /// (`mb_slice_idx` is only read for MBs decoded in the current frame:
+    /// `mb_y < contiguous_recon_end_mb / mb_w` in `deblock_mb_row_bands`, or
+    /// `mb_correctly_decoded_flag == true` in `finalize_frame_deblocking_bands`).
+    #[inline]
+    pub fn reset(&mut self) {
+        self.slice_params.clear();
+        self.contiguous_recon_end_mb = 0;
+        self.deblocked_rows = 0;
+        self.padded_rows = 0;
+    }
 }
 
 impl DqLayerState {
+    #[inline(always)]
+    pub fn map_col_to_list0(&self, coloc_ref_idx_l0: i8) -> i8 {
+        if coloc_ref_idx_l0 >= 0 && (coloc_ref_idx_l0 as usize) < MAX_DPB_COUNT {
+            self.col_to_l0_map[coloc_ref_idx_l0 as usize]
+        } else {
+            0
+        }
+    }
+
     /// A layer whose [`grid`](Self::grid) covers `dims`, every other field zeroed.
     pub fn for_grid(dims: MbDims) -> Self {
+        use crate::safe::mb_grid::MbArray;
         Self {
             grid: MbGrid::new(dims),
             sLayerInfo: SLayerInfo::default(),
@@ -211,16 +265,20 @@ impl DqLayerState {
             // `InitDqLayerInfo` writes them.
             iMbWidth: 0,
             iMbHeight: 0,
-            sRefPicListReordering: None,
             sPredWeightTable: None,
-            sRefPicMarking: None,
             iColocMv: [[[0; 2]; 16]; 2],
             iColocRefIndex: [[0; 16]; 2],
             iColocIntra: [0; 16],
+            coloc_is_long_ref: false,
+            col_to_l0_map: [0; MAX_DPB_COUNT],
             bUseWeightPredictionFlag: false,
             bUseWeightedBiPredIdc: false,
             uiLayerDqId: 0,
             bi_pred_scratch: crate::decoder::decode_slice::BiPredScratch::new(),
+            ref_picture: [MbArray::new(dims, [0; 4]), MbArray::new(dims, [0; 4])],
+            ref_pic_dirty: [false; LIST_A],
+            ref_pic_written: [false; LIST_A],
+            row_state: FrameRowState::new(dims),
         }
     }
 }
@@ -232,8 +290,6 @@ pub use crate::decoder::decoder_context::SDecoderStatistics;
 pub use crate::decoder::decoder_context::{SDecodingParam, SLogContext};
 
 pub use crate::decoder::decoder_context::SWelsDecoderContext;
-
-pub use crate::decoder::nalu::SNalUnit;
 
 // Logging and Bitstream Reading Helpers
 
@@ -261,16 +317,6 @@ pub fn BsGetSe(buf: &[u8], pBs: &mut BsCursor, pOut: &mut i32) -> i32 {
 
 // External and Internal Helper Stubs
 
-/// Number of decoding threads — always 0, as multi-threaded decoding is unsupported.
-/// `GetThreadCount` in `decoder_context.h`.
-///
-/// The literal must be `0`, not `1`: most callers only test `> 1` or `<= 1`, but
-/// `api/codec_api.rs` branches on `<= 0` to increment `uiDecodeTimeStamp`.
-#[inline]
-pub fn GetThreadCount(_pCtx: &SWelsDecoderContext) -> i32 {
-    0
-}
-
 pub fn ResetDecStatNums(pDecStat: &mut SDecoderStatistics) {
     let width = pDecStat.uiWidth;
     let height = pDecStat.uiHeight;
@@ -294,51 +340,33 @@ fn UpdateDecStatFreezingInfo(idr_flag: bool, pDecStat: &mut SDecoderStatistics) 
 }
 
 #[inline]
-pub fn UpdateDecStatNoFreezingInfo(pCtx: &mut SWelsDecoderContext, pCurDq: Option<&DqLayerState>) {
-    let Some(pCurDq) = pCurDq else {
+pub(crate) fn update_dec_stat_from_qp_stats(
+    pDecStat: &mut SDecoderStatistics,
+    bEcDisabled: bool,
+    bFreezeOutput: bool,
+    qp_stats: Option<FrameQpStats>,
+    bOutput: bool,
+    bIsComplete: bool,
+) {
+    let Some(qp_stats) = qp_stats else {
         return;
     };
-    let bEcDisabled = pCtx.pParam.eEcActiveIdc == ERROR_CON_DISABLE;
-    if pCtx.pDec.is_none() {
+    if bFreezeOutput {
+        UpdateDecStatFreezingInfo(qp_stats.idr_flag, pDecStat);
         return;
     }
-    let Some(bIsComplete) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec).map(|p| p.bIsComplete) else {
+    if !bOutput {
         return;
-    };
-    let pDecStat = &mut pCtx.pDecoderStatistics;
+    }
 
     if pDecStat.iAvgLumaQp == -1 {
         pDecStat.iAvgLumaQp = 0;
     }
 
-    let mut iTotalQp = 0i64;
-    let kiMbNum = ((pCurDq.iMbWidth * pCurDq.iMbHeight).max(0) as usize)
-        .min(pCurDq.grid.luma_qp.as_slice().len())
-        .min(pCurDq.grid.mb_correctly_decoded_flag.as_slice().len());
-    if bEcDisabled {
-        for iMb in 0..kiMbNum {
-            iTotalQp += *pCurDq.grid.luma_qp.get(iMb) as i64;
-        }
-        if kiMbNum > 0 {
-            iTotalQp /= kiMbNum as i64;
-        }
-    } else {
-        let mut iCorrectMbNum = 0i64;
-        for iMb in 0..kiMbNum {
-            let correct = if *pCurDq.grid.mb_correctly_decoded_flag.get(iMb) {
-                1i64
-            } else {
-                0i64
-            };
-            iCorrectMbNum += correct;
-            iTotalQp += (*pCurDq.grid.luma_qp.get(iMb) as i64) * correct;
-        }
-        if iCorrectMbNum == 0 {
-            iTotalQp = pDecStat.iAvgLumaQp as i64;
-        } else {
-            iTotalQp /= iCorrectMbNum;
-        }
-    }
+    let iTotalQp = match qp_stats.frame_avg_qp {
+        Some(q) => q as i64,
+        None => pDecStat.iAvgLumaQp as i64,
+    };
 
     if pDecStat.uiDecodedFrameCount == u32::MAX {
         ResetDecStatNums(pDecStat);
@@ -349,7 +377,7 @@ pub fn UpdateDecStatNoFreezingInfo(pCtx: &mut SWelsDecoderContext, pCurDq: Optio
             ((pDecStat.iAvgLumaQp as i64 * count + iTotalQp) / (count + 1)) as i32;
     }
 
-    if pCurDq.sLayerInfo.sNalHeaderExt.bIdrFlag {
+    if qp_stats.idr_flag {
         if bIsComplete {
             pDecStat.uiIDRCorrectNum += 1;
         } else if !bEcDisabled {
@@ -359,110 +387,492 @@ pub fn UpdateDecStatNoFreezingInfo(pCtx: &mut SWelsDecoderContext, pCurDq: Optio
 }
 
 #[inline]
-pub fn UpdateDecStat(pCtx: &mut SWelsDecoderContext, pCurDq: Option<&DqLayerState>, bOutput: bool) {
-    {
-        if pCtx.bFreezeOutput {
-            if let Some(pCurDq) = pCurDq {
-                {
-                    let stat = &mut pCtx.pDecoderStatistics;
-                    UpdateDecStatFreezingInfo(pCurDq.sLayerInfo.sNalHeaderExt.bIdrFlag, stat);
-                }
-            }
-        } else if bOutput {
-            UpdateDecStatNoFreezingInfo(pCtx, pCurDq);
-        }
-    }
-}
-
-#[inline]
-pub fn WelsTargetSliceConstruction(
-    pCtx: &mut SWelsDecoderContext,
-    pCurDqLayer: Option<&mut DqLayerState>,
-) -> i32 {
-    {
-        match pCurDqLayer {
-            Some(dq) => crate::decoder::decode_slice::WelsTargetSliceConstruction(pCtx, dq),
-            None => ERR_NONE,
-        }
-    }
-}
-
-#[inline]
-pub fn WelsDecodeSlice(
-    pCtx: &mut SWelsDecoderContext,
-    pCurDqLayer: Option<&mut DqLayerState>,
-    bFreshSlice: bool,
-    pCurNal: Option<usize>,
-    bReconstruct: bool,
-) -> i32 {
-    {
-        match pCurDqLayer {
-            Some(dq) => crate::decoder::decode_slice::WelsDecodeSlice(
-                pCtx,
-                dq,
-                bFreshSlice,
-                pCurNal,
-                bReconstruct,
-            ),
-            None => ERR_NONE,
-        }
-    }
-}
-
-#[inline]
 pub fn WelsInitRefList(
     pCtx: &mut SWelsDecoderContext,
-    pCurDqLayer: Option<&mut DqLayerState>,
+    sh: Option<&SSliceHeader>,
     iPoc: i32,
 ) -> i32 {
-    crate::decoder::manage_dec_ref::WelsInitRefList(pCtx, pCurDqLayer, iPoc)
+    crate::decoder::manage_dec_ref::WelsInitRefList(pCtx, sh, iPoc)
 }
 
 #[inline]
 pub fn WelsInitBSliceRefList(
     pCtx: &mut SWelsDecoderContext,
-    pCurDqLayer: Option<&mut DqLayerState>,
+    sh: Option<&SSliceHeader>,
     iPoc: i32,
 ) -> i32 {
-    crate::decoder::manage_dec_ref::WelsInitBSliceRefList(pCtx, pCurDqLayer, iPoc)
+    crate::decoder::manage_dec_ref::WelsInitBSliceRefList(pCtx, sh, iPoc)
 }
 
 #[inline]
 pub fn WelsReorderRefList(
     pCtx: &mut SWelsDecoderContext,
-    pCurDqLayer: Option<&mut DqLayerState>,
+    sh: Option<&SSliceHeader>,
+    reorder_syn: Option<&SRefPicListReorderSyn>,
+    uiQualityId: u8,
 ) -> i32 {
-    crate::decoder::manage_dec_ref::WelsReorderRefList(pCtx, pCurDqLayer)
+    crate::decoder::manage_dec_ref::WelsReorderRefList(pCtx, sh, reorder_syn, uiQualityId)
 }
 
 #[inline]
 pub fn WelsReorderRefList2(
     pCtx: &mut SWelsDecoderContext,
-    pCurDqLayer: Option<&mut DqLayerState>,
+    sh: Option<&SSliceHeader>,
+    reorder_syn: Option<&SRefPicListReorderSyn>,
 ) -> i32 {
-    crate::decoder::manage_dec_ref::WelsReorderRefList2(pCtx, pCurDqLayer)
+    crate::decoder::manage_dec_ref::WelsReorderRefList2(pCtx, sh, reorder_syn)
 }
 
 #[inline]
-pub fn WelsMarkAsRef(
+pub(crate) fn WelsMarkAsRef(
     pCtx: &mut SWelsDecoderContext,
-    pCurDqLayer: Option<&mut DqLayerState>,
+    cur_entry: &mut DpbEntry,
+    marking: &SRefPicMarking,
+    nal_hdr: &SNalUnitHeaderExt,
+    sps_ref: Option<SpsRef>,
 ) -> i32 {
-    crate::decoder::manage_dec_ref::WelsMarkAsRef(pCtx, pCurDqLayer, None)
+    crate::decoder::manage_dec_ref::WelsMarkAsRef(pCtx, cur_entry, marking, nal_hdr, sps_ref)
 }
 
 #[inline]
-pub fn ComputeColocatedTemporalScaling(
+pub(crate) fn check_ref_pics(
+    sRefPic: &SRefPic,
+    slice_type: crate::decoder::slice::EWelsSliceType,
+) -> bool {
+    let list_count = if slice_type == B_SLICE { 2 } else { 1 };
+    for list in 0..list_count {
+        let short_count = sRefPic.uiShortRefCount[list] as usize;
+        if !(0..short_count).all(|i| {
+            sRefPic.pShortRefList[list]
+                .get(i)
+                .is_some_and(Option::is_some)
+        }) {
+            return false;
+        }
+        let long_count = sRefPic.uiLongRefCount[list] as usize;
+        if !(0..long_count).all(|i| {
+            sRefPic.pLongRefList[list]
+                .get(i)
+                .is_some_and(Option::is_some)
+        }) {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+pub(crate) fn capture_ec_snapshot(
+    pCtx: &SWelsDecoderContext,
+    cur_frame_poc: i32,
+    cur_idr_flag: bool,
+    allow_ec: bool,
+) -> EcSnapshot {
+    let ec_mode = if allow_ec {
+        ec_active_idc(&pCtx.pParam)
+    } else {
+        ERROR_CON_DISABLE
+    };
+    if ec_mode == ERROR_CON_DISABLE {
+        return EcSnapshot {
+            cur_frame_poc,
+            cur_idr_flag,
+            ..EcSnapshot::default()
+        };
+    }
+    EcSnapshot {
+        ec_mode,
+        prev_pic: pCtx
+            .pLastDecPicInfo
+            .pPreviousDecodedPictureInDpb
+            .as_ref()
+            .map(|e| (e.pic.clone(), e.frame_poc)),
+        ec_ref_l0: std::array::from_fn(|i| {
+            pCtx.sRefPic.pRefList[LIST_0][i]
+                .as_ref()
+                .map(|e| (e.pic.clone(), e.frame_poc))
+        }),
+        frame_crop: active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps).map(|s| s.sFrameCrop),
+        cur_frame_poc,
+        cur_idr_flag,
+        copy_installed: pCtx.sCopyFunc.bInstalled,
+    }
+}
+
+pub(crate) fn capture_frame_dpb_snapshot(pCtx: &SWelsDecoderContext) -> Option<FrameDpbSnapshot> {
+    let sps = active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps)?;
+    let mut snap = FrameDpbSnapshot {
+        dpb_ref_frame_ids: [0; 2 * MAX_DPB_COUNT],
+        dpb_ref_count: 0,
+        reorder_pictures: NeedsPictureReordering(sps),
+        dpb_size: GetDpbSize(sps),
+        max_num_reorder_frames: if sps.sVui.bBitstreamRestrictionFlag {
+            sps.sVui.uiMaxNumReorderFrames as i32
+        } else {
+            -1
+        },
+        core_seq_num: pCtx.iSeqNum,
+        frame_poc: pCtx
+            .pLastDecPicInfo
+            .pPreviousDecodedPictureInDpb
+            .as_ref()
+            .map(|e| e.frame_poc)
+            .unwrap_or(pCtx.pLastDecPicInfo.sLastSliceHeader.iPicOrderCnt),
+        has_mmco5: pCtx.pLastDecPicInfo.bLastHasMmco5,
+        no_output_of_prior_pics: {
+            let sh = &pCtx.pLastDecPicInfo.sLastSliceHeader;
+            sh.bIdrFlag && sh.sRefMarking.bNoOutputOfPriorPicsFlag
+        },
+        frame_crop: pCtx.sFrameCrop,
+    };
+    for i in 0..(pCtx.sRefPic.uiShortRefCount[LIST_0] as usize).min(MAX_DPB_COUNT) {
+        if let Some(e) = &pCtx.sRefPic.pShortRefList[LIST_0][i] {
+            snap.add_ref_frame_id(e.frame_id);
+        }
+    }
+    for i in 0..(pCtx.sRefPic.uiLongRefCount[LIST_0] as usize).min(MAX_DPB_COUNT) {
+        if let Some(e) = &pCtx.sRefPic.pLongRefList[LIST_0][i] {
+            snap.add_ref_frame_id(e.frame_id);
+        }
+    }
+    Some(snap)
+}
+
+/// Applies single-threaded error classification, `bParamSetsLostFlag` updates,
+/// error-trace throttling, and statistics accounting after decoding one AU.
+///
+/// Returns `Some(reset_code)` (`dsOutOfMemory` or `dsRefListNullPtrs`) if the
+/// caller must reset the decoder session; otherwise returns `None`.
+pub(crate) fn apply_st_error_and_stats_side_effects(
     pCtx: &mut SWelsDecoderContext,
-    pCurDqLayer: Option<&mut DqLayerState>,
-) {
-    {
-        if let Some(dq) = pCurDqLayer {
-            let (pDec, pRefs, mut view, _nal) = slice_split(pCtx, None);
-            let pDec = pDec.map(|p| &*p);
-            let _ = crate::decoder::decode_slice::ComputeColocatedTemporalScaling(
-                &mut view, dq, pRefs, pDec,
+    nal_type: EWelsNalUnitType,
+    pDstInfo: &mut SBufferInfo,
+) -> Option<i32> {
+    if pCtx.iErrorCode != 0 {
+        if (pCtx.iErrorCode & dsOutOfMemory) != 0 {
+            return Some(dsOutOfMemory);
+        }
+        if (pCtx.iErrorCode & dsRefListNullPtrs) != 0 {
+            return Some(dsRefListNullPtrs);
+        }
+
+        // On an AVC bitstream, or on an error in a parameter set or IDR NAL,
+        // the upper layer is notified of key frame loss. `bParamSetsLostFlag`
+        // stays clear for non-IDR slices on default Annex-B streams under
+        // `ERROR_CON_DISABLE`.
+        if IS_PARAM_SETS_NALS(nal_type)
+            || nal_type == NAL_UNIT_CODED_SLICE_IDR
+            || pCtx.eVideoType == crate::api::codec_api::VIDEO_BITSTREAM_TYPE::VIDEO_BITSTREAM_AVC
+        {
+            if pCtx.pParam.eEcActiveIdc == ERROR_CON_DISABLE {
+                pCtx.bParamSetsLostFlag = true;
+            }
+        }
+
+        if pCtx.bPrintFrameErrorTraceFlag {
+            WelsLog(
+                pCtx.sLogCtx,
+                WELS_LOG_INFO,
+                &format!("decode failed, failure type:{} \n", pCtx.iErrorCode),
             );
+            pCtx.bPrintFrameErrorTraceFlag = false;
+        } else {
+            pCtx.iIgnoredErrorInfoPacketCount = pCtx.iIgnoredErrorInfoPacketCount.wrapping_add(1);
+            if pCtx.iIgnoredErrorInfoPacketCount == i32::MAX {
+                WelsLog(
+                    pCtx.sLogCtx,
+                    WELS_LOG_WARNING,
+                    "continuous error reached INT_MAX! Restart as 0.",
+                );
+                pCtx.iIgnoredErrorInfoPacketCount = 0;
+            }
+        }
+
+        if pCtx.pParam.eEcActiveIdc != ERROR_CON_DISABLE && pDstInfo.iBufferStatus == 1 {
+            pCtx.iErrorCode |= dsDataErrorConcealed;
+
+            let iMbConcealedNum = pCtx.iMbEcedNum.wrapping_add(pCtx.iMbEcedPropNum);
+            let iMbNum = pCtx.iMbNum;
+            let iMbEcedPropNum = pCtx.iMbEcedPropNum;
+            let stat = &mut pCtx.pDecoderStatistics;
+
+            stat.uiDecodedFrameCount = stat.uiDecodedFrameCount.wrapping_add(1);
+            if stat.uiDecodedFrameCount == 0 {
+                ResetDecStatNums(stat);
+                stat.uiDecodedFrameCount = stat.uiDecodedFrameCount.wrapping_add(1);
+            }
+            stat.uiAvgEcRatio = if iMbNum == 0 {
+                stat.uiAvgEcRatio.wrapping_mul(stat.uiEcFrameNum)
+            } else {
+                stat.uiAvgEcRatio
+                    .wrapping_mul(stat.uiEcFrameNum)
+                    .wrapping_add((iMbConcealedNum.wrapping_mul(100) / iMbNum) as u32)
+            };
+            stat.uiAvgEcPropRatio = if iMbNum == 0 {
+                stat.uiAvgEcPropRatio.wrapping_mul(stat.uiEcFrameNum)
+            } else {
+                stat.uiAvgEcPropRatio
+                    .wrapping_mul(stat.uiEcFrameNum)
+                    .wrapping_add((iMbEcedPropNum.wrapping_mul(100) / iMbNum) as u32)
+            };
+            stat.uiEcFrameNum = stat
+                .uiEcFrameNum
+                .wrapping_add(u32::from(iMbConcealedNum != 0));
+            stat.uiAvgEcRatio = if stat.uiEcFrameNum == 0 {
+                0
+            } else {
+                stat.uiAvgEcRatio / stat.uiEcFrameNum
+            };
+            stat.uiAvgEcPropRatio = if stat.uiEcFrameNum == 0 {
+                0
+            } else {
+                stat.uiAvgEcPropRatio / stat.uiEcFrameNum
+            };
+        }
+    } else if pDstInfo.iBufferStatus == 1 {
+        let stat = &mut pCtx.pDecoderStatistics;
+        stat.uiDecodedFrameCount = stat.uiDecodedFrameCount.wrapping_add(1);
+        if stat.uiDecodedFrameCount == 0 {
+            ResetDecStatNums(stat);
+            stat.uiDecodedFrameCount = stat.uiDecodedFrameCount.wrapping_add(1);
+        }
+    }
+    None
+}
+
+/// Captures a [`FrontendCheckpoint`] of speculative dispatch-time frontend state
+/// prior to dispatching a frame.
+pub(crate) fn capture_frontend_checkpoint(pCtx: &SWelsDecoderContext) -> FrontendCheckpoint {
+    FrontendCheckpoint {
+        s_ref_pic: pCtx.sRefPic.clone(),
+        last_dec_pic_info: pCtx.pLastDecPicInfo.clone(),
+        b_param_sets_lost_flag: pCtx.bParamSetsLostFlag,
+        i_error_code: pCtx.iErrorCode,
+        p_stream_seq_num: pCtx.pStreamSeqNum,
+        i_seq_num: pCtx.iSeqNum,
+        b_new_seq_begin: pCtx.bNewSeqBegin,
+        b_next_new_seq_begin: pCtx.bNextNewSeqBegin,
+        b_frame_pending: pCtx.bFramePending,
+        b_frame_finish: pCtx.bFrameFinish,
+        s_frame_crop: pCtx.sFrameCrop,
+        active_sps: pCtx.active_sps,
+        active_pps: pCtx.active_pps,
+        slice_hdr_nal: pCtx.slice_hdr_nal,
+        active_layer_sps: pCtx.sSpsPpsCtx.pActiveLayerSps,
+        b_avc_based_flag: pCtx.sSpsPpsCtx.bAvcBasedFlag,
+        stat_active_sps_id: pCtx.pDecoderStatistics.iCurrentActiveSpsId,
+        stat_active_pps_id: pCtx.pDecoderStatistics.iCurrentActivePpsId,
+        stat_profile: pCtx.pDecoderStatistics.uiProfile,
+        stat_level: pCtx.pDecoderStatistics.uiLevel,
+        stat_idr_lost_num: pCtx.pDecoderStatistics.uiIDRLostNum,
+        s_cur_nal_head: pCtx.sCurNalHead,
+        e_slice_type: pCtx.eSliceType,
+        b_used_as_ref: pCtx.bUsedAsRef,
+        ui_nal_ref_idc: pCtx.uiNalRefIdc,
+        ui_target_dq_id: pCtx.uiTargetDqId,
+        b_only_one_layer_in_cur_au_flag: pCtx.bOnlyOneLayerInCurAuFlag,
+        i_total_num_mb_rec: pCtx.iTotalNumMbRec,
+        i_cur_seq_interval_target_depend_id: pCtx.iCurSeqIntervalTargetDependId,
+        i_cur_seq_interval_max_pic_width: pCtx.iCurSeqIntervalMaxPicWidth,
+        i_cur_seq_interval_max_pic_height: pCtx.iCurSeqIntervalMaxPicHeight,
+        i_feedback_vcl_nal_in_au: pCtx.iFeedbackVclNalInAu,
+        i_feedback_tid_in_au: pCtx.iFeedbackTidInAu,
+        i_feedback_nal_ref_idc: pCtx.iFeedbackNalRefIdc,
+        i_frame_num: pCtx.iFrameNum,
+        ui_cur_idr_pic_id: pCtx.uiCurIdrPicId,
+        b_cur_au_contain_ltr_mark_se_flag: pCtx.bCurAuContainLtrMarkSeFlag,
+        i_frame_num_of_au_marked_ltr: pCtx.iFrameNumOfAuMarkedLtr,
+        b_rplr_error: pCtx.bRPLRError,
+        ui_time_stamp: pCtx.uiTimeStamp,
+    }
+}
+
+/// Restores speculative dispatch-time state from `ckpt` while preserving live
+/// parameter-set tables, `reorder_queue`, `pPicBuff`, and authoritative
+/// retirement-time state finalized prior to rollback (`bFreezeOutput`,
+/// `iLastImg*`, error-trace throttling, EC counts, and retirement stats).
+pub(crate) fn restore_frontend_checkpoint(
+    pCtx: &mut SWelsDecoderContext,
+    ckpt: FrontendCheckpoint,
+) {
+    pCtx.sRefPic = ckpt.s_ref_pic;
+    pCtx.pLastDecPicInfo = ckpt.last_dec_pic_info;
+    pCtx.bParamSetsLostFlag = ckpt.b_param_sets_lost_flag;
+    pCtx.iErrorCode = ckpt.i_error_code;
+    pCtx.pStreamSeqNum = ckpt.p_stream_seq_num;
+    pCtx.iSeqNum = ckpt.i_seq_num;
+    pCtx.bNewSeqBegin = ckpt.b_new_seq_begin;
+    pCtx.bNextNewSeqBegin = ckpt.b_next_new_seq_begin;
+    pCtx.bFramePending = ckpt.b_frame_pending;
+    pCtx.bFrameFinish = ckpt.b_frame_finish;
+    pCtx.sFrameCrop = ckpt.s_frame_crop;
+    pCtx.active_sps = ckpt.active_sps;
+    pCtx.active_pps = ckpt.active_pps;
+    pCtx.slice_hdr_nal = ckpt.slice_hdr_nal;
+    pCtx.sSpsPpsCtx.pActiveLayerSps = ckpt.active_layer_sps;
+    pCtx.sSpsPpsCtx.bAvcBasedFlag = ckpt.b_avc_based_flag;
+    pCtx.pDecoderStatistics.iCurrentActiveSpsId = ckpt.stat_active_sps_id;
+    pCtx.pDecoderStatistics.iCurrentActivePpsId = ckpt.stat_active_pps_id;
+    pCtx.pDecoderStatistics.uiProfile = ckpt.stat_profile;
+    pCtx.pDecoderStatistics.uiLevel = ckpt.stat_level;
+    pCtx.pDecoderStatistics.uiIDRLostNum = ckpt.stat_idr_lost_num;
+    pCtx.sCurNalHead = ckpt.s_cur_nal_head;
+    pCtx.eSliceType = ckpt.e_slice_type;
+    pCtx.bUsedAsRef = ckpt.b_used_as_ref;
+    pCtx.uiNalRefIdc = ckpt.ui_nal_ref_idc;
+    pCtx.uiTargetDqId = ckpt.ui_target_dq_id;
+    pCtx.bOnlyOneLayerInCurAuFlag = ckpt.b_only_one_layer_in_cur_au_flag;
+    pCtx.iTotalNumMbRec = ckpt.i_total_num_mb_rec;
+    pCtx.iCurSeqIntervalTargetDependId = ckpt.i_cur_seq_interval_target_depend_id;
+    pCtx.iCurSeqIntervalMaxPicWidth = ckpt.i_cur_seq_interval_max_pic_width;
+    pCtx.iCurSeqIntervalMaxPicHeight = ckpt.i_cur_seq_interval_max_pic_height;
+    pCtx.iFeedbackVclNalInAu = ckpt.i_feedback_vcl_nal_in_au;
+    pCtx.iFeedbackTidInAu = ckpt.i_feedback_tid_in_au;
+    pCtx.iFeedbackNalRefIdc = ckpt.i_feedback_nal_ref_idc;
+    pCtx.iFrameNum = ckpt.i_frame_num;
+    pCtx.uiCurIdrPicId = ckpt.ui_cur_idr_pic_id;
+    pCtx.bCurAuContainLtrMarkSeFlag = ckpt.b_cur_au_contain_ltr_mark_se_flag;
+    pCtx.iFrameNumOfAuMarkedLtr = ckpt.i_frame_num_of_au_marked_ltr;
+    pCtx.bRPLRError = ckpt.b_rplr_error;
+    pCtx.uiTimeStamp = ckpt.ui_time_stamp;
+    pCtx.inline_partial = None;
+    clear_slice_jobs_scratch(&mut pCtx.slice_jobs_scratch);
+    pCtx.last_output_pic = None;
+}
+
+/// Maximum `Vec<SliceJob>` capacity retained in scratch/freelist buffers so
+/// an extreme multi-slice frame does not permanently pin high-water-mark heap.
+pub(crate) const MAX_RECYCLED_SLICE_JOBS_CAP: usize = 64;
+
+/// Clears `scratch` and drops oversized backing capacity above
+/// [`MAX_RECYCLED_SLICE_JOBS_CAP`].
+#[inline]
+pub(crate) fn clear_slice_jobs_scratch(scratch: &mut Vec<SliceJob>) {
+    scratch.clear();
+    if scratch.capacity() > MAX_RECYCLED_SLICE_JOBS_CAP {
+        *scratch = Vec::new();
+    }
+}
+
+pub(crate) fn compute_colocated_temporal_scaling(
+    sRefPic: &SRefPic,
+    sh: &SSliceHeader,
+    bindings: &mut SliceRefBindings,
+) {
+    if sh.iDirectSpatialMvPredFlag == 0
+        && let Some(pic1) = sRefPic.pRefList[LIST_1][0].as_ref()
+    {
+        let uiRefCount = sh.uiRefCount[LIST_0].clamp(0, MAX_DPB_COUNT as i32) as usize;
+        for i in 0..uiRefCount {
+            if let Some(pic0) = sRefPic.pRefList[LIST_0][i].as_ref() {
+                let poc0 = pic0.frame_poc;
+                let poc1 = pic1.frame_poc;
+                let poc = sh.iPicOrderCnt;
+                let td = ((poc1 as i64) - (poc0 as i64)).clamp(-128, 127) as i32;
+                if td == 0 {
+                    bindings.mv_scale_l0[i] = 1 << 8;
+                } else {
+                    let tb = ((poc as i64) - (poc0 as i64)).clamp(-128, 127) as i32;
+                    let tx = (16384 + (td.abs() >> 1)) / td;
+                    bindings.mv_scale_l0[i] = WELS_CLIP3((tb * tx + 32) >> 6, -1024, 1023) as i16;
+                }
+            }
+        }
+    }
+}
+
+/// Derives the ITU-T H.264 8.4.3 implicit bi-predictive weights for `uiWeightedBipredIdc == 2`.
+///
+/// Must run **after** [`InitRefPicList`] applies `ref_pic_list_modification` (clause 8.2.4.3)
+/// so `iImplicitWeight[iRef0][iRef1]` indexes the final `RefPicList0[refIdxL0]` and
+/// `RefPicList1[refIdxL1]` entries required by ITU-T H.264 8.4.3 (intentional spec-compliance
+/// fix over upstream OpenH264's pre-RPLR order).
+pub(crate) fn create_implicit_weight_table(
+    sRefPic: &SRefPic,
+    uiWeightedBipredIdc: u8,
+    sh: &SSliceHeader,
+    bindings: &mut SliceRefBindings,
+) {
+    let iPoc = sh.iPicOrderCnt;
+    let uiRefCount = sh.uiRefCount;
+    if bindings.use_weighted_bipred && uiWeightedBipredIdc == 2 {
+        let ref0 = sRefPic.pRefList[LIST_0][0].as_ref();
+        let ref1 = sRefPic.pRefList[LIST_1][0].as_ref();
+        if let (Some(ref0), Some(ref1)) = (ref0, ref1) {
+            if uiRefCount[0] == 1
+                && uiRefCount[1] == 1
+                && (ref0.frame_poc as i64 + ref1.frame_poc as i64 == 2 * (iPoc as i64))
+            {
+                bindings.use_weighted_bipred = false;
+                return;
+            }
+        }
+
+        if let Some(pred_weight_table) = bindings.pred_weight_table.as_mut() {
+            pred_weight_table.uiLumaLog2WeightDenom = 5;
+            pred_weight_table.uiChromaLog2WeightDenom = 5;
+            for iRef0 in 0..(uiRefCount[0] as usize).min(MAX_DPB_COUNT) {
+                if let Some((iPoc0, bIsLongRef0)) = sRefPic.pRefList[LIST_0][iRef0]
+                    .as_ref()
+                    .map(|p| (p.frame_poc, p.is_long_ref))
+                {
+                    for iRef1 in 0..(uiRefCount[1] as usize).min(MAX_DPB_COUNT) {
+                        if let Some((iPoc1, bIsLongRef1)) = sRefPic.pRefList[LIST_1][iRef1]
+                            .as_ref()
+                            .map(|p| (p.frame_poc, p.is_long_ref))
+                        {
+                            pred_weight_table.iImplicitWeight[iRef0][iRef1] = 32;
+                            if !bIsLongRef0 && !bIsLongRef1 {
+                                let iTd = ((iPoc1 as i64) - (iPoc0 as i64)).clamp(-128, 127) as i32;
+                                if iTd != 0 {
+                                    let iTb =
+                                        ((iPoc as i64) - (iPoc0 as i64)).clamp(-128, 127) as i32;
+                                    let iTx = (16384 + (WELS_ABS(iTd) >> 1)) / iTd;
+                                    let iDistScaleFactor = (iTb * iTx + 32) >> 8;
+                                    if iDistScaleFactor >= -64 && iDistScaleFactor <= 128 {
+                                        pred_weight_table.iImplicitWeight[iRef0][iRef1] =
+                                            64 - iDistScaleFactor;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn prepare_b_slice_direct_tables(
+    pCtx: &SWelsDecoderContext,
+    sh: &SSliceHeader,
+    bindings: &mut SliceRefBindings,
+) {
+    bindings.coloc_is_long_ref = false;
+    bindings.col_to_l0_map = [0; MAX_DPB_COUNT];
+    let Some(pic1) = pCtx.sRefPic.pRefList[LIST_1][0].as_ref() else {
+        return;
+    };
+    bindings.coloc_is_long_ref = pic1.is_long_ref;
+    if sh.iDirectSpatialMvPredFlag == 0 {
+        compute_colocated_temporal_scaling(&pCtx.sRefPic, sh, bindings);
+        if (pCtx.iErrorCode & dsRefLost) != dsRefLost {
+            let ref0_count = sh.uiRefCount[LIST_0]
+                .min(pCtx.sRefPic.uiRefCount[LIST_0] as i32)
+                .clamp(0, MAX_DPB_COUNT as i32) as usize;
+            for col_idx in 0..MAX_DPB_COUNT {
+                if let Some(frame_poc) = pic1.ref_list_l0_pocs[col_idx] {
+                    for i in 0..ref0_count {
+                        if pCtx.sRefPic.pRefList[LIST_0][i]
+                            .as_ref()
+                            .is_some_and(|r| r.frame_poc == frame_poc)
+                        {
+                            bindings.col_to_l0_map[col_idx] = i as i8;
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -507,8 +917,8 @@ pub fn DerivePictureOrderCount(
     uiNalRefIdc: u8,
     info: &mut crate::decoder::decoder_context::SWelsLastDecPicInfo,
 ) -> (i32, i32, i32) {
-    // Reserve `<= IMinInt32` (`-0x7FFFFFFF`), which `pPictInfoList` and
-    // `ReleaseBufferedReadyPictureReorder` use as the empty-slot sentinel.
+    // Reserve `<= IMinInt32` (`-0x7FFFFFFF`) to stay strictly above the
+    // `IMinInt32` sentinel invariant used by frame-reordering queues.
     let clamp_poc = |v: i64| v.clamp((IMinInt32 + 1) as i64, i32::MAX as i64) as i32;
     let clamp_i32 = |v: i64| v.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
 
@@ -685,7 +1095,10 @@ pub fn FinishPictureOrderCount(info: &mut crate::decoder::decoder_context::SWels
     }
 }
 
-fn DerivePictureOrderCountForNal(pCtx: &mut SWelsDecoderContext, nal_idx: Option<usize>) -> i32 {
+pub(crate) fn DerivePictureOrderCountForNal(
+    pCtx: &mut SWelsDecoderContext,
+    nal_idx: Option<usize>,
+) -> i32 {
     let Some((sps_ref, sh, is_idr, nal_ref_idc)) = nal_idx
         .and_then(|i| pCtx.access_unit.as_deref().and_then(|au| au.node(i)))
         .map(|nal| {
@@ -733,123 +1146,208 @@ pub fn GetDpbSize(kpSps: &SSps) -> i32 {
     iDpbFrames.max(kpSps.iNumRefFrames).max(1)
 }
 
-/// Adaptive picture-queue size, `iNumRefFrames + 2` (the extra two are the EC MV copy
-/// exchange buffers) — or, for a stream that reorders, `GetDpbSize() +
-/// iNumRefFrames + 3`. `GetTargetRefListSize` in `decoder.cpp`.
-pub fn GetTargetRefListSize(pCtx: &mut SWelsDecoderContext) -> i32 {
-    let kpSps = active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps).copied();
-    let mut iNumRefFrames = match kpSps {
+/// Computes the adaptive picture-queue capacity for `sps` and `pipeline_threads`:
+/// `iNumRefFrames + 2` (or `GetDpbSize() + iNumRefFrames + 3` when reordering),
+/// plus `pipeline_threads + 2` in frame-pipelined mode, clamped to at least 2.
+pub(crate) fn target_pool_capacity_for_sps(sps: Option<&SSps>, pipeline_threads: i32) -> i32 {
+    let mut cap = match sps {
         None => MAX_REF_PIC_COUNT as i32 + 2,
         Some(kpSps) => {
-            let iThreadCount = GetThreadCount(pCtx);
-            if iThreadCount > 1 {
-                // Thread and reordering buffering need more DPB space.
-                MAX_DPB_COUNT as i32 + iThreadCount
-            } else if NeedsPictureReordering(&kpSps) {
+            if NeedsPictureReordering(kpSps) {
                 // A stream that reorders holds pictures past the point they stop
                 // being references: the display layer keeps up to `GetDpbSize()` of
                 // them and lags the specification's bumping by at most one reference
                 // frame plus one, since it emits one picture per completed picture.
                 // Plus the picture being decoded, plus the two for the EC exchange.
-                GetDpbSize(&kpSps) + kpSps.iNumRefFrames + 3
+                GetDpbSize(kpSps) + kpSps.iNumRefFrames + 3
             } else {
                 kpSps.iNumRefFrames + 2
             }
         }
     };
-    // LONG_TERM_REF: picture queue size is at least 2.
-    if iNumRefFrames < 2 {
-        iNumRefFrames = 2;
+    if pipeline_threads >= 2 {
+        cap += pipeline_threads + 2;
     }
-    iNumRefFrames
+    if cap < 2 {
+        cap = 2;
+    }
+    cap
+}
+
+/// Resolved picture-pool dimensions and target slot count for a sequence boundary.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SeqPoolGeometry {
+    pub active_sps: Option<SpsRef>,
+    pub mb_w: u32,
+    pub mb_h: u32,
+    pub target_cap: usize,
+}
+
+/// Resolves the active SPS (via fallback scan across active layers and SPS tables),
+/// maximum macroblock dimensions across `layer_sps` and `au[start..=end]`, and
+/// target pool capacity for a sequence start or resolution/capacity check.
+pub(crate) fn resolve_seq_pool_geometry(
+    pCtx: &SWelsDecoderContext,
+    preferred_active: Option<SpsRef>,
+    layer_sps: &[Option<SpsRef>; MAX_LAYER_NUM],
+    au: Option<&SAccessUnit>,
+    start: usize,
+    end: usize,
+) -> Option<SeqPoolGeometry> {
+    // The fallback scan yields the *id* of the first initialized entry.
+    let active = preferred_active
+        .or_else(|| layer_sps.iter().rev().flatten().copied().next())
+        .or_else(|| {
+            pCtx.sSpsPpsCtx
+                .sSpsBuffer
+                .iter()
+                .position(|sps| sps.as_deref().is_some_and(|s| s.uiTotalMbCount > 0))
+                .map(|i| SpsRef {
+                    id: i as i32,
+                    subset: false,
+                })
+        })
+        .or_else(|| {
+            pCtx.sSpsPpsCtx
+                .sSubsetSpsBuffer
+                .iter()
+                .position(|sub| sub.as_deref().is_some_and(|s| s.sSps.uiTotalMbCount > 0))
+                .map(|i| SpsRef {
+                    id: i as i32,
+                    subset: true,
+                })
+        });
+
+    let active_sps_val = sps_of(&pCtx.sSpsPpsCtx, active)?;
+    let mut mb_w = active_sps_val.iMbWidth;
+    let mut mb_h = active_sps_val.iMbHeight;
+    for lsps in layer_sps.iter().flatten().copied() {
+        if let Some(sps) = sps_of(&pCtx.sSpsPpsCtx, Some(lsps)) {
+            mb_w = mb_w.max(sps.iMbWidth);
+            mb_h = mb_h.max(sps.iMbHeight);
+        }
+    }
+    if let Some(au) = au {
+        for i in start..=end {
+            if let Some(nal) = au.node(i)
+                && let Some(sps) = sps_of(
+                    &pCtx.sSpsPpsCtx,
+                    nal.sNalData.sVclNal.sSliceHeaderExt.sSliceHeader.sps_ref,
+                )
+            {
+                mb_w = mb_w.max(sps.iMbWidth);
+                mb_h = mb_h.max(sps.iMbHeight);
+            }
+        }
+    }
+    let target_cap =
+        target_pool_capacity_for_sps(Some(active_sps_val), pCtx.pipeline_threads).max(1) as usize;
+    Some(SeqPoolGeometry {
+        active_sps: active,
+        mb_w,
+        mb_h,
+        target_cap,
+    })
+}
+
+/// Adaptive picture-queue size, `iNumRefFrames + 2` (the extra two are the EC MV copy
+/// exchange buffers) — or, for a stream that reorders, `GetDpbSize() +
+/// iNumRefFrames + 3`. `GetTargetRefListSize` in `decoder.cpp`.
+pub fn GetTargetRefListSize(pCtx: &mut SWelsDecoderContext) -> i32 {
+    let kpSps = active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps);
+    target_pool_capacity_for_sps(kpSps, pCtx.pipeline_threads)
 }
 
 pub fn SyncPictureResolutionExt(pCtx: &mut SWelsDecoderContext, iWidth: u32, iHeight: u32) -> i32 {
-    {
-        let iPicWidth = (iWidth << 4) as i32;
-        let iPicHeight = (iHeight << 4) as i32;
-        let iPicBufSize = GetTargetRefListSize(pCtx);
-        pCtx.iPicQueueNumber = iPicBufSize;
+    let iPicWidth = (iWidth << 4) as i32;
+    let iPicHeight = (iHeight << 4) as i32;
+    let iPicBufSize = GetTargetRefListSize(pCtx);
+    pCtx.iPicQueueNumber = iPicBufSize;
 
-        // `WelsRequestMem` (`decoder.cpp`). The caller (`AllocPicBuffOnNewSeqBegin`)
-        // has already run `WelsResetRefPic`, so the reference lists are clear of the
-        // pool being dropped or reordered here.
-        let size_changed = pCtx.bHaveGotMemory
-            && (iPicWidth != pCtx.iImgWidthInPixel || iPicHeight != pCtx.iImgHeightInPixel);
-        if size_changed {
-            // Destroy, forget the DPB back-reference into the pool being freed,
-            // rebuild at the new size.
-            let pool = pCtx.pPicBuff.take();
-            crate::decoder::pic_queue::DestroyPicBuff(pCtx, pool);
-            pCtx.pLastDecPicInfo.pPreviousDecodedPictureInDpb = None;
-            pCtx.last_output_pic = None;
+    // `WelsRequestMem` (`decoder.cpp`). The caller (`AllocPicBuffOnNewSeqBegin`)
+    // has already run `WelsResetRefPic`, so the reference lists are clear of the
+    // pool being dropped or reordered here.
+    let size_changed = pCtx.bHaveGotMemory
+        && (iPicWidth != pCtx.iImgWidthInPixel || iPicHeight != pCtx.iImgHeightInPixel);
+    let prev_next_frame_id = if size_changed {
+        let next_id = pCtx.pPicBuff.as_deref().map(|pool| pool.next_frame_id());
+        pCtx.pPicBuff = None;
+        pCtx.inline_partial = None;
+        pCtx.pLastDecPicInfo.pPreviousDecodedPictureInDpb = None;
+        // Keep `pCtx.last_output_pic` intact: it holds an `Arc`-backed `OutputHandle`
+        // independent of `pPicBuff`, so if an earlier AU in the same `WelsDecodeBs`
+        // call stamped `ppDst` and this resolution-changing AU exits early, the
+        // output planes stay pinned until `decode_raw` takes or clears them.
+        next_id
+    } else {
+        None
+    };
+
+    if pCtx.pPicBuff.is_none() {
+        let Some(mut pool) = ProgressivePicPool::try_new(
+            crate::decoder::decoder_context::parse_only(&pCtx.pParam),
+            iPicBufSize.max(1) as usize,
+            iPicWidth,
+            iPicHeight,
+        ) else {
+            pCtx.bHaveGotMemory = false;
+            pCtx.iErrorCode |= dsOutOfMemory;
+            return ERR_INFO_OUT_OF_MEMORY;
+        };
+        if let Some(id) = prev_next_frame_id {
+            pool.set_next_frame_id(id);
         }
-
-        if pCtx.pPicBuff.is_none() {
-            let Some(pool) = CreatePicBuff(
-                crate::decoder::decoder_context::parse_only(&pCtx.pParam),
-                iPicBufSize,
-                iPicWidth,
-                iPicHeight,
-            ) else {
-                return 1;
+        pCtx.pPicBuff = Some(Box::new(pool));
+        pCtx.iImgWidthInPixel = iPicWidth;
+        pCtx.iImgHeightInPixel = iPicHeight;
+        pCtx.bHaveGotMemory = true;
+        pCtx.inline_partial = None;
+    } else {
+        // Same resolution, different queue size: a stream that changes
+        // `num_ref_frames` without changing resolution.
+        let capacity = pCtx
+            .pPicBuff
+            .as_deref()
+            .map_or(0, |pool| pool.capacity() as i32);
+        if capacity != iPicBufSize {
+            WelsLog(
+                pCtx.sLogCtx,
+                WELS_LOG_INFO,
+                &format!(
+                    "WelsRequestMem(): memory re-alloc for no resolution change (size = {} * {}), ref list size change from {} to {}",
+                    iPicWidth, iPicHeight, capacity, iPicBufSize
+                ),
+            );
+            let Some(pool) = pCtx.pPicBuff.as_deref_mut() else {
+                pCtx.iErrorCode |= dsOutOfMemory;
+                return ERR_INFO_INVALID_PARAM;
             };
-            pCtx.pPicBuff = Some(pool);
-            // The size the pictures were built at. `pDec` is cleared because the id it
-            // holds names a slot of the pool that was just dropped.
+            let ok = if capacity < iPicBufSize {
+                pool.grow(iPicBufSize as usize)
+            } else {
+                pool.shrink(iPicBufSize.max(1) as usize)
+            };
+            if !ok {
+                pCtx.iErrorCode |= dsOutOfMemory;
+                return ERR_INFO_OUT_OF_MEMORY;
+            }
             pCtx.iImgWidthInPixel = iPicWidth;
             pCtx.iImgHeightInPixel = iPicHeight;
             pCtx.bHaveGotMemory = true;
-            pCtx.pDec = None;
-        } else {
-            // Same resolution, different queue size: a stream that changes
-            // `num_ref_frames` without changing resolution.
-            let capacity = pic_pool_mut(pCtx).map_or(0, |pool| pool.capacity());
-            if capacity != iPicBufSize {
-                WelsLog(
-                    pCtx.sLogCtx,
-                    WELS_LOG_INFO,
-                    &format!(
-                        "WelsRequestMem(): memory re-alloc for no resolution change (size = {} * {}), ref list size change from {} to {}",
-                        iPicWidth, iPicHeight, capacity, iPicBufSize
-                    ),
-                );
-                let iErr = if capacity < iPicBufSize {
-                    let parse_only = crate::decoder::decoder_context::parse_only(&pCtx.pParam);
-                    let Some(pool) = pCtx.pPicBuff.as_deref_mut() else {
-                        return ERR_INFO_INVALID_PARAM;
-                    };
-                    IncreasePicBuff(
-                        pool,
-                        parse_only,
-                        capacity,
-                        iPicWidth,
-                        iPicHeight,
-                        iPicBufSize,
-                    )
-                } else {
-                    DecreasePicBuff(pCtx, capacity, iPicWidth, iPicHeight, iPicBufSize)
-                };
-                if iErr != ERR_NONE {
-                    return iErr;
-                }
-                // The pool's pictures were built at this size, and `pDec` names a slot
-                // whose occupant the resize may have moved or dropped.
-                pCtx.iImgWidthInPixel = iPicWidth;
-                pCtx.iImgHeightInPixel = iPicHeight;
-                pCtx.bHaveGotMemory = true;
-                pCtx.pDec = None;
-            }
-            // Report the pool's real capacity, resized or not.
-            let capacity = pic_pool_mut(pCtx).map_or(0, |pool| pool.capacity());
-            pCtx.iPicQueueNumber = capacity;
+            pCtx.inline_partial = None;
         }
-        let iErr = InitialDqLayersContext(pCtx, iPicWidth, iPicHeight);
-        if iErr != ERR_NONE {
-            return iErr;
-        }
-        ERR_NONE
+        let capacity = pCtx
+            .pPicBuff
+            .as_deref()
+            .map_or(0, |pool| pool.capacity() as i32);
+        pCtx.iPicQueueNumber = capacity;
     }
+    let iErr = InitialDqLayersContext(pCtx, iPicWidth, iPicHeight);
+    if iErr != ERR_NONE {
+        pCtx.iErrorCode |= dsBitstreamError;
+        return iErr;
+    }
+    ERR_NONE
 }
 
 #[inline]
@@ -857,7 +1355,7 @@ pub fn WelsResetRefPic(pCtx: &mut SWelsDecoderContext) {
     crate::decoder::manage_dec_ref::WelsResetRefPic(pCtx)
 }
 
-use crate::decoder::error_concealment::{ImplementErrorCon, MarkECFrameAsRef, NeedErrorCon};
+use crate::decoder::error_concealment::need_error_con;
 
 #[inline]
 /// `ResetActiveSPSForEachLayer` in `decoder_context.h`.
@@ -888,7 +1386,7 @@ pub fn GetVclNalTemporalId(pCtx: &mut SWelsDecoderContext) {
     pCtx.iFeedbackNalRefIdc = i32::from(uiNalRefIdc);
 }
 
-use crate::common::cpu_core::WELS_CPU_SSE2;
+use crate::common::cpu_core::{GetCPUCount, WELS_CPU_SSE2};
 use crate::decoder::decode_mb_aux::{
     idct_four_res_add_pred_c, idct_res_add_pred_c, idct_res_add_pred8x8_c,
 };
@@ -907,100 +1405,74 @@ use crate::decoder::get_intra_predictor::{
 };
 use crate::decoder::nalu::{CheckAccessUnitBoundaryExt, IS_PARAM_SETS_NALS, ParseNonVclNal};
 use crate::decoder::parse_mb_syn_cavlc::InitVlcTable;
-use crate::decoder::pic_queue::{CreatePicBuff, DecreasePicBuff, IncreasePicBuff};
 /// The kernel set the dispatch sites below call: `simd::x86_64` or `simd::aarch64` by
 /// default, `simd::scalar` under `--features scalar` or on a target with neither. The
 /// kernels share their names with the scalars in this module, so the module qualifier
 /// has to stay at each site.
 use crate::simd::{detect_cpu_features, kernels};
 
-// Core Functions
-#[inline]
-pub(crate) fn stamp_dst_planes(
-    pDec: &mut crate::decoder::picture::SPicture,
-    sFrameCrop: &crate::decoder::parameter_sets::SPosOffset,
-    ppDst: &mut [*mut u8; 3],
-    pDstInfo: &mut SBufferInfo,
-) -> Option<crate::decoder::decoder_context::OutputPicRef> {
-    let stride0 = pDec.linesize(0);
-    let stride1 = pDec.linesize(1);
-    let crop0 = (sFrameCrop.iTopOffset * 2 * stride0 + sFrameCrop.iLeftOffset * 2) as usize;
-    let crop1 = (sFrameCrop.iTopOffset * stride1 + sFrameCrop.iLeftOffset) as usize;
-
-    ppDst[0] = pDec.data_ptr(0);
-    ppDst[1] = pDec.data_ptr(1);
-    ppDst[2] = pDec.data_ptr(2);
-
-    if !ppDst[0].is_null() {
-        ppDst[0] = ppDst[0].wrapping_add(crop0);
-    }
-    if !ppDst[1].is_null() {
-        ppDst[1] = ppDst[1].wrapping_add(crop1);
-    }
-    if !ppDst[2].is_null() {
-        ppDst[2] = ppDst[2].wrapping_add(crop1);
-    }
-
-    pDstInfo.pDst[..3].copy_from_slice(&ppDst[..3]);
-
-    let id = pDec.pic_id()?;
-    if ppDst[0].is_null() {
-        return None;
-    }
-    Some(crate::decoder::decoder_context::OutputPicRef {
-        id,
-        dst: pDstInfo.pDst.map(|p| p as usize),
-        offsets: [
-            pDec.plane(0).origin().checked_add(crop0)?,
-            pDec.plane(1).origin().checked_add(crop1)?,
-            pDec.plane(2).origin().checked_add(crop1)?,
-        ],
-    })
-}
-
-pub fn DecodeFrameConstruction(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_frame_construction_common(
     pCtx: &mut SWelsDecoderContext,
-    pCurDq: Option<&DqLayerState>,
-    ppDst: &mut [*mut u8; 3],
+    entry: &mut DpbEntry,
+    mb_w: usize,
+    mb_h: usize,
+    qp_stats: FrameQpStats,
+    b_new_seq_begin: bool,
+    update_ctx_crop: Option<SPosOffset>,
+    effective_crop: Option<SPosOffset>,
+    idr_flag: bool,
+    total_mb_rec: i32,
+    mb_eced_num: i32,
+    mb_eced_prop_num: i32,
+    slice_recon_damaged: bool,
+    stamp_planes: bool,
+    ppDst: &mut [*const u8; 3],
     pDstInfo: &mut SBufferInfo,
 ) -> i32 {
-    let Some(pCurDq) = pCurDq else {
-        return ERR_INFO_INVALID_PTR;
-    };
-    if dec_pic(&mut pCtx.pPicBuff, pCtx.pDec).is_none() {
-        return ERR_INFO_INVALID_PTR;
-    }
-
-    let kiWidth = pCurDq.iMbWidth << 4;
-    let kiHeight = pCurDq.iMbHeight << 4;
-    let kiTotalNumMbInCurLayer = pCurDq.iMbWidth * pCurDq.iMbHeight;
+    let kiWidth = (mb_w as i32) << 4;
+    let kiHeight = (mb_h as i32) << 4;
+    let kiTotalNumMbInCurLayer = (mb_w * mb_h) as i32;
     let mut bFrameCompleteFlag = true;
 
-    if pCtx.bNewSeqBegin {
-        let sFrameCrop = sps_of(
-            &pCtx.sSpsPpsCtx,
-            pCurDq
-                .sLayerInfo
-                .sSliceInLayer
-                .sSliceHeaderExt
-                .sSliceHeader
-                .sps_ref,
-        )
-        .map(|sps| sps.sFrameCrop);
-        if let Some(sFrameCrop) = sFrameCrop {
-            pCtx.sFrameCrop = sFrameCrop;
+    if b_new_seq_begin {
+        if let Some(crop) = update_ctx_crop {
+            pCtx.sFrameCrop = crop;
         }
         // Clear `bParamSetsLostFlag` once an IDR or complete picture is reconstructed.
         pCtx.bParamSetsLostFlag = false;
-        if pCtx.iTotalNumMbRec == kiTotalNumMbInCurLayer {
+        if total_mb_rec == kiTotalNumMbInCurLayer {
             pCtx.bPrintFrameErrorTraceFlag = true;
             pCtx.iIgnoredErrorInfoPacketCount = 0;
         }
     }
 
-    let kiActualWidth = kiWidth - (pCtx.sFrameCrop.iLeftOffset + pCtx.sFrameCrop.iRightOffset) * 2;
-    let kiActualHeight =
-        kiHeight - (pCtx.sFrameCrop.iTopOffset + pCtx.sFrameCrop.iBottomOffset) * 2;
+    let crop = effective_crop.unwrap_or(pCtx.sFrameCrop);
+    let kiActualWidth = kiWidth.saturating_sub(
+        crop.iLeftOffset
+            .saturating_add(crop.iRightOffset)
+            .saturating_mul(2),
+    );
+    let kiActualHeight = kiHeight.saturating_sub(
+        crop.iTopOffset
+            .saturating_add(crop.iBottomOffset)
+            .saturating_mul(2),
+    );
+    if crop.iLeftOffset < 0
+        || crop.iRightOffset < 0
+        || crop.iTopOffset < 0
+        || crop.iBottomOffset < 0
+        || kiActualWidth <= 0
+        || kiActualHeight <= 0
+    {
+        pCtx.iTotalNumMbRec = 0;
+        pCtx.last_output_pic = None;
+        *ppDst = [std::ptr::null(); 3];
+        pDstInfo.pDst = [std::ptr::null(); 3];
+        pDstInfo.iBufferStatus = 0;
+        pCtx.iErrorCode |= dsBitstreamError;
+        return ERR_INFO_INVALID_PARAM;
+    }
 
     if pCtx.pParam.eEcActiveIdc == ERROR_CON_DISABLE {
         {
@@ -1011,10 +1483,154 @@ pub fn DecodeFrameConstruction(
                 stat.uiHeight = kiActualHeight as u32;
             }
         }
-        UpdateDecStatNoFreezingInfo(pCtx, Some(pCurDq));
+        update_dec_stat_from_qp_stats(
+            &mut pCtx.pDecoderStatistics,
+            true,
+            false,
+            Some(qp_stats),
+            true,
+            entry.is_complete,
+        );
     }
 
+    if total_mb_rec != kiTotalNumMbInCurLayer {
+        bFrameCompleteFlag = false;
+        if pCtx.bInstantDecFlag {
+            return ERR_INFO_MB_NUM_INADEQUATE;
+        }
+    } else if idr_flag && pCtx.iErrorCode == dsErrorFree && !slice_recon_damaged {
+        entry.is_complete = true;
+        pCtx.bFreezeOutput = false;
+    }
+
+    pCtx.iTotalNumMbRec = 0;
+
+    pDstInfo.uiOutYuvTimeStamp = entry.timestamp;
+    pDstInfo.UsrData.sys_mut().iFormat = videoFormatI420;
+    pDstInfo.UsrData.sys_mut().iWidth = kiActualWidth;
+    pDstInfo.UsrData.sys_mut().iHeight = kiActualHeight;
+    pDstInfo.UsrData.sys_mut().iStride[0] = entry.pic.linesize(0);
+    pDstInfo.UsrData.sys_mut().iStride[1] = entry.pic.linesize(1);
+    if stamp_planes {
+        let out_ref = stamp_dst_planes_reader(&entry.pic, &crop, ppDst, pDstInfo);
+        pCtx.last_output_pic = out_ref;
+        if pCtx.last_output_pic.is_none() {
+            pCtx.iErrorCode |= dsBitstreamError;
+            return ERR_INFO_INVALID_PARAM;
+        }
+    }
+    pDstInfo.iBufferStatus = 1;
+
+    let bOutResChange = pCtx.iLastImgWidthInPixel != pDstInfo.UsrData.sys().iWidth
+        || pCtx.iLastImgHeightInPixel != pDstInfo.UsrData.sys().iHeight;
+    pCtx.iLastImgWidthInPixel = pDstInfo.UsrData.sys().iWidth;
+    pCtx.iLastImgHeightInPixel = pDstInfo.UsrData.sys().iHeight;
+
+    if pCtx.pParam.eEcActiveIdc == ERROR_CON_DISABLE {
+        pDstInfo.iBufferStatus = (bFrameCompleteFlag && entry.is_complete) as i32;
+    } else if pCtx.pParam.eEcActiveIdc == ERROR_CON_SLICE_COPY_CROSS_IDR_FREEZE_RES_CHANGE
+        || pCtx.pParam.eEcActiveIdc == ERROR_CON_SLICE_MV_COPY_CROSS_IDR_FREEZE_RES_CHANGE
+            && pCtx.iErrorCode != dsErrorFree
+            && bOutResChange
+    {
+        pCtx.bFreezeOutput = true;
+    }
+
+    if pDstInfo.iBufferStatus == 0 {
+        if !bFrameCompleteFlag {
+            pCtx.iErrorCode |= dsBitstreamError;
+        }
+        return ERR_INFO_MB_NUM_INADEQUATE;
+    }
+
+    if pCtx.bFreezeOutput {
+        pDstInfo.iBufferStatus = 0;
+    }
+
+    pCtx.iMbEcedNum = mb_eced_num;
+    pCtx.iMbNum = entry.mb_num;
+    pCtx.iMbEcedPropNum = mb_eced_prop_num;
+
+    if pCtx.pParam.eEcActiveIdc != ERROR_CON_DISABLE {
+        if pDstInfo.iBufferStatus != 0 {
+            let stat = &mut pCtx.pDecoderStatistics;
+            if stat.uiWidth != kiActualWidth as u32 || stat.uiHeight != kiActualHeight as u32 {
+                stat.uiResolutionChangeTimes += 1;
+                stat.uiWidth = kiActualWidth as u32;
+                stat.uiHeight = kiActualHeight as u32;
+            }
+        }
+        update_dec_stat_from_qp_stats(
+            &mut pCtx.pDecoderStatistics,
+            false,
+            pCtx.bFreezeOutput,
+            Some(qp_stats),
+            pDstInfo.iBufferStatus != 0,
+            entry.is_complete,
+        );
+    }
+
+    ERR_NONE
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_frame_construction(
+    pCtx: &mut SWelsDecoderContext,
+    entry: &mut DpbEntry,
+    last_sps_ref: Option<SpsRef>,
+    idr_flag: bool,
+    mb_eced_num: i32,
+    mb_eced_prop_num: i32,
+    slice_recon_damaged: bool,
+    ppDst: &mut [*const u8; 3],
+    pDstInfo: &mut SBufferInfo,
+) -> i32 {
     if pCtx.pParam.bParseOnly {
+        let (kiWidth, kiHeight, kiTotalNumMbInCurLayer) = {
+            let pCurDq = &pCtx.inline_worker.dq;
+            (
+                pCurDq.iMbWidth << 4,
+                pCurDq.iMbHeight << 4,
+                pCurDq.iMbWidth * pCurDq.iMbHeight,
+            )
+        };
+        if pCtx.bNewSeqBegin {
+            let sFrameCrop = sps_of(&pCtx.sSpsPpsCtx, last_sps_ref).map(|sps| sps.sFrameCrop);
+            if let Some(sFrameCrop) = sFrameCrop {
+                pCtx.sFrameCrop = sFrameCrop;
+            }
+            pCtx.bParamSetsLostFlag = false;
+            if pCtx.iTotalNumMbRec == kiTotalNumMbInCurLayer {
+                pCtx.bPrintFrameErrorTraceFlag = true;
+                pCtx.iIgnoredErrorInfoPacketCount = 0;
+            }
+        }
+        let kiActualWidth =
+            kiWidth - (pCtx.sFrameCrop.iLeftOffset + pCtx.sFrameCrop.iRightOffset) * 2;
+        let kiActualHeight =
+            kiHeight - (pCtx.sFrameCrop.iTopOffset + pCtx.sFrameCrop.iBottomOffset) * 2;
+        let qp_stats = compute_frame_qp_stats(
+            pCtx.pParam.eEcActiveIdc == ERROR_CON_DISABLE,
+            &pCtx.inline_worker.dq,
+        );
+        if pCtx.pParam.eEcActiveIdc == ERROR_CON_DISABLE {
+            {
+                let stat = &mut pCtx.pDecoderStatistics;
+                if stat.uiWidth != kiActualWidth as u32 || stat.uiHeight != kiActualHeight as u32 {
+                    stat.uiResolutionChangeTimes += 1;
+                    stat.uiWidth = kiActualWidth as u32;
+                    stat.uiHeight = kiActualHeight as u32;
+                }
+            }
+            update_dec_stat_from_qp_stats(
+                &mut pCtx.pDecoderStatistics,
+                true,
+                false,
+                Some(qp_stats),
+                true,
+                entry.is_complete,
+            );
+        }
         if pCtx.iErrorCode == dsErrorFree {
             let sps_dims = active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps).map(|sps| {
                 (
@@ -1198,9 +1814,7 @@ pub fn DecodeFrameConstruction(
                     pCtx.bFrameFinish = true;
                 } else if pCtx.iTotalNumMbRec != 0 {
                     pCtx.bFramePending = true;
-                    if let Some(pic) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec) {
-                        pic.bIsComplete = false;
-                    }
+                    entry.is_complete = false;
                     pCtx.bFrameFinish = false;
                     pCtx.iErrorCode |= dsFramePending;
                     return ERR_INFO_PARSEONLY_PENDING;
@@ -1218,81 +1832,39 @@ pub fn DecodeFrameConstruction(
         return ERR_NONE;
     }
 
-    let Some(pic) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec) else {
-        return ERR_INFO_INVALID_PTR;
+    let (mb_w, mb_h) = (
+        pCtx.inline_worker.dq.iMbWidth.max(0) as usize,
+        pCtx.inline_worker.dq.iMbHeight.max(0) as usize,
+    );
+    let qp_stats = compute_frame_qp_stats(
+        pCtx.pParam.eEcActiveIdc == ERROR_CON_DISABLE,
+        &pCtx.inline_worker.dq,
+    );
+    let b_new_seq_begin = pCtx.bNewSeqBegin;
+    let update_ctx_crop = if b_new_seq_begin {
+        sps_of(&pCtx.sSpsPpsCtx, last_sps_ref).map(|sps| sps.sFrameCrop)
+    } else {
+        None
     };
-
-    if pCtx.iTotalNumMbRec != kiTotalNumMbInCurLayer {
-        bFrameCompleteFlag = false;
-        if pCtx.bInstantDecFlag {
-            return ERR_INFO_MB_NUM_INADEQUATE;
-        }
-    } else if pCurDq.sLayerInfo.sNalHeaderExt.bIdrFlag
-        && pCtx.iErrorCode == dsErrorFree
-        && !pic.bSliceReconDamaged
-    {
-        pic.bIsComplete = true;
-        pCtx.bFreezeOutput = false;
-    }
-
-    pCtx.iTotalNumMbRec = 0;
-
-    pDstInfo.uiOutYuvTimeStamp = pic.uiTimeStamp;
-    pDstInfo.UsrData.sys_mut().iFormat = videoFormatI420;
-    pDstInfo.UsrData.sys_mut().iWidth = kiActualWidth;
-    pDstInfo.UsrData.sys_mut().iHeight = kiActualHeight;
-    pDstInfo.UsrData.sys_mut().iStride[0] = pic.linesize(0);
-    pDstInfo.UsrData.sys_mut().iStride[1] = pic.linesize(1);
-    let sFrameCrop = pCtx.sFrameCrop;
-    let out_ref = stamp_dst_planes(pic, &sFrameCrop, ppDst, pDstInfo);
-    pCtx.last_output_pic = out_ref;
-    pDstInfo.iBufferStatus = 1;
-
-    let bOutResChange = pCtx.iLastImgWidthInPixel != pDstInfo.UsrData.sys().iWidth
-        || pCtx.iLastImgHeightInPixel != pDstInfo.UsrData.sys().iHeight;
-    pCtx.iLastImgWidthInPixel = pDstInfo.UsrData.sys().iWidth;
-    pCtx.iLastImgHeightInPixel = pDstInfo.UsrData.sys().iHeight;
-
-    if pCtx.pParam.eEcActiveIdc == ERROR_CON_DISABLE {
-        pDstInfo.iBufferStatus = (bFrameCompleteFlag && pic.bIsComplete) as i32;
-    } else if pCtx.pParam.eEcActiveIdc == ERROR_CON_SLICE_COPY_CROSS_IDR_FREEZE_RES_CHANGE
-        || pCtx.pParam.eEcActiveIdc == ERROR_CON_SLICE_MV_COPY_CROSS_IDR_FREEZE_RES_CHANGE
-            && pCtx.iErrorCode != dsErrorFree
-            && bOutResChange
-    {
-        pCtx.bFreezeOutput = true;
-    }
-
-    if pDstInfo.iBufferStatus == 0 {
-        if !bFrameCompleteFlag {
-            pCtx.iErrorCode |= dsBitstreamError;
-        }
-        return ERR_INFO_MB_NUM_INADEQUATE;
-    }
-
-    if pCtx.bFreezeOutput {
-        pDstInfo.iBufferStatus = 0;
-    }
-
-    pCtx.iMbEcedNum = pic.iMbEcedNum;
-    pCtx.iMbNum = pic.iMbNum;
-    pCtx.iMbEcedPropNum = pic.iMbEcedPropNum;
-
-    if pCtx.pParam.eEcActiveIdc != ERROR_CON_DISABLE {
-        if pDstInfo.iBufferStatus != 0 {
-            {
-                let stat = &mut pCtx.pDecoderStatistics;
-                if stat.uiWidth != kiActualWidth as u32 || stat.uiHeight != kiActualHeight as u32 {
-                    stat.uiResolutionChangeTimes += 1;
-                    stat.uiWidth = kiActualWidth as u32;
-                    stat.uiHeight = kiActualHeight as u32;
-                }
-            }
-        }
-        UpdateDecStat(pCtx, Some(pCurDq), pDstInfo.iBufferStatus != 0);
-    }
-
-    ERR_NONE
+    let total_mb_rec = pCtx.iTotalNumMbRec;
+    finish_frame_construction_common(
+        pCtx,
+        entry,
+        mb_w,
+        mb_h,
+        qp_stats,
+        b_new_seq_begin,
+        update_ctx_crop,
+        None,
+        idr_flag,
+        total_mb_rec,
+        mb_eced_num,
+        mb_eced_prop_num,
+        slice_recon_damaged,
+        true,
+        ppDst,
+        pDstInfo,
+    )
 }
 
 #[inline]
@@ -1323,20 +1895,6 @@ pub fn HandleReferenceLostL0(pCtx: &mut SWelsDecoderContext) {
 #[inline]
 pub fn HandleReferenceLost(pCtx: &mut SWelsDecoderContext) {
     pCtx.iErrorCode |= dsRefLost;
-}
-
-#[inline]
-pub fn WelsDecodeConstructSlice(
-    pCtx: &mut SWelsDecoderContext,
-    pCurDqLayer: Option<&mut DqLayerState>,
-) -> i32 {
-    {
-        let iRet = WelsTargetSliceConstruction(pCtx, pCurDqLayer);
-        if iRet != ERR_NONE {
-            HandleReferenceLostL0(pCtx);
-        }
-        iRet
-    }
 }
 
 pub fn ParsePredWeightedTable(
@@ -1470,77 +2028,6 @@ pub fn ParsePredWeightedTable(
             }
         }
         ERR_NONE
-    }
-}
-
-pub fn CreateImplicitWeightTable(
-    pCtx: &mut SWelsDecoderContext,
-    pCurDqLayer: Option<&mut DqLayerState>,
-) {
-    let Some(pCurDqLayer) = pCurDqLayer else {
-        return;
-    };
-    let (pps_id, iPoc, uiRefCount) = {
-        let pSliceHeader = &pCurDqLayer
-            .sLayerInfo
-            .sSliceInLayer
-            .sSliceHeaderExt
-            .sSliceHeader;
-        (
-            pSliceHeader.pps_id,
-            pSliceHeader.iPicOrderCnt,
-            pSliceHeader.uiRefCount,
-        )
-    };
-    let Some(uiWeightedBipredIdc) =
-        pps_of(&pCtx.sSpsPpsCtx, pps_id).map(|pps| pps.uiWeightedBipredIdc)
-    else {
-        return;
-    };
-
-    if pCurDqLayer.bUseWeightedBiPredIdc && uiWeightedBipredIdc == 2 {
-        let ref0 = ref_pic(&pCtx.pPicBuff, &pCtx.sRefPic, LIST_0, 0);
-        let ref1 = ref_pic(&pCtx.pPicBuff, &pCtx.sRefPic, LIST_1, 0);
-        if let (Some(ref0), Some(ref1)) = (ref0, ref1) {
-            if uiRefCount[0] == 1
-                && uiRefCount[1] == 1
-                && (ref0.iFramePoc as i64 + ref1.iFramePoc as i64 == 2 * (iPoc as i64))
-            {
-                pCurDqLayer.bUseWeightedBiPredIdc = false;
-                return;
-            }
-        }
-
-        if let Some(pred_weight_table) = pCurDqLayer.sPredWeightTable.as_mut() {
-            pred_weight_table.uiLumaLog2WeightDenom = 5;
-            pred_weight_table.uiChromaLog2WeightDenom = 5;
-            for iRef0 in 0..(uiRefCount[0] as usize) {
-                let ref0_poc = ref_pic(&pCtx.pPicBuff, &pCtx.sRefPic, LIST_0, iRef0)
-                    .map(|p| (p.iFramePoc, p.bIsLongRef));
-                if let Some((iPoc0, bIsLongRef0)) = ref0_poc {
-                    for iRef1 in 0..(uiRefCount[1] as usize) {
-                        let ref1_poc = ref_pic(&pCtx.pPicBuff, &pCtx.sRefPic, LIST_1, iRef1)
-                            .map(|p| (p.iFramePoc, p.bIsLongRef));
-                        if let Some((iPoc1, bIsLongRef1)) = ref1_poc {
-                            pred_weight_table.iImplicitWeight[iRef0][iRef1] = 32;
-                            if !bIsLongRef0 && !bIsLongRef1 {
-                                let iTd = ((iPoc1 as i64) - (iPoc0 as i64)).clamp(-128, 127) as i32;
-                                if iTd != 0 {
-                                    let iTb =
-                                        ((iPoc as i64) - (iPoc0 as i64)).clamp(-128, 127) as i32;
-                                    let iTx = (16384 + (WELS_ABS(iTd) >> 1)) / iTd;
-                                    let iDistScaleFactor = (iTb * iTx + 32) >> 8;
-                                    if iDistScaleFactor >= -64 && iDistScaleFactor <= 128 {
-                                        pred_weight_table.iImplicitWeight[iRef0][iRef1] =
-                                            64 - iDistScaleFactor;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -1818,124 +2305,113 @@ pub fn ExpandBsLenBuffer(pCtx: &mut SWelsDecoderContext, kiCurrLen: i32) -> i32 
     ERR_NONE
 }
 
-pub fn WelsInitDecoderFuncs(pCtx: &mut SWelsDecoderContext) {
-    {
-        let cpu_flag = pCtx.uiCpuFlag;
+pub(crate) fn init_worker_funcs(ws: &mut WorkerState, cpu_flag: u32) {
+    // 3. IDCT Inverse Transform
+    ws.idct_res_add_pred_func = Some(idct_res_add_pred_c);
+    ws.idct_res_add_pred_func8x8 = Some(idct_res_add_pred8x8_c);
+    ws.idct_four_res_add_pred_func = Some(idct_four_res_add_pred_c);
 
-        // 3. IDCT Inverse Transform
-        pCtx.pIdctResAddPredFunc = Some(idct_res_add_pred_c);
-        pCtx.pIdctResAddPredFunc8x8 = Some(idct_res_add_pred8x8_c);
-        pCtx.pIdctFourResAddPredFunc = Some(idct_four_res_add_pred_c);
-
-        if (cpu_flag & WELS_CPU_SSE2) != 0 {
-            pCtx.pIdctResAddPredFunc = Some(kernels::dct::idct_res_add_pred);
-            pCtx.pIdctResAddPredFunc8x8 = Some(kernels::dct::idct_res_add_pred8x8);
-            pCtx.pIdctFourResAddPredFunc = Some(kernels::dct::idct_four_res_add_pred);
-        }
-
-        // 4. Intra Prediction
-        pCtx.pGetI4x4LumaPredFunc = [
-            Some(i4x4_luma_pred_v),
-            Some(i4x4_luma_pred_h),
-            Some(i4x4_luma_pred_dc),
-            Some(i4x4_luma_pred_ddl),
-            Some(i4x4_luma_pred_ddr),
-            Some(i4x4_luma_pred_vr),
-            Some(i4x4_luma_pred_hd),
-            Some(i4x4_luma_pred_vl),
-            Some(i4x4_luma_pred_hu),
-            Some(i4x4_luma_pred_dc_left),
-            Some(i4x4_luma_pred_dc_top),
-            Some(i4x4_luma_pred_dc_na),
-            Some(i4x4_luma_pred_ddl_top),
-            Some(i4x4_luma_pred_vl_top),
-        ];
-
-        pCtx.pGetI16x16LumaPredFunc = [
-            Some(i16x16_luma_pred_v),
-            Some(i16x16_luma_pred_h),
-            Some(i16x16_luma_pred_dc),
-            Some(i16x16_luma_pred_plane),
-            Some(i16x16_luma_pred_dc_left),
-            Some(i16x16_luma_pred_dc_top),
-            Some(i16x16_luma_pred_dc_na),
-        ];
-
-        pCtx.pGetIChromaPredFunc = [
-            Some(chroma_pred_dc),
-            Some(chroma_pred_h),
-            Some(chroma_pred_v),
-            Some(chroma_pred_plane),
-            Some(chroma_pred_dc_left),
-            Some(chroma_pred_dc_top),
-            Some(chroma_pred_dc_na),
-        ];
-
-        pCtx.pGetI8x8LumaPredFunc = [
-            Some(i8x8_luma_pred_v),
-            Some(i8x8_luma_pred_h),
-            Some(i8x8_luma_pred_dc),
-            Some(i8x8_luma_pred_ddl),
-            Some(i8x8_luma_pred_ddr),
-            Some(i8x8_luma_pred_vr),
-            Some(i8x8_luma_pred_hd),
-            Some(i8x8_luma_pred_vl),
-            Some(i8x8_luma_pred_hu),
-            Some(i8x8_luma_pred_dc_left),
-            Some(i8x8_luma_pred_dc_top),
-            Some(i8x8_luma_pred_dc_na),
-            Some(i8x8_luma_pred_ddl_top),
-            Some(i8x8_luma_pred_vl_top),
-        ];
-
-        // The vector predictors, for the slots that have one. `WELS_CPU_SSE2` names the
-        // slot, not the instruction set: the aarch64 kernel set reports it too, so this
-        // one test installs the SSE2 kernels on x86_64 and the NEON kernels on aarch64.
-        //
-        // The slots left scalar are the ones with nothing to vectorize — the DC fills
-        // with no neighbour to average (`DC_128`, chroma `DC_L`) and the 4x4 `*_TOP`
-        // variants, which upstream also leaves in C on x86.
-        if (cpu_flag & WELS_CPU_SSE2) != 0 {
-            use crate::decoder::decoder_context::{
-                C_PRED_DC, C_PRED_DC_T, C_PRED_H, C_PRED_P, C_PRED_V, I4_PRED_DC, I4_PRED_DDL,
-                I4_PRED_DDR, I4_PRED_H, I4_PRED_HD, I4_PRED_HU, I4_PRED_V, I4_PRED_VL, I4_PRED_VR,
-                I16_PRED_DC, I16_PRED_DC_128, I16_PRED_DC_L, I16_PRED_DC_T, I16_PRED_H, I16_PRED_P,
-                I16_PRED_V,
-            };
-            use kernels::intra_pred::*;
-
-            pCtx.pGetI16x16LumaPredFunc[I16_PRED_V] = Some(dec_i16x16_luma_pred_v);
-            pCtx.pGetI16x16LumaPredFunc[I16_PRED_H] = Some(dec_i16x16_luma_pred_h);
-            pCtx.pGetI16x16LumaPredFunc[I16_PRED_DC] = Some(dec_i16x16_luma_pred_dc);
-            pCtx.pGetI16x16LumaPredFunc[I16_PRED_P] = Some(dec_i16x16_luma_pred_plane);
-            pCtx.pGetI16x16LumaPredFunc[I16_PRED_DC_T] = Some(dec_i16x16_luma_pred_dc_top);
-            pCtx.pGetI16x16LumaPredFunc[I16_PRED_DC_L] = Some(dec_i16x16_luma_pred_dc_left);
-            pCtx.pGetI16x16LumaPredFunc[I16_PRED_DC_128] = Some(dec_i16x16_luma_pred_dc_na);
-
-            pCtx.pGetIChromaPredFunc[C_PRED_DC] = Some(dec_chroma_pred_dc);
-            pCtx.pGetIChromaPredFunc[C_PRED_H] = Some(dec_chroma_pred_h);
-            pCtx.pGetIChromaPredFunc[C_PRED_V] = Some(dec_chroma_pred_v);
-            pCtx.pGetIChromaPredFunc[C_PRED_P] = Some(dec_chroma_pred_plane);
-            pCtx.pGetIChromaPredFunc[C_PRED_DC_T] = Some(dec_chroma_pred_dc_top);
-
-            pCtx.pGetI4x4LumaPredFunc[I4_PRED_V] = Some(dec_i4x4_luma_pred_v);
-            pCtx.pGetI4x4LumaPredFunc[I4_PRED_H] = Some(dec_i4x4_luma_pred_h);
-            pCtx.pGetI4x4LumaPredFunc[I4_PRED_DC] = Some(dec_i4x4_luma_pred_dc);
-            pCtx.pGetI4x4LumaPredFunc[I4_PRED_DDL] = Some(dec_i4x4_luma_pred_ddl);
-            pCtx.pGetI4x4LumaPredFunc[I4_PRED_DDR] = Some(dec_i4x4_luma_pred_ddr);
-            pCtx.pGetI4x4LumaPredFunc[I4_PRED_VR] = Some(dec_i4x4_luma_pred_vr);
-            pCtx.pGetI4x4LumaPredFunc[I4_PRED_HD] = Some(dec_i4x4_luma_pred_hd);
-            pCtx.pGetI4x4LumaPredFunc[I4_PRED_VL] = Some(dec_i4x4_luma_pred_vl);
-            pCtx.pGetI4x4LumaPredFunc[I4_PRED_HU] = Some(dec_i4x4_luma_pred_hu);
-        }
+    if (cpu_flag & WELS_CPU_SSE2) != 0 {
+        ws.idct_res_add_pred_func = Some(kernels::dct::idct_res_add_pred);
+        ws.idct_res_add_pred_func8x8 = Some(kernels::dct::idct_res_add_pred8x8);
+        ws.idct_four_res_add_pred_func = Some(kernels::dct::idct_four_res_add_pred);
     }
-}
 
-/// Detected host CPU core count. `GetCPUCount` in `decoder.cpp`.
-pub fn GetCPUCount() -> i32 {
-    std::thread::available_parallelism()
-        .map(|n| n.get().min(i32::MAX as usize) as i32)
-        .unwrap_or(1)
+    // 4. Intra Prediction
+    ws.i4x4_luma_pred_func = [
+        Some(i4x4_luma_pred_v),
+        Some(i4x4_luma_pred_h),
+        Some(i4x4_luma_pred_dc),
+        Some(i4x4_luma_pred_ddl),
+        Some(i4x4_luma_pred_ddr),
+        Some(i4x4_luma_pred_vr),
+        Some(i4x4_luma_pred_hd),
+        Some(i4x4_luma_pred_vl),
+        Some(i4x4_luma_pred_hu),
+        Some(i4x4_luma_pred_dc_left),
+        Some(i4x4_luma_pred_dc_top),
+        Some(i4x4_luma_pred_dc_na),
+        Some(i4x4_luma_pred_ddl_top),
+        Some(i4x4_luma_pred_vl_top),
+    ];
+
+    ws.i16x16_luma_pred_func = [
+        Some(i16x16_luma_pred_v),
+        Some(i16x16_luma_pred_h),
+        Some(i16x16_luma_pred_dc),
+        Some(i16x16_luma_pred_plane),
+        Some(i16x16_luma_pred_dc_left),
+        Some(i16x16_luma_pred_dc_top),
+        Some(i16x16_luma_pred_dc_na),
+    ];
+
+    ws.ichroma_pred_func = [
+        Some(chroma_pred_dc),
+        Some(chroma_pred_h),
+        Some(chroma_pred_v),
+        Some(chroma_pred_plane),
+        Some(chroma_pred_dc_left),
+        Some(chroma_pred_dc_top),
+        Some(chroma_pred_dc_na),
+    ];
+
+    ws.i8x8_luma_pred_func = [
+        Some(i8x8_luma_pred_v),
+        Some(i8x8_luma_pred_h),
+        Some(i8x8_luma_pred_dc),
+        Some(i8x8_luma_pred_ddl),
+        Some(i8x8_luma_pred_ddr),
+        Some(i8x8_luma_pred_vr),
+        Some(i8x8_luma_pred_hd),
+        Some(i8x8_luma_pred_vl),
+        Some(i8x8_luma_pred_hu),
+        Some(i8x8_luma_pred_dc_left),
+        Some(i8x8_luma_pred_dc_top),
+        Some(i8x8_luma_pred_dc_na),
+        Some(i8x8_luma_pred_ddl_top),
+        Some(i8x8_luma_pred_vl_top),
+    ];
+
+    // The vector predictors, for the slots that have one. `WELS_CPU_SSE2` names the
+    // slot, not the instruction set: the aarch64 kernel set reports it too, so this
+    // one test installs the SSE2 kernels on x86_64 and the NEON kernels on aarch64.
+    //
+    // The slots left scalar are the ones with nothing to vectorize — the DC fills
+    // with no neighbour to average (`DC_128`, chroma `DC_L`) and the 4x4 `*_TOP`
+    // variants, which upstream also leaves in C on x86.
+    if (cpu_flag & WELS_CPU_SSE2) != 0 {
+        use crate::decoder::decoder_context::{
+            C_PRED_DC, C_PRED_DC_T, C_PRED_H, C_PRED_P, C_PRED_V, I4_PRED_DC, I4_PRED_DDL,
+            I4_PRED_DDR, I4_PRED_H, I4_PRED_HD, I4_PRED_HU, I4_PRED_V, I4_PRED_VL, I4_PRED_VR,
+            I16_PRED_DC, I16_PRED_DC_128, I16_PRED_DC_L, I16_PRED_DC_T, I16_PRED_H, I16_PRED_P,
+            I16_PRED_V,
+        };
+        use kernels::intra_pred::*;
+
+        ws.i16x16_luma_pred_func[I16_PRED_V] = Some(dec_i16x16_luma_pred_v);
+        ws.i16x16_luma_pred_func[I16_PRED_H] = Some(dec_i16x16_luma_pred_h);
+        ws.i16x16_luma_pred_func[I16_PRED_DC] = Some(dec_i16x16_luma_pred_dc);
+        ws.i16x16_luma_pred_func[I16_PRED_P] = Some(dec_i16x16_luma_pred_plane);
+        ws.i16x16_luma_pred_func[I16_PRED_DC_T] = Some(dec_i16x16_luma_pred_dc_top);
+        ws.i16x16_luma_pred_func[I16_PRED_DC_L] = Some(dec_i16x16_luma_pred_dc_left);
+        ws.i16x16_luma_pred_func[I16_PRED_DC_128] = Some(dec_i16x16_luma_pred_dc_na);
+
+        ws.ichroma_pred_func[C_PRED_DC] = Some(dec_chroma_pred_dc);
+        ws.ichroma_pred_func[C_PRED_H] = Some(dec_chroma_pred_h);
+        ws.ichroma_pred_func[C_PRED_V] = Some(dec_chroma_pred_v);
+        ws.ichroma_pred_func[C_PRED_P] = Some(dec_chroma_pred_plane);
+        ws.ichroma_pred_func[C_PRED_DC_T] = Some(dec_chroma_pred_dc_top);
+
+        ws.i4x4_luma_pred_func[I4_PRED_V] = Some(dec_i4x4_luma_pred_v);
+        ws.i4x4_luma_pred_func[I4_PRED_H] = Some(dec_i4x4_luma_pred_h);
+        ws.i4x4_luma_pred_func[I4_PRED_DC] = Some(dec_i4x4_luma_pred_dc);
+        ws.i4x4_luma_pred_func[I4_PRED_DDL] = Some(dec_i4x4_luma_pred_ddl);
+        ws.i4x4_luma_pred_func[I4_PRED_DDR] = Some(dec_i4x4_luma_pred_ddr);
+        ws.i4x4_luma_pred_func[I4_PRED_VR] = Some(dec_i4x4_luma_pred_vr);
+        ws.i4x4_luma_pred_func[I4_PRED_HD] = Some(dec_i4x4_luma_pred_hd);
+        ws.i4x4_luma_pred_func[I4_PRED_VL] = Some(dec_i4x4_luma_pred_vl);
+        ws.i4x4_luma_pred_func[I4_PRED_HU] = Some(dec_i4x4_luma_pred_hu);
+    }
 }
 
 /// Detects SIMD hardware capabilities. `WelsCPUFeatureDetect` in `decoder.cpp`.
@@ -1966,10 +2442,11 @@ pub fn WelsDecoderDefaults(pCtx: &mut SWelsDecoderContext, pLogCtx: Option<&SLog
         info.iPrevFrameNum = -1;
     }
     pCtx.iErrorCode = ERR_NONE;
-    pCtx.pDec = None;
+    pCtx.inline_partial = None;
     pCtx.last_output_pic = None;
     WelsResetRefPic(pCtx);
     pCtx.pPicBuff = None;
+    pCtx.reorder_queue.reset();
     {
         let info = &mut pCtx.pLastDecPicInfo;
         info.pPreviousDecodedPictureInDpb = None;
@@ -1979,7 +2456,7 @@ pub fn WelsDecoderDefaults(pCtx: &mut SWelsDecoderContext, pLogCtx: Option<&SLog
         stat.iAvgLumaQp = -1;
         stat.iStatisticsLogInterval = 1000;
     }
-    pCtx.bUseScalingList = false;
+    pCtx.inline_worker.use_scaling_list = false;
     pCtx.iFeedbackNalRefIdc = -1;
     {
         let info = &mut pCtx.pLastDecPicInfo;
@@ -2036,32 +2513,6 @@ pub fn WelsDecoderLastDecPicInfoDefaults(
     sLastDecPicInfo.pPreviousDecodedPictureInDpb = None;
     sLastDecPicInfo.iPrevFrameNum = -1;
     sLastDecPicInfo.bLastHasMmco5 = false;
-}
-
-/// Resets the picture reordering buffer list. `ResetReorderingPictureBuffers` in
-/// `decoder.cpp`. `iLargestBufferedPicIndex + 1` is clamped to the array's length.
-pub fn ResetReorderingPictureBuffers(
-    pPictReoderingStatus: &mut SPictReoderingStatus,
-    pPictInfo: &mut [SPictInfo; PICT_INFO_LIST_SIZE],
-    fullReset: bool,
-) {
-    let pictInfoListCount = if fullReset {
-        pPictInfo.len()
-    } else {
-        ((pPictReoderingStatus.iLargestBufferedPicIndex + 1).max(0) as usize).min(pPictInfo.len())
-    };
-    pPictReoderingStatus.iPictInfoIndex = 0;
-    pPictReoderingStatus.iMinPOC = IMinInt32;
-    pPictReoderingStatus.iNumOfPicts = 0;
-    pPictReoderingStatus.iLastWrittenPOC = IMinInt32;
-    pPictReoderingStatus.iLargestBufferedPicIndex = 0;
-    for info in pPictInfo.iter_mut().take(pictInfoListCount) {
-        info.iPOC = IMinInt32;
-        info.iPicBuffIdx = -1;
-    }
-    pPictInfo[0].sBufferInfo.iBufferStatus = 0;
-    pPictReoderingStatus.iOutputSeqNum = 0;
-    pPictReoderingStatus.iPrevCoreSeqNum = IMinInt32;
 }
 
 /// `CWelsDecoder::OutputStatisticsLog` — `welsDecoderExt.cpp`.
@@ -2137,8 +2588,8 @@ pub fn DecoderConfigParam(pCtx: &mut SWelsDecoderContext, kpParam: &SDecodingPar
 pub fn WelsOpenDecoder(pCtx: &mut SWelsDecoderContext) -> i32 {
     let mut cpu_cores = 0i32;
     pCtx.uiCpuFlag = WelsCPUFeatureDetect(&mut cpu_cores);
-    WelsInitDecoderFuncs(pCtx);
-    InitVlcTable(&mut pCtx.pVlcTable);
+    init_worker_funcs(&mut pCtx.inline_worker, pCtx.uiCpuFlag);
+    InitVlcTable(&mut pCtx.inline_worker.vlc_table);
     pCtx.bParamSetsLostFlag = true;
     pCtx.bNewSeqBegin = true;
     pCtx.bPrintFrameErrorTraceFlag = true;
@@ -2154,13 +2605,9 @@ pub fn WelsFreeDynamicMemory(pCtx: &mut SWelsDecoderContext) {
     UninitialDqLayersContext(pCtx);
     WelsResetRefPic(pCtx);
 
-    if pCtx.pPicBuff.is_some() {
-        // `.take()` nulls the field before the free, so `DestroyPicBuff` cannot
-        // return with the context still naming a pool it has freed.
-        let pool = pCtx.pPicBuff.take();
-        crate::decoder::pic_queue::DestroyPicBuff(pCtx, pool);
-    }
-
+    pCtx.inline_partial = None;
+    pCtx.pPicBuff = None;
+    pCtx.reorder_queue.discard_all();
     pCtx.last_output_pic = None;
 
     pCtx.iImgWidthInPixel = 0;
@@ -2328,9 +2775,12 @@ fn parse_slice_header_into(
         }
 
         let pps_idx = iPpsId as usize;
+        let Some(pps_arc) = pCtx.sSpsPpsCtx.sPpsBuffer[pps_idx].clone() else {
+            return GENERATE_ERROR_NO(ERR_LEVEL_SLICE_HEADER, ERR_INFO_INVALID_PPS_ID);
+        };
         macro_rules! pps {
             () => {
-                pCtx.sSpsPpsCtx.sPpsBuffer[pps_idx]
+                *pps_arc
             };
         }
 
@@ -2543,9 +2993,9 @@ fn parse_slice_header_into(
                 }
                 if kbExtensionFlag {
                     let subset_idx = pps!().iSpsId as usize;
-                    if !pCtx.sSpsPpsCtx.sSubsetSpsBuffer[subset_idx]
-                        .sSpsSvcExt
-                        .bSliceHeaderRestrictionFlag
+                    if pCtx.sSpsPpsCtx.sSubsetSpsBuffer[subset_idx]
+                        .as_deref()
+                        .is_some_and(|sub| !sub.sSpsSvcExt.bSliceHeaderRestrictionFlag)
                     {
                         if BsGetOneBit(win!(), pBs, &mut uiCode) != ERR_NONE {
                             return ERR_INFO_INVALID_ACCESS;
@@ -2884,38 +3334,36 @@ pub fn InitialDqLayersContext(
     kiMaxWidth: i32,
     kiMaxHeight: i32,
 ) -> i32 {
-    {
-        if kiMaxWidth <= 0 || kiMaxHeight <= 0 {
-            return ERR_INFO_INVALID_PARAM;
-        }
-
-        if pCtx.bInitialDqLayersMem
-            && kiMaxWidth <= pCtx.iPicWidthReq
-            && kiMaxHeight <= pCtx.iPicHeightReq
-        {
-            return ERR_NONE;
-        }
-
-        UninitialDqLayersContext(pCtx);
-
-        // The allocation's dimensions, from the negotiated maximum. The layer's
-        // `iMbWidth`/`iMbHeight` are the current slice's and can be smaller.
-        let dims = MbDims::new(
-            ((kiMaxWidth + 15) >> 4) as usize,
-            ((kiMaxHeight + 15) >> 4) as usize,
-        );
-
-        pCtx.pDqLayersList = Some(Box::new(DqLayerState::for_grid(dims)));
-
-        pCtx.bInitialDqLayersMem = true;
-        pCtx.iPicWidthReq = kiMaxWidth;
-        pCtx.iPicHeightReq = kiMaxHeight;
-        ERR_NONE
+    if kiMaxWidth <= 0 || kiMaxHeight <= 0 {
+        return ERR_INFO_INVALID_PARAM;
     }
+
+    if pCtx.bInitialDqLayersMem
+        && kiMaxWidth <= pCtx.iPicWidthReq
+        && kiMaxHeight <= pCtx.iPicHeightReq
+    {
+        return ERR_NONE;
+    }
+
+    UninitialDqLayersContext(pCtx);
+
+    // The allocation's dimensions, from the negotiated maximum. The layer's
+    // `iMbWidth`/`iMbHeight` are the current slice's and can be smaller.
+    let dims = MbDims::new(
+        ((kiMaxWidth + 15) >> 4) as usize,
+        ((kiMaxHeight + 15) >> 4) as usize,
+    );
+
+    pCtx.inline_worker.ensure_dims(dims);
+
+    pCtx.bInitialDqLayersMem = true;
+    pCtx.iPicWidthReq = kiMaxWidth;
+    pCtx.iPicHeightReq = kiMaxHeight;
+    ERR_NONE
 }
 
 pub fn UninitialDqLayersContext(pCtx: &mut SWelsDecoderContext) {
-    pCtx.pDqLayersList = None;
+    *pCtx.inline_worker.dq = DqLayerState::for_grid(MbDims::none());
     pCtx.iPicWidthReq = 0;
     pCtx.iPicHeightReq = 0;
     pCtx.bInitialDqLayersMem = false;
@@ -3367,26 +3815,31 @@ pub fn CheckNewSeqBeginAndUpdateActiveLayerSps(pCtx: &mut SWelsDecoderContext) -
 
 pub fn WriteBackActiveParameters(pCtx: &mut SWelsDecoderContext) {
     let mut updated = false;
-    if (pCtx.sSpsPpsCtx.iOverwriteFlags & OVERWRITE_PPS) != 0 {
-        let ppsId = pCtx.sSpsPpsCtx.sPpsBuffer[MAX_PPS_COUNT].iPpsId as usize;
+    if (pCtx.sSpsPpsCtx.iOverwriteFlags & OVERWRITE_PPS) != 0
+        && let Some(staged) = pCtx.sSpsPpsCtx.sPpsBuffer[MAX_PPS_COUNT].take()
+    {
+        let ppsId = staged.iPpsId as usize;
         if ppsId < MAX_PPS_COUNT {
-            pCtx.sSpsPpsCtx.sPpsBuffer[ppsId] = pCtx.sSpsPpsCtx.sPpsBuffer[MAX_PPS_COUNT];
+            pCtx.sSpsPpsCtx.sPpsBuffer[ppsId] = Some(staged);
             updated = true;
         }
     }
-    if (pCtx.sSpsPpsCtx.iOverwriteFlags & OVERWRITE_SPS) != 0 {
-        let spsId = pCtx.sSpsPpsCtx.sSpsBuffer[MAX_SPS_COUNT].iSpsId as usize;
+    if (pCtx.sSpsPpsCtx.iOverwriteFlags & OVERWRITE_SPS) != 0
+        && let Some(staged) = pCtx.sSpsPpsCtx.sSpsBuffer[MAX_SPS_COUNT].take()
+    {
+        let spsId = staged.iSpsId as usize;
         if spsId < MAX_SPS_COUNT {
-            pCtx.sSpsPpsCtx.sSpsBuffer[spsId] = pCtx.sSpsPpsCtx.sSpsBuffer[MAX_SPS_COUNT];
+            pCtx.sSpsPpsCtx.sSpsBuffer[spsId] = Some(staged);
             pCtx.bNewSeqBegin = true;
             updated = true;
         }
     }
-    if (pCtx.sSpsPpsCtx.iOverwriteFlags & OVERWRITE_SUBSETSPS) != 0 {
-        let spsId = pCtx.sSpsPpsCtx.sSubsetSpsBuffer[MAX_SPS_COUNT].sSps.iSpsId as usize;
+    if (pCtx.sSpsPpsCtx.iOverwriteFlags & OVERWRITE_SUBSETSPS) != 0
+        && let Some(staged) = pCtx.sSpsPpsCtx.sSubsetSpsBuffer[MAX_SPS_COUNT].take()
+    {
+        let spsId = staged.sSps.iSpsId as usize;
         if spsId < MAX_SPS_COUNT {
-            pCtx.sSpsPpsCtx.sSubsetSpsBuffer[spsId] =
-                pCtx.sSpsPpsCtx.sSubsetSpsBuffer[MAX_SPS_COUNT];
+            pCtx.sSpsPpsCtx.sSubsetSpsBuffer[spsId] = Some(staged);
             pCtx.bNewSeqBegin = true;
             updated = true;
         }
@@ -3407,9 +3860,10 @@ pub fn DecodeFinishUpdate(pCtx: &mut SWelsDecoderContext) {
     }
 }
 
-pub fn WelsDecodeInitAccessUnitStart(
+pub(crate) fn init_access_unit_start(
     pCtx: &mut SWelsDecoderContext,
     pDstInfo: &mut SBufferInfo,
+    reset_au_on_err: bool,
 ) -> i32 {
     pCtx.bAuReadyFlag = false;
     {
@@ -3426,13 +3880,15 @@ pub fn WelsDecodeInitAccessUnitStart(
     GetVclNalTemporalId(pCtx);
 
     if iErr != ERR_NONE {
-        let SWelsDecoderContext {
-            access_unit,
-            slice_hdr_nal,
-            ..
-        } = &mut *pCtx;
-        if let Some(au) = cur_au(access_unit) {
-            ForceResetCurrentAccessUnit(au, slice_hdr_nal);
+        if reset_au_on_err {
+            let SWelsDecoderContext {
+                access_unit,
+                slice_hdr_nal,
+                ..
+            } = &mut *pCtx;
+            if let Some(au) = cur_au(access_unit) {
+                ForceResetCurrentAccessUnit(au, slice_hdr_nal);
+            }
         }
         if !pCtx.pParam.bParseOnly {
             pDstInfo.iBufferStatus = 0;
@@ -3462,73 +3918,36 @@ pub fn WelsDecodeInitAccessUnitStart(
     iErr
 }
 
+pub fn WelsDecodeInitAccessUnitStart(
+    pCtx: &mut SWelsDecoderContext,
+    pDstInfo: &mut SBufferInfo,
+) -> i32 {
+    init_access_unit_start(pCtx, pDstInfo, true)
+}
+
 pub fn AllocPicBuffOnNewSeqBegin(pCtx: &mut SWelsDecoderContext) -> i32 {
-    {
-        // The fallback scan yields the *id* of the first initialized entry.
-        let active = if pCtx.active_sps.is_some() {
-            pCtx.active_sps
-        } else {
-            pCtx.sSpsPpsCtx
-                .pActiveLayerSps
-                .iter()
-                .rev()
-                .flatten()
-                .copied()
-                .next()
-                .or_else(|| {
-                    pCtx.sSpsPpsCtx
-                        .sSpsBuffer
-                        .iter()
-                        .position(|sps| sps.uiTotalMbCount > 0)
-                        .map(|i| SpsRef {
-                            id: i as i32,
-                            subset: false,
-                        })
-                })
-                .or_else(|| {
-                    pCtx.sSpsPpsCtx
-                        .sSubsetSpsBuffer
-                        .iter()
-                        .position(|sub| sub.sSps.uiTotalMbCount > 0)
-                        .map(|i| SpsRef {
-                            id: i as i32,
-                            subset: true,
-                        })
-                })
-        };
+    let (start, end) = pCtx
+        .access_unit
+        .as_deref()
+        .map_or((0, 0), |au| (au.uiStartPos as usize, au.uiEndPos as usize));
+    let Some(geom) = resolve_seq_pool_geometry(
+        pCtx,
+        pCtx.active_sps,
+        &pCtx.sSpsPpsCtx.pActiveLayerSps,
+        pCtx.access_unit.as_deref(),
+        start,
+        end,
+    ) else {
+        pCtx.iErrorCode |= dsNoParamSets;
+        return ERR_INFO_INVALID_PTR;
+    };
+    pCtx.active_sps = geom.active_sps;
+    pCtx.sFrameCrop = active_sps(&pCtx.sSpsPpsCtx, geom.active_sps)
+        .map_or(SPosOffset::default(), |sps| sps.sFrameCrop);
 
-        let Some((mut iMbWidth, mut iMbHeight)) =
-            sps_of(&pCtx.sSpsPpsCtx, active).map(|sps| (sps.iMbWidth, sps.iMbHeight))
-        else {
-            return ERR_INFO_INVALID_PTR;
-        };
-        for layer_sps in pCtx.sSpsPpsCtx.pActiveLayerSps.iter().flatten().copied() {
-            if let Some(sps) = sps_of(&pCtx.sSpsPpsCtx, Some(layer_sps)) {
-                iMbWidth = iMbWidth.max(sps.iMbWidth);
-                iMbHeight = iMbHeight.max(sps.iMbHeight);
-            }
-        }
-        if let Some(au) = pCtx.access_unit.as_deref() {
-            let start = au.uiStartPos as usize;
-            let end = au.uiEndPos as usize;
-            for i in start..=end {
-                if let Some(nal) = au.node(i) {
-                    let sps_ref = nal.sNalData.sVclNal.sSliceHeaderExt.sSliceHeader.sps_ref;
-                    if let Some(sps) = sps_of(&pCtx.sSpsPpsCtx, sps_ref) {
-                        iMbWidth = iMbWidth.max(sps.iMbWidth);
-                        iMbHeight = iMbHeight.max(sps.iMbHeight);
-                    }
-                }
-            }
-        }
-        pCtx.active_sps = active;
+    WelsResetRefPic(pCtx);
 
-        if GetThreadCount(pCtx) <= 1 {
-            WelsResetRefPic(pCtx);
-        }
-
-        SyncPictureResolutionExt(pCtx, iMbWidth, iMbHeight)
-    }
+    SyncPictureResolutionExt(pCtx, geom.mb_w, geom.mb_h)
 }
 
 pub fn InitConstructAccessUnit(pCtx: &mut SWelsDecoderContext, pDstInfo: &mut SBufferInfo) -> i32 {
@@ -3547,17 +3966,30 @@ pub fn InitConstructAccessUnit(pCtx: &mut SWelsDecoderContext, pDstInfo: &mut SB
 
 pub fn ConstructAccessUnit(
     pCtx: &mut SWelsDecoderContext,
-    ppDst: &mut [*mut u8; 3],
+    ppDst: &mut [*const u8; 3],
     pDstInfo: &mut SBufferInfo,
 ) -> i32 {
-    if GetThreadCount(pCtx) <= 1 {
-        let iErr = InitConstructAccessUnit(pCtx, pDstInfo);
-        if iErr != ERR_NONE {
-            return iErr;
-        }
+    let iErr = InitConstructAccessUnit(pCtx, pDstInfo);
+    if iErr != ERR_NONE {
+        return iErr;
     }
+    let prev_out_id = pCtx.last_output_pic.as_ref().map(|h| h.pic.frame_id());
     let iErr = { DecodeCurrentAccessUnit(pCtx, ppDst, pDstInfo) };
     WelsDecodeAccessUnitEnd(pCtx);
+    let produced_new_output = pDstInfo.iBufferStatus == 1
+        && pCtx.last_output_pic.as_ref().map(|h| h.pic.frame_id()) != prev_out_id;
+    // Capture before `DecodeFinishUpdate` (`WriteBackActiveParameters`).
+    // When no earlier AU in this call already produced output (`prev_out_id.is_none()`),
+    // also capture completed/MMCO-5 non-output frames (e.g. frozen/dropped IDRs) so
+    // MT-inline `commit_inline_output` can still apply `has_mmco5` /
+    // `no_output_of_prior_pics` to `reorder_queue` with pre-overwrite state.
+    if produced_new_output
+        || (prev_out_id.is_none()
+            && ((iErr == ERR_NONE && pCtx.inline_partial.is_none())
+                || pCtx.pLastDecPicInfo.bLastHasMmco5))
+    {
+        pCtx.last_frame_dpb_snapshot = capture_frame_dpb_snapshot(pCtx);
+    }
     iErr
 }
 
@@ -3603,11 +4035,12 @@ pub fn WelsDecodeBs(
     pCtx: &mut SWelsDecoderContext,
     kpBsBuf: &[u8],
     kiBsLen: i32,
-    ppDst: &mut [*mut u8; 3],
+    ppDst: &mut [*const u8; 3],
     pDstInfo: &mut SBufferInfo,
     _pDstBsInfo: *mut c_void,
 ) -> i32 {
     pDstInfo.iBufferStatus = 0;
+    pCtx.last_frame_dpb_snapshot = None;
 
     if !kpBsBuf.is_empty() && kiBsLen > 0 {
         pCtx.bEndOfStreamFlag = false;
@@ -3691,6 +4124,9 @@ pub fn WelsDecodeBs(
                 src_nal,
                 &mut consumed_bytes,
             );
+            if (pCtx.iErrorCode & dsOutOfMemory) != 0 {
+                return pCtx.iErrorCode;
+            }
 
             if let Some(nal_start) = p_payload {
                 let nal_type = nal_header.eNalUnitType;
@@ -3728,50 +4164,6 @@ pub fn WelsDecodeBs(
         DecodeFinishUpdate(pCtx);
     }
     pCtx.iErrorCode
-}
-
-pub fn InitDqLayerInfo(
-    pCtx: &mut SWelsDecoderContext,
-    pDqLayer: Option<&mut DqLayerState>,
-    pLayerInfo: &SLayerInfo,
-    pNalUnit: Option<&SNalUnit>,
-) {
-    {
-        let Some(pDqLayer) = pDqLayer else {
-            return;
-        };
-        let Some(pNalUnit) = pNalUnit else {
-            return;
-        };
-        let pNalHdrExt = &pNalUnit.sNalHeaderExt;
-        let pShExt = &pNalUnit.sNalData.sVclNal.sSliceHeaderExt;
-        let pSh = &pShExt.sSliceHeader;
-        let kuiQualityId = pNalHdrExt.uiQualityId;
-
-        pDqLayer.sLayerInfo = *pLayerInfo;
-        pDqLayer.iMbWidth = pSh.iMbWidth;
-        pDqLayer.iMbHeight = pSh.iMbHeight;
-        pDqLayer.bUseWeightPredictionFlag = false;
-        pDqLayer.bUseWeightedBiPredIdc = false;
-
-        if kuiQualityId == BASE_QUALITY_ID {
-            // Base quality only: at a quality-enhancement slice these three are not
-            // written and keep the base slice's values.
-            pDqLayer.sRefPicListReordering = Some(pSh.pRefPicListReordering);
-            pDqLayer.sRefPicMarking = Some(pSh.sRefMarking);
-            if let Some((bWeightedPredFlag, uiWeightedBipredIdc)) =
-                pps_of(&pCtx.sSpsPpsCtx, pSh.pps_id)
-                    .map(|pps| (pps.bWeightedPredFlag, pps.uiWeightedBipredIdc))
-            {
-                pDqLayer.bUseWeightPredictionFlag = bWeightedPredFlag;
-                pDqLayer.bUseWeightedBiPredIdc = uiWeightedBipredIdc != 0;
-                if bWeightedPredFlag || uiWeightedBipredIdc != 0 {
-                    pDqLayer.sPredWeightTable = Some(pSh.sPredWeightTable);
-                }
-            }
-        }
-        pDqLayer.uiLayerDqId = pNalHdrExt.uiLayerDqId;
-    }
 }
 
 pub fn WelsDqLayerDecodeStart(
@@ -3812,43 +4204,123 @@ pub fn WelsDqLayerDecodeStart(
 
 pub fn InitRefPicList(
     pCtx: &mut SWelsDecoderContext,
-    mut pCurDqLayer: Option<&mut DqLayerState>,
-    _kuiNRi: u8,
+    sh: Option<&SSliceHeader>,
+    reorder_syn: Option<&SRefPicListReorderSyn>,
+    uiQualityId: u8,
     iPoc: i32,
 ) -> i32 {
-    {
-        let mut iRet = if pCtx.eSliceType == B_SLICE {
-            let ret = WelsInitBSliceRefList(pCtx, pCurDqLayer.as_deref_mut(), iPoc);
-            CreateImplicitWeightTable(pCtx, pCurDqLayer.as_deref_mut());
-            ret
+    let iRet = if pCtx.eSliceType == B_SLICE {
+        WelsInitBSliceRefList(pCtx, sh, iPoc)
+    } else {
+        WelsInitRefList(pCtx, sh, iPoc)
+    };
+    if iRet != ERR_NONE {
+        return iRet;
+    }
+    if pCtx.eSliceType != I_SLICE && pCtx.eSliceType != SI_SLICE {
+        if active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps).is_some_and(|sps| sps.uiProfileIdc != 66)
+            && active_pps(&pCtx.sSpsPpsCtx, pCtx.active_pps)
+                .is_some_and(|pps| pps.bEntropyCodingModeFlag)
+        {
+            return WelsReorderRefList2(pCtx, sh, reorder_syn);
         } else {
-            WelsInitRefList(pCtx, pCurDqLayer.as_deref_mut(), iPoc)
-        };
-        if pCtx.eSliceType != I_SLICE && pCtx.eSliceType != SI_SLICE {
-            if active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps)
-                .is_some_and(|sps| sps.uiProfileIdc != 66)
-                && active_pps(&pCtx.sSpsPpsCtx, pCtx.active_pps)
-                    .is_some_and(|pps| pps.bEntropyCodingModeFlag)
-            {
-                iRet = WelsReorderRefList2(pCtx, pCurDqLayer.as_deref_mut());
-            } else {
-                iRet = WelsReorderRefList(pCtx, pCurDqLayer);
+            return WelsReorderRefList(pCtx, sh, reorder_syn, uiQualityId);
+        }
+    }
+    iRet
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_decoded_frame_tail(
+    pCtx: &mut SWelsDecoderContext,
+    entry: &mut DpbEntry,
+    is_ref_pic: bool,
+    marking: &SRefPicMarking,
+    nal_hdr: &SNalUnitHeaderExt,
+    sps_ref: Option<SpsRef>,
+    frame_num_for_prev: i32,
+    ec_null_ptr_is_fatal: bool,
+    rewrite_au_poc_on_mmco5: bool,
+    stamp_dst: Option<(&mut [*const u8; 3], &mut SBufferInfo)>,
+) -> Result<(), i32> {
+    if is_ref_pic {
+        for i in 0..MAX_DPB_COUNT {
+            if let Some(ref e) = pCtx.sRefPic.pRefList[LIST_0][i] {
+                entry.ref_list_l0_pocs[i] = Some(e.frame_poc);
             }
         }
-        iRet
     }
+    for list in &mut pCtx.sRefPic.pRefList {
+        for slot in list.iter_mut() {
+            *slot = None;
+        }
+    }
+    if is_ref_pic {
+        let mark_ret = WelsMarkAsRef(pCtx, entry, marking, nal_hdr, sps_ref);
+        if ec_null_ptr_is_fatal && mark_ret == ERR_INFO_INVALID_PTR {
+            pCtx.iErrorCode |= dsRefListNullPtrs;
+            pCtx.pLastDecPicInfo.pPreviousDecodedPictureInDpb = Some(entry.clone());
+            return Err(mark_ret);
+        }
+        if mark_ret != ERR_NONE && !ec_null_ptr_is_fatal {
+            if mark_ret == ERR_INFO_DUPLICATE_FRAME_NUM {
+                pCtx.iErrorCode |= dsBitstreamError;
+            }
+            if pCtx.pParam.eEcActiveIdc == ERROR_CON_DISABLE {
+                pCtx.pLastDecPicInfo.pPreviousDecodedPictureInDpb = Some(entry.clone());
+                return Err(mark_ret);
+            }
+        }
+        if let Some((ppDst, pDstInfo)) = stamp_dst {
+            pCtx.last_output_pic =
+                stamp_dst_planes_reader(&entry.pic, &pCtx.sFrameCrop, ppDst, pDstInfo);
+        }
+    }
+
+    pCtx.pLastDecPicInfo.pPreviousDecodedPictureInDpb = Some(entry.clone());
+
+    let bStartNalIsRef = cur_au(&mut pCtx.access_unit)
+        .and_then(|au| au.node(au.uiStartPos as usize))
+        .is_some_and(|nal| nal.sNalHeaderExt.sNalUnitHeader.uiNalRefIdc > 0);
+    if bStartNalIsRef {
+        pCtx.pLastDecPicInfo.iPrevFrameNum = frame_num_for_prev;
+    }
+    let has_mmco5 = {
+        let info = &mut pCtx.pLastDecPicInfo;
+        info.iCurPicFrameNum = frame_num_for_prev;
+        FinishPictureOrderCount(info);
+        if info.bLastHasMmco5 {
+            info.iPrevFrameNum = 0;
+        }
+        info.bLastHasMmco5
+    };
+    if rewrite_au_poc_on_mmco5 && has_mmco5 {
+        if let Some(au) = cur_au(&mut pCtx.access_unit) {
+            let start = au.uiStartPos as usize;
+            let end = au.uiEndPos as usize;
+            for idx in start..=end {
+                if let Some(nal) = au.node_mut(idx) {
+                    nal.sNalData
+                        .sVclNal
+                        .sSliceHeaderExt
+                        .sSliceHeader
+                        .iPicOrderCnt = 0;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn DecodeCurrentAccessUnit(
     pCtx: &mut SWelsDecoderContext,
-    ppDst: &mut [*mut u8; 3],
+    ppDst: &mut [*const u8; 3],
     pDstInfo: &mut SBufferInfo,
 ) -> i32 {
     let (iIdx, iEndIdx) = match cur_au(&mut pCtx.access_unit) {
         None => return ERR_INFO_INVALID_PTR,
         Some(au) => (au.uiStartPos as i32, au.uiEndPos as i32),
     };
-    let iThreadCount = GetThreadCount(pCtx);
 
     let kuiTargetLayerDqId = GetTargetDqId(pCtx.uiTargetDqId, &pCtx.pParam);
     let kuiDependencyIdMax = (kuiTargetLayerDqId & 0x7F) >> 4;
@@ -3857,512 +4329,594 @@ pub fn DecodeCurrentAccessUnit(
     if cur_au(&mut pCtx.access_unit).is_none() {
         return ERR_INFO_INVALID_PTR;
     }
-    let pNalCur: Option<usize> = Some(iIdx as usize);
-
-    // The layer is moved out of the context so the calls below can take `pCtx` beside
-    // it. The labelled block guarantees the restore: every exit, including the five
-    // `break 'au`s, lands on the line that puts the layer back.
-    let mut owned_layer = pCtx.pDqLayersList.take();
-    let mut dq_cur = owned_layer.as_deref_mut();
-    let mut pNalCur = pNalCur;
+    let mut pNalCur: Option<usize> = Some(iIdx as usize);
     let mut iIdx = iIdx;
-    let iRet = 'au: {
-        let mut iRet;
-        let mut bAllRefComplete = true;
-        let mut iLastIdD: i16 = -1;
-        let mut iLastIdQ: i16 = -1;
-        let mut iLastSliceFrameNum: i32 = 0;
-        let mut bFreshSliceAvailable;
 
-        while iIdx <= iEndIdx {
-            let mut pLayerInfo = SLayerInfo::default();
-            // `GetThreadCount` is 0, so this is always `true`; the condition states
-            // the rule that only multi-threaded decoding reuses a started picture.
-            let isNewFrame = if iThreadCount > 1 {
-                pCtx.pDec.is_none()
-            } else {
-                true
+    let mut iRet;
+    let mut iLastIdD: i16 = -1;
+    let mut iLastIdQ: i16;
+    let mut iLastSliceFrameNum: i32 = 0;
+
+    while iIdx <= iEndIdx {
+        if pCtx.inline_partial.is_none() || pCtx.iTotalNumMbRec == 0 {
+            pCtx.inline_partial = None;
+            clear_slice_jobs_scratch(&mut pCtx.slice_jobs_scratch);
+            for list in &mut pCtx.sRefPic.pRefList {
+                for slot in list.iter_mut() {
+                    *slot = None;
+                }
+            }
+
+            if let Some((sps_ref, iFrameNum, bIdr)) = pNalCur
+                .and_then(|i| pCtx.access_unit.as_deref().and_then(|au| au.node(i)))
+                .map(|nal| {
+                    let sh = &nal.sNalData.sVclNal.sSliceHeaderExt.sSliceHeader;
+                    let idr = nal.sNalHeaderExt.bIdrFlag
+                        || nal.sNalHeaderExt.sNalUnitHeader.eNalUnitType
+                            == NAL_UNIT_CODED_SLICE_IDR;
+                    (sh.sps_ref, sh.iFrameNum, idr)
+                })
+                && !bIdr
+            {
+                let _ =
+                    crate::decoder::manage_dec_ref::WelsFillFrameNumGaps(pCtx, sps_ref, iFrameNum);
+            }
+
+            if pCtx.iTotalNumMbRec != 0 {
+                pCtx.iTotalNumMbRec = 0;
+            }
+
+            let _ = DerivePictureOrderCountForNal(pCtx, pNalCur);
+
+            let first_nal = pNalCur
+                .and_then(|i| pCtx.access_unit.as_deref().and_then(|au| au.node(i)))
+                .copied();
+            let (mb_w, mb_h, ts, first_hdr_ext, first_frame_num, first_marking, first_sps_ref) =
+                if let Some(ref nal) = first_nal {
+                    let sh = &nal.sNalData.sVclNal.sSliceHeaderExt.sSliceHeader;
+                    (
+                        sh.iMbWidth.max(0) as usize,
+                        sh.iMbHeight.max(0) as usize,
+                        nal.uiTimeStamp,
+                        nal.sNalHeaderExt,
+                        sh.iFrameNum,
+                        sh.sRefMarking,
+                        sh.sps_ref,
+                    )
+                } else {
+                    (
+                        0,
+                        0,
+                        0,
+                        SNalUnitHeaderExt::default(),
+                        0,
+                        SRefPicMarking::default(),
+                        None,
+                    )
+                };
+
+            let has_reorder_queued = !pCtx.reorder_queue.is_empty();
+            let Some((pic_writer, pic_reader)) = pCtx.pPicBuff.as_deref_mut().and_then(|pool| {
+                pool.acquire(true).or_else(|| {
+                    has_reorder_queued
+                        .then(|| pool.alloc_detached(true))
+                        .flatten()
+                })
+            }) else {
+                pCtx.iErrorCode |= dsOutOfMemory;
+                return ERR_INFO_REF_COUNT_OVERFLOW;
             };
 
-            if pCtx.pDec.is_none() || pCtx.iTotalNumMbRec == 0 {
-                if let Some((sps_ref, iFrameNum, bIdr)) = pNalCur
-                    .and_then(|i| pCtx.access_unit.as_deref().and_then(|au| au.node(i)))
-                    .map(|nal| {
-                        let sh = &nal.sNalData.sVclNal.sSliceHeaderExt.sSliceHeader;
-                        let idr = nal.sNalHeaderExt.bIdrFlag
-                            || nal.sNalHeaderExt.sNalUnitHeader.eNalUnitType
-                                == NAL_UNIT_CODED_SLICE_IDR;
-                        (sh.sps_ref, sh.iFrameNum, idr)
-                    })
-                    && !bIdr
-                {
-                    let _ = crate::decoder::manage_dec_ref::WelsFillFrameNumGaps(
-                        pCtx, sps_ref, iFrameNum,
-                    );
-                }
-
-                // Re-prefetch when `pDec` is unset or when gap filling above claimed
-                // a slot left behind by an earlier aborted picture.
-                if pCtx.pDec.is_none()
-                    || dec_pic(&mut pCtx.pPicBuff, pCtx.pDec)
-                        .is_none_or(|p| p.bUsedAsRef || p.iRefCount > 0)
-                {
-                    pCtx.pDec = match pic_pool_mut(pCtx) {
-                        Some(pool) => pool.prefetch_free(),
-                        None => None,
-                    };
-                }
-                // A fresh picture starts from zero recorded macroblocks; the zeroing
-                // precedes the null check. Without it a count left over from a dropped
-                // access unit (EC disabled, refs lost) accumulates across frames and
-                // `ResetActiveSPSForEachLayer`, gated on `iTotalNumMbRec == 0`, never
-                // fires again.
-                if pCtx.iTotalNumMbRec != 0 {
-                    pCtx.iTotalNumMbRec = 0;
-                }
-                if pCtx.pDec.is_none() {
-                    pCtx.iErrorCode |= dsOutOfMemory;
-                    break 'au ERR_INFO_REF_COUNT_OVERFLOW;
-                }
-                let _ = DerivePictureOrderCountForNal(pCtx, pNalCur);
-                let bNewSeqBegin = pCtx.bNewSeqBegin;
-                if let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec) {
-                    pDec.bNewSeqBegin = bNewSeqBegin;
-                }
-            }
-
-            let uiTimeStamp = pNalCur
-                .and_then(|i| pCtx.access_unit.as_deref().and_then(|au| au.node(i)))
-                .map(|nal| nal.uiTimeStamp);
-            if let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec)
-                && let Some(uiTimeStamp) = uiTimeStamp
+            let mut entry = DpbEntry::from_reader(pic_reader);
+            if let Some((sps_mb_w, sps_mb_h)) =
+                active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps).map(|s| (s.iMbWidth, s.iMbHeight))
             {
-                pDec.uiTimeStamp = uiTimeStamp;
-            }
-
-            if pCtx.iTotalNumMbRec == 0 {
-                // Picture starts to decode: reset per-picture MB state.
-                let iMbCacheNum =
-                    (((pCtx.iPicWidthReq + 15) >> 4) * ((pCtx.iPicHeightReq + 15) >> 4)) as usize;
-                if let Some(pDq) = dq_cur.as_deref_mut() {
-                    // -1 marks "no slice". `iMbCacheNum` comes from `iPicWidthReq`,
-                    // which `InitialDqLayersContext` sets from the same `kiMaxWidth` the
-                    // grid's dimensions come from, so the bound is an identity.
-                    let slice_idc = pDq.grid.slice_idc.as_mut_slice();
-                    let n = iMbCacheNum.min(slice_idc.len());
-                    slice_idc[..n].fill(-1);
-                }
-                if let Some(iMbNum) = active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps)
-                    .map(|sps| (sps.iMbWidth * sps.iMbHeight) as usize)
-                {
-                    if let Some(pDq) = dq_cur.as_deref_mut() {
-                        let decoded = pDq.grid.mb_correctly_decoded_flag.as_mut_slice();
-                        let n = iMbNum.min(decoded.len());
-                        decoded[..n].fill(false);
-                        // Bounded by the SPS's dimensions, the current sequence's,
-                        // which can be smaller than the grid's negotiated maximum.
-                        let concealed = pDq.grid.mb_ref_concealed_flag.as_mut_slice();
-                        let n = iMbNum.min(concealed.len());
-                        concealed[..n].fill(false);
-                    }
-                    if let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec) {
-                        pDec.iMbNum = iMbNum as i32;
-                    }
-                }
-                if let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec) {
-                    pDec.pRefPic[LIST_0] = [None; MAX_DPB_COUNT];
-                    pDec.pRefPic[LIST_1] = [None; MAX_DPB_COUNT];
-                    // Pictures come out of a pool; mark any previously written list
-                    // dirty so `WelsRecordRefPicturesSlice` clears it lazily only if
-                    // an inter slice needs it without overwriting the whole picture.
-                    for listIdx in LIST_0..LIST_A {
-                        pDec.ref_pic_dirty[listIdx] |= pDec.ref_pic_written[listIdx];
-                        pDec.ref_pic_written[listIdx] = false;
-                    }
-                    pDec.iMbEcedNum = 0;
-                    pDec.iMbEcedPropNum = 0;
-                    pDec.bSliceReconDamaged = false;
-                }
-            }
-
-            pCtx.bRPLRError = false;
-
-            if nal_hdr(pCtx, pNalCur).is_some_and(|h| h.uiLayerDqId > kuiTargetLayerDqId) {
-                break;
-            }
-
-            while iIdx <= iEndIdx {
-                if pNalCur.is_none() || dq_cur.is_none() {
-                    break;
-                }
-                let iCurFramePoc = pCtx.pLastDecPicInfo.iCurFramePoc;
-                if let Some(nal_mut) = pNalCur
-                    .and_then(|i| cur_au(&mut pCtx.access_unit).and_then(|au| au.node_mut(i)))
-                {
-                    nal_mut
-                        .sNalData
-                        .sVclNal
-                        .sSliceHeaderExt
-                        .sSliceHeader
-                        .iPicOrderCnt = iCurFramePoc;
-                }
-                let Some(nal) =
-                    pNalCur.and_then(|i| pCtx.access_unit.as_deref().and_then(|au| au.node(i)))
-                else {
-                    break;
-                };
-                let hdr_ext = nal.sNalHeaderExt;
-                let pShExt = nal.sNalData.sVclNal.sSliceHeaderExt;
-                let pSh = pShExt.sSliceHeader;
-                let bSliceHeaderExtFlag = nal.sNalData.sVclNal.bSliceHeaderExtFlag;
-
-                let iCurrIdQ = hdr_ext.uiQualityId as i16;
-                let iCurrIdD = hdr_ext.uiDependencyId as i16;
-                // The frame_num update below wants the *last* slice header's value.
-                iLastSliceFrameNum = pSh.iFrameNum;
-                pCtx.pLastDecPicInfo.iCurPicFrameNum = pSh.iFrameNum;
-                pCtx.bRPLRError = false;
-                let bReconstructSlice =
-                    CheckSliceNeedReconstruct(hdr_ext.uiLayerDqId, kuiTargetLayerDqId);
-
-                pLayerInfo.sNalHeaderExt = hdr_ext;
-                let stamp = (
-                    pSh.iFrameNum,
-                    pSh.iPicOrderCnt,
-                    hdr_ext.bIdrFlag,
-                    pSh.eSliceType,
+                entry.mb_num = (sps_mb_w * sps_mb_h) as i32;
+                pCtx.inline_worker.prepare_frame_dq(
+                    sps_mb_w as usize,
+                    sps_mb_h as usize,
+                    pCtx.iPicWidthReq,
+                    pCtx.iPicHeightReq,
                 );
-                if let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec) {
-                    pDec.iFrameNum = stamp.0;
-                    pDec.iFramePoc = stamp.1;
-                    pDec.bIdrFlag = stamp.2;
-                    pDec.eSliceType = stamp.3;
-                }
+            } else {
+                pCtx.inline_worker.prepare_frame_dq(
+                    mb_w,
+                    mb_h,
+                    pCtx.iPicWidthReq,
+                    pCtx.iPicHeightReq,
+                );
+            }
+            entry.frame_num = first_frame_num;
+            entry.frame_poc = pCtx.pLastDecPicInfo.iCurFramePoc;
+            entry.idr_flag = first_hdr_ext.bIdrFlag;
+            entry.timestamp = ts;
 
-                pLayerInfo.sSliceInLayer.sSliceHeaderExt = pShExt;
-                pLayerInfo.sSliceInLayer.bSliceHeaderExtFlag = bSliceHeaderExtFlag;
-                pLayerInfo.sSliceInLayer.eSliceType = pSh.eSliceType as u8;
+            pCtx.inline_partial = Some(InlinePartialPic {
+                pic_writer,
+                entry,
+                mb_w,
+                mb_h,
+                alloc_w_px: pCtx.iImgWidthInPixel,
+                alloc_h_px: pCtx.iImgHeightInPixel,
+                total_mb_rec: 0,
+                mb_eced_num: 0,
+                mb_eced_prop_num: 0,
+                all_ref_complete: true,
+                slice_recon_damaged: false,
+                ec: EcSnapshot::default(),
+                last_ref_pic_marking: Some(first_marking),
+                last_nal_header_ext: first_hdr_ext,
+                last_layer_dq_id: first_hdr_ext.uiLayerDqId,
+                last_sps_ref: first_sps_ref,
+                used_l0_incomplete: false,
+                list0_empty_on_inter: false,
+                frame_ref_tags: FrameRefTagMap::default(),
+            });
+        }
 
-                pLayerInfo.sSliceInLayer.iLastMbQp = pSh.iSliceQp;
+        if let Some(ref mut partial) = pCtx.inline_partial {
+            if let Some(ts) = pNalCur
+                .and_then(|i| pCtx.access_unit.as_deref().and_then(|au| au.node(i)))
+                .map(|nal| nal.uiTimeStamp)
+            {
+                partial.entry.timestamp = ts;
+            }
+        }
 
-                pCtx.uiNalRefIdc = hdr_ext.sNalUnitHeader.uiNalRefIdc;
-                pLayerInfo.pps_id = pSh.pps_id;
-                pLayerInfo.sps_ref = pSh.sps_ref;
-                pLayerInfo.subset_sps_id = pShExt.subset_sps_id;
+        pCtx.bRPLRError = false;
 
-                bFreshSliceAvailable = iCurrIdD != iLastIdD || iCurrIdQ != iLastIdQ;
-                WelsDqLayerDecodeStart(pCtx, pNalCur, pLayerInfo.sps_ref, pLayerInfo.pps_id);
+        if nal_hdr(pCtx, pNalCur).is_some_and(|h| h.uiLayerDqId > kuiTargetLayerDqId) {
+            break;
+        }
 
-                if iLastIdD < 0 || iLastIdD == iCurrIdD {
-                    let nal_copy = pNalCur
-                        .and_then(|i| pCtx.access_unit.as_deref().and_then(|au| au.node(i)))
-                        .copied();
-                    InitDqLayerInfo(pCtx, dq_cur.as_deref_mut(), &pLayerInfo, nal_copy.as_ref());
+        clear_slice_jobs_scratch(&mut pCtx.slice_jobs_scratch);
+        let mut batch_layer_dq_id = None;
+        let mut batch_last_nal_ext = None;
+        let mut batch_last_marking = None;
+        let mut batch_last_sps_ref = None;
+        let mut batch_early_err: Option<i32> = None;
 
-                    let mb_w = pSh.iMbWidth.max(0) as usize;
-                    let mb_h = pSh.iMbHeight.max(0) as usize;
-                    let mb_total = mb_w.saturating_mul(mb_h);
-                    let grid_ok = dq_cur.as_deref().is_some_and(|dq| {
-                        pSh.iMbWidth > 0
-                            && pSh.iMbHeight > 0
-                            && mb_w <= dq.grid.dims().mb_width()
-                            && mb_h <= dq.grid.dims().mb_height()
-                            && mb_total <= dq.grid.slice_idc.as_slice().len()
-                    });
-                    let parse_only = pCtx.pParam.bParseOnly;
-                    let pic_ok = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec).is_some_and(|pic| {
-                        mb_total <= pic.pMbType.as_slice().len()
-                            && (parse_only
-                                || ((pSh.iMbWidth << 4) <= pic.iWidthInPixel
-                                    && (pSh.iMbHeight << 4) <= pic.iHeightInPixel))
-                    });
-                    if !grid_ok || !pic_ok {
-                        pCtx.iErrorCode |= dsBitstreamError;
-                        if pCtx.iTotalNumMbRec == 0 {
-                            pCtx.pDec = None;
-                        }
-                        break 'au ERR_INFO_INVALID_PARAM;
-                    }
+        while iIdx <= iEndIdx {
+            let iCurFramePoc = pCtx.pLastDecPicInfo.iCurFramePoc;
+            if let Some(nal_mut) =
+                pNalCur.and_then(|i| cur_au(&mut pCtx.access_unit).and_then(|au| au.node_mut(i)))
+            {
+                nal_mut
+                    .sNalData
+                    .sVclNal
+                    .sSliceHeaderExt
+                    .sSliceHeader
+                    .iPicOrderCnt = iCurFramePoc;
+            }
+            let Some(nal) = pNalCur
+                .and_then(|i| pCtx.access_unit.as_deref().and_then(|au| au.node(i)))
+                .copied()
+            else {
+                break;
+            };
+            let hdr_ext = nal.sNalHeaderExt;
+            let pShExt = nal.sNalData.sVclNal.sSliceHeaderExt;
+            let pSh = pShExt.sSliceHeader;
 
-                    // Subclause 8.2.5.2, gaps in `frame_num`. A non-IDR slice whose
-                    // `frame_num` is neither the previous one nor its successor means
-                    // frames went missing in transmission, so the pictures this one
-                    // predicts from are gone.
-                    let dq_layer_info = dq_cur.as_deref().map(|dq| {
-                        (
-                            dq.sLayerInfo.sps_ref,
-                            dq.sLayerInfo.sNalHeaderExt.bIdrFlag,
-                            dq.sLayerInfo.sNalHeaderExt.sNalUnitHeader.eNalUnitType,
-                        )
-                    });
-                    let dq_sps = dq_layer_info
-                        .and_then(|(sps_ref, _, _)| sps_of(&pCtx.sSpsPpsCtx, sps_ref))
-                        .map(|sps| (sps.bGapsInFrameNumValueAllowedFlag, sps.uiLog2MaxFrameNum));
-                    if let (Some((false, uiLog2MaxFrameNum)), Some((_, bIdrFlag, eNalUnitType))) =
-                        (dq_sps, dq_layer_info)
-                    {
-                        let kbIdrFlag = bIdrFlag || eNalUnitType == NAL_UNIT_CODED_SLICE_IDR;
-                        let iPrevFrameNum = pCtx.pLastDecPicInfo.iPrevFrameNum;
-                        let wrap = (1i32 << uiLog2MaxFrameNum) - 1;
-                        if !kbIdrFlag
-                            && pSh.iFrameNum != iPrevFrameNum
-                            && pSh.iFrameNum != ((iPrevFrameNum + 1) & wrap)
-                        {
-                            WelsLog(
-                                pCtx.sLogCtx,
-                                WELS_LOG_WARNING,
-                                "referencing pictures lost due frame gaps exist",
-                            );
-                            bAllRefComplete = false;
-                            pCtx.iErrorCode |= dsRefLost;
-                            if pCtx.pParam.eEcActiveIdc == ERROR_CON_DISABLE {
-                                pCtx.bParamSetsLostFlag = true;
-                                break 'au GENERATE_ERROR_NO(
-                                    ERR_LEVEL_SLICE_HEADER,
-                                    ERR_INFO_REFERENCE_PIC_LOST,
-                                );
-                            }
-                        }
-                    }
+            let iCurrIdQ = hdr_ext.uiQualityId as i16;
+            let iCurrIdD = hdr_ext.uiDependencyId as i16;
+            iLastSliceFrameNum = pSh.iFrameNum;
+            pCtx.pLastDecPicInfo.iCurPicFrameNum = pSh.iFrameNum;
+            pCtx.bRPLRError = false;
+            let bReconstructSlice =
+                CheckSliceNeedReconstruct(hdr_ext.uiLayerDqId, kuiTargetLayerDqId);
 
-                    if iCurrIdD == (kuiDependencyIdMax as i16)
-                        && iCurrIdQ == (BASE_QUALITY_ID as i16)
-                        && isNewFrame
-                    {
-                        iRet = InitRefPicList(
-                            pCtx,
-                            dq_cur.as_deref_mut(),
-                            pCtx.uiNalRefIdc,
-                            pSh.iPicOrderCnt,
-                        );
-                        if iRet != ERR_NONE {
-                            pCtx.bRPLRError = true;
-                            bAllRefComplete = false;
-                            HandleReferenceLost(pCtx);
-                            if pCtx.sLogCtx.is_enabled(WELS_LOG_DEBUG) {
-                                let h = nal_hdr(pCtx, pNalCur).copied();
-                                WelsLog(
-                                    pCtx.sLogCtx,
-                                    WELS_LOG_DEBUG,
-                                    &format!(
-                                        "reference picture introduced by this frame is lost during transmission! uiTId: {}",
-                                        h.map_or(0, |hdr| hdr.uiTemporalId)
-                                    ),
-                                );
-                            }
-                            if pCtx.pParam.eEcActiveIdc == ERROR_CON_DISABLE {
-                                if pCtx.iTotalNumMbRec == 0 {
-                                    pCtx.pDec = None;
-                                }
-                                break 'au iRet;
-                            }
-                        }
-                    }
+            pCtx.uiNalRefIdc = hdr_ext.sNalUnitHeader.uiNalRefIdc;
+            WelsDqLayerDecodeStart(pCtx, pNalCur, pSh.sps_ref, pSh.pps_id);
 
-                    if pSh.eSliceType == B_SLICE && pSh.iDirectSpatialMvPredFlag == 0 {
-                        ComputeColocatedTemporalScaling(pCtx, dq_cur.as_deref_mut());
-                    }
-
-                    let bFuseRecon = iThreadCount <= 1 && bReconstructSlice;
-                    iRet = WelsDecodeSlice(
-                        pCtx,
-                        dq_cur.as_deref_mut(),
-                        bFreshSliceAvailable,
-                        pNalCur,
-                        bFuseRecon,
-                    );
-
-                    if iRet != ERR_NONE {
-                        bAllRefComplete = false;
-                        HandleReferenceLostL0(pCtx);
-                        if pCtx.pParam.eEcActiveIdc == ERROR_CON_DISABLE {
-                            if pCtx.iTotalNumMbRec == 0 {
-                                pCtx.pDec = None;
-                            }
-                            break 'au iRet;
-                        }
-                    }
-
-                    if iThreadCount <= 1 && bReconstructSlice {
-                        iRet = WelsDecodeConstructSlice(pCtx, dq_cur.as_deref_mut());
-                        if iRet != ERR_NONE {
-                            if let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec) {
-                                pDec.bIsComplete = false;
-                            }
-                            break 'au iRet;
-                        }
-                    }
-
-                    if bAllRefComplete && pCtx.eSliceType != I_SLICE {
-                        if iThreadCount <= 1 {
-                            if pCtx.sRefPic.uiRefCount[LIST_0] > 0 {
-                                bAllRefComplete = bAllRefComplete
-                                    && CheckRefPicturesComplete(pCtx, dq_cur.as_deref());
-                            } else {
-                                bAllRefComplete = false;
-                            }
-                        }
-                    }
-                }
-
-                iLastIdD = iCurrIdD;
-                iLastIdQ = iCurrIdQ;
-
-                iIdx += 1;
-                pNalCur = if iIdx <= iEndIdx {
-                    Some(iIdx as usize)
+            if iLastIdD < 0 || iLastIdD == iCurrIdD {
+                let mb_w = pSh.iMbWidth.max(0) as usize;
+                let mb_h = pSh.iMbHeight.max(0) as usize;
+                let mb_total = mb_w.saturating_mul(mb_h);
+                let parse_only = pCtx.pParam.bParseOnly;
+                let dq_dims = pCtx.inline_worker.dq.grid.dims();
+                let grid_ok = pSh.iMbWidth > 0
+                    && pSh.iMbHeight > 0
+                    && mb_w <= dq_dims.mb_width()
+                    && mb_h <= dq_dims.mb_height()
+                    && mb_total <= pCtx.inline_worker.dq.grid.slice_idc.as_slice().len();
+                let pic_ok = pCtx.inline_partial.as_ref().is_some_and(|p| {
+                    let dims = p.entry.pic.pic().mb_dims();
+                    mb_w <= dims.mb_width()
+                        && mb_h <= dims.mb_height()
+                        && mb_total <= dims.count()
+                        && (parse_only
+                            || ((pSh.iMbWidth << 4) <= p.alloc_w_px
+                                && (pSh.iMbHeight << 4) <= p.alloc_h_px))
+                });
+                let sps_pps = if grid_ok && pic_ok {
+                    pCtx.sSpsPpsCtx
+                        .sps_arc(pSh.sps_ref)
+                        .zip(pCtx.sSpsPpsCtx.pps_arc(pSh.pps_id))
+                        .filter(|(sps, _)| {
+                            sps.iMbWidth == pSh.iMbWidth as u32
+                                && sps.iMbHeight == pSh.iMbHeight as u32
+                        })
                 } else {
                     None
                 };
-
-                match nal_hdr(pCtx, pNalCur) {
-                    Some(h)
-                        if iLastIdD == (h.uiDependencyId as i16)
-                            && iLastIdQ == (h.uiQualityId as i16) => {}
-                    _ => break,
-                }
-            }
-
-            // The completion/frame-construction block below still runs with all NAL
-            // units consumed (`pNalCur == None`); only a missing DQ layer aborts here.
-            if dq_cur.is_none() {
-                break;
-            }
-
-            if let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec) {
-                pDec.bIsComplete = bAllRefComplete && !pDec.bSliceReconDamaged;
-            }
-            if pCtx.pDec.is_some() && !bAllRefComplete {
-                pCtx.iErrorCode |= dsDataErrorConcealed;
-            }
-
-            if dq_cur
-                .as_deref()
-                .is_some_and(|dq| dq.uiLayerDqId == kuiTargetLayerDqId)
-            {
-                if !pCtx.bInstantDecFlag {
-                    if !pCtx.pParam.bParseOnly {
-                        if NeedErrorCon(pCtx, dq_cur.as_deref_mut())
-                            && ec_active_idc(&pCtx.pParam) != ERROR_CON_DISABLE
-                        {
-                            ImplementErrorCon(pCtx, dq_cur.as_deref_mut());
-                            let sps_dims_id = active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps)
-                                .map(|sps| (sps.iMbWidth, sps.iMbHeight, sps.iSpsId));
-                            let pps_id =
-                                active_pps(&pCtx.sSpsPpsCtx, pCtx.active_pps).map(|pps| pps.iPpsId);
-                            if let Some((iMbWidth, iMbHeight, iSpsId)) = sps_dims_id {
-                                pCtx.iTotalNumMbRec = (iMbWidth * iMbHeight) as i32;
-                                if let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec) {
-                                    pDec.iSpsId = iSpsId;
-                                }
-                            }
-                            if let Some(iPpsId) = pps_id {
-                                if let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec) {
-                                    pDec.iPpsId = iPpsId;
-                                }
-                            }
-                        }
+                let Some((sps, pps)) = sps_pps else {
+                    pCtx.iErrorCode |= dsBitstreamError;
+                    if !pCtx.slice_jobs_scratch.is_empty() {
+                        batch_early_err = Some(ERR_INFO_INVALID_PARAM);
+                        break;
                     }
-                }
-
-                iRet = DecodeFrameConstruction(pCtx, dq_cur.as_deref(), ppDst, pDstInfo);
-                if iRet != ERR_NONE {
-                    break 'au iRet;
-                }
-
-                let dec = pCtx.pDec;
-                {
-                    let info = &mut pCtx.pLastDecPicInfo;
-                    info.pPreviousDecodedPictureInDpb = dec;
-                }
-                pCtx.bUsedAsRef = pCtx.uiNalRefIdc > 0;
-                if iThreadCount <= 1 {
-                    if pCtx.bUsedAsRef {
-                        // Snapshot this picture's own reference lists onto the picture.
-                        // MapColToList0 reads them back off the colocated picture when a
-                        // later B slice uses temporal direct mode; without this the lookup
-                        // always misses and every mapped ref index collapses to 0.
-                        let kpRefList = pCtx.sRefPic.pRefList;
-                        if let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec) {
-                            for listIdx in LIST_0..LIST_A {
-                                let mut i = 0usize;
-                                while i < MAX_DPB_COUNT && kpRefList[listIdx][i].is_some() {
-                                    pDec.pRefPic[listIdx][i] = kpRefList[listIdx][i];
-                                    i += 1;
-                                }
-                            }
-                        }
-                        iRet = WelsMarkAsRef(pCtx, dq_cur.as_deref_mut());
-                        if iRet != ERR_NONE {
-                            if iRet == ERR_INFO_DUPLICATE_FRAME_NUM {
-                                pCtx.iErrorCode |= dsBitstreamError;
-                            }
-                            if pCtx.pParam.eEcActiveIdc == ERROR_CON_DISABLE {
-                                pCtx.pDec = None;
-                                break 'au iRet;
-                            }
-                        }
-                        if !pCtx.pParam.bParseOnly && pCtx.pDec.is_some() {
-                            let sFrameCrop = pCtx.sFrameCrop;
-                            let out_ref = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec).and_then(|pDec| {
-                                pDec.expand_as_reference();
-                                stamp_dst_planes(pDec, &sFrameCrop, ppDst, pDstInfo)
-                            });
-                            pCtx.last_output_pic = out_ref;
-                        }
+                    if pCtx.iTotalNumMbRec == 0 {
+                        pCtx.inline_partial = None;
                     }
-                }
-                pCtx.pDec = None;
-
-                // frame_num and 8.2.1 POC state update now that the current frame is decoded.
-                let bStartNalIsRef = cur_au(&mut pCtx.access_unit)
-                    .and_then(|au| au.node(au.uiStartPos as usize))
-                    .is_some_and(|nal| nal.sNalHeaderExt.sNalUnitHeader.uiNalRefIdc > 0);
-                if bStartNalIsRef {
-                    {
-                        let info = &mut pCtx.pLastDecPicInfo;
-                        info.iPrevFrameNum = iLastSliceFrameNum;
-                    }
-                }
-                let has_mmco5 = {
-                    let info = &mut pCtx.pLastDecPicInfo;
-                    info.iCurPicFrameNum = iLastSliceFrameNum;
-                    FinishPictureOrderCount(info);
-                    if info.bLastHasMmco5 {
-                        info.iPrevFrameNum = 0;
-                    }
-                    info.bLastHasMmco5
+                    return ERR_INFO_INVALID_PARAM;
                 };
-                if has_mmco5 {
-                    if let Some(au) = cur_au(&mut pCtx.access_unit) {
-                        let start = au.uiStartPos as usize;
-                        let end = au.uiEndPos as usize;
-                        for idx in start..=end {
-                            if let Some(nal) = au.node_mut(idx) {
-                                nal.sNalData
-                                    .sVclNal
-                                    .sSliceHeaderExt
-                                    .sSliceHeader
-                                    .iPicOrderCnt = 0;
+
+                if !sps.bGapsInFrameNumValueAllowedFlag {
+                    let uiLog2MaxFrameNum = sps.uiLog2MaxFrameNum;
+                    let kbIdrFlag = hdr_ext.bIdrFlag
+                        || hdr_ext.sNalUnitHeader.eNalUnitType == NAL_UNIT_CODED_SLICE_IDR;
+                    let iPrevFrameNum = pCtx.pLastDecPicInfo.iPrevFrameNum;
+                    let wrap = (1i32 << uiLog2MaxFrameNum.clamp(4, 16)) - 1;
+                    if !kbIdrFlag
+                        && pSh.iFrameNum != iPrevFrameNum
+                        && pSh.iFrameNum != ((iPrevFrameNum + 1) & wrap)
+                    {
+                        WelsLog(
+                            pCtx.sLogCtx,
+                            WELS_LOG_WARNING,
+                            "referencing pictures lost due frame gaps exist",
+                        );
+                        if let Some(ref mut p) = pCtx.inline_partial {
+                            p.all_ref_complete = false;
+                        }
+                        pCtx.iErrorCode |= dsRefLost;
+                        if pCtx.pParam.eEcActiveIdc == ERROR_CON_DISABLE {
+                            pCtx.bParamSetsLostFlag = true;
+                            clear_slice_jobs_scratch(&mut pCtx.slice_jobs_scratch);
+                            if pCtx.iTotalNumMbRec == 0 {
+                                pCtx.inline_partial = None;
                             }
+                            return GENERATE_ERROR_NO(
+                                ERR_LEVEL_SLICE_HEADER,
+                                ERR_INFO_REFERENCE_PIC_LOST,
+                            );
                         }
                     }
                 }
+
+                if iCurrIdD == (kuiDependencyIdMax as i16) && iCurrIdQ == (BASE_QUALITY_ID as i16) {
+                    iRet = InitRefPicList(
+                        pCtx,
+                        Some(&pSh),
+                        Some(&pSh.pRefPicListReordering),
+                        hdr_ext.uiQualityId,
+                        pSh.iPicOrderCnt,
+                    );
+                    if iRet != ERR_NONE {
+                        pCtx.bRPLRError = true;
+                        if let Some(ref mut p) = pCtx.inline_partial {
+                            p.all_ref_complete = false;
+                        }
+                        HandleReferenceLost(pCtx);
+                        if pCtx.sLogCtx.is_enabled(WELS_LOG_DEBUG) {
+                            WelsLog(
+                                pCtx.sLogCtx,
+                                WELS_LOG_DEBUG,
+                                &format!(
+                                    "reference picture introduced by this frame is lost during transmission! uiTId: {}",
+                                    hdr_ext.uiTemporalId
+                                ),
+                            );
+                        }
+                        if pCtx.pParam.eEcActiveIdc == ERROR_CON_DISABLE {
+                            clear_slice_jobs_scratch(&mut pCtx.slice_jobs_scratch);
+                            if pCtx.iTotalNumMbRec == 0 {
+                                pCtx.inline_partial = None;
+                            }
+                            return iRet;
+                        }
+                    }
+                }
+
+                let ref_pics_ok = check_ref_pics(&pCtx.sRefPic, pSh.eSliceType);
+                let mut fallback_tags = FrameRefTagMap::default();
+                let mut bindings = {
+                    let SWelsDecoderContext {
+                        sRefPic,
+                        inline_partial,
+                        ..
+                    } = &mut *pCtx;
+                    let tag_map = inline_partial
+                        .as_mut()
+                        .map_or(&mut fallback_tags, |p| &mut p.frame_ref_tags);
+                    SliceRefBindings::from_dpb_lists_with_tags(
+                        &sRefPic.pRefList,
+                        sRefPic.uiRefCount,
+                        pSh.uiRefCount,
+                        pSh.eSliceType,
+                        ref_pics_ok,
+                        tag_map,
+                    )
+                };
+                bindings.rplr_error = pCtx.bRPLRError;
+                if hdr_ext.uiQualityId == BASE_QUALITY_ID {
+                    bindings.use_weighted_pred = pps.bWeightedPredFlag;
+                    bindings.use_weighted_bipred = pps.uiWeightedBipredIdc != 0;
+                    if pps.bWeightedPredFlag || pps.uiWeightedBipredIdc != 0 {
+                        bindings.pred_weight_table = Some(pSh.sPredWeightTable);
+                    }
+                    if pSh.eSliceType == B_SLICE {
+                        // ITU-T H.264 8.4.3: implicit weights index modified
+                        // RefPicList0/1 (post-RPLR, clause 8.2.4.3), after `InitRefPicList`.
+                        create_implicit_weight_table(
+                            &pCtx.sRefPic,
+                            pps.uiWeightedBipredIdc,
+                            &pSh,
+                            &mut bindings,
+                        );
+                    }
+                }
+                if pSh.eSliceType == B_SLICE {
+                    prepare_b_slice_direct_tables(pCtx, &pSh, &mut bindings);
+                }
+
+                batch_layer_dq_id = Some(hdr_ext.uiLayerDqId);
+                batch_last_nal_ext = Some(hdr_ext);
+                if hdr_ext.uiQualityId == BASE_QUALITY_ID {
+                    batch_last_marking = Some(pSh.sRefMarking);
+                }
+                batch_last_sps_ref = Some(pSh.sps_ref);
+
+                pCtx.slice_jobs_scratch.push(SliceJob {
+                    nal_header_ext: hdr_ext,
+                    slice_header_ext: pShExt,
+                    bits_read: nal.sNalData.sVclNal.sSliceBitsRead,
+                    sps,
+                    pps,
+                    param_set_generation: pCtx.sSpsPpsCtx.uiParamSetGeneration,
+                    refs: bindings,
+                    need_reconstruct: bReconstructSlice,
+                    layer_dq_id: hdr_ext.uiLayerDqId,
+                    sps_ref: pSh.sps_ref,
+                });
             }
 
-            if pNalCur.is_none() {
-                break;
+            iLastIdD = iCurrIdD;
+            iLastIdQ = iCurrIdQ;
+
+            iIdx += 1;
+            pNalCur = if iIdx <= iEndIdx {
+                Some(iIdx as usize)
+            } else {
+                None
+            };
+
+            match nal_hdr(pCtx, pNalCur) {
+                Some(h)
+                    if iLastIdD == (h.uiDependencyId as i16)
+                        && iLastIdQ == (h.uiQualityId as i16) => {}
+                _ => break,
             }
         }
-        ERR_NONE
-    };
-    pCtx.pDqLayersList = owned_layer;
-    iRet
+
+        let Some(mut partial) = pCtx.inline_partial.take() else {
+            break;
+        };
+
+        if let Some(dq_id) = batch_layer_dq_id {
+            partial.last_layer_dq_id = dq_id;
+        }
+        if let Some(ext) = batch_last_nal_ext {
+            partial.last_nal_header_ext = ext;
+        }
+        if let Some(m) = batch_last_marking {
+            partial.last_ref_pic_marking = Some(m);
+        }
+        if let Some(s) = batch_last_sps_ref {
+            partial.last_sps_ref = s;
+        }
+        partial.entry.frame_num = iLastSliceFrameNum;
+        partial.entry.frame_poc = pCtx.pLastDecPicInfo.iCurFramePoc;
+        partial.entry.idr_flag = partial.last_nal_header_ext.bIdrFlag;
+
+        if !pCtx.slice_jobs_scratch.is_empty() {
+            let mut slice_err = 0i32;
+            let slice_ret = pCtx.inline_worker.execute_slices_into(
+                &pCtx.sRawData,
+                &mut partial.pic_writer,
+                &mut pCtx.slice_jobs_scratch,
+                pCtx.sSpsPpsCtx.bAvcBasedFlag,
+                pCtx.iCurSeqIntervalMaxPicWidth,
+                pCtx.pParam.eEcActiveIdc,
+                pCtx.pParam.bParseOnly,
+                pCtx.bInstantDecFlag,
+                false,
+                partial.mb_w,
+                partial.mb_h,
+                &mut partial.total_mb_rec,
+                &mut partial.mb_eced_prop_num,
+                &mut partial.slice_recon_damaged,
+                &mut slice_err,
+            );
+            pCtx.iTotalNumMbRec = partial.total_mb_rec;
+            pCtx.iErrorCode |= slice_err;
+            for slice in &pCtx.slice_jobs_scratch {
+                partial.used_l0_incomplete |= slice.refs.used_l0_incomplete();
+                partial.list0_empty_on_inter |= slice.refs.list0_empty_on_inter;
+            }
+            clear_slice_jobs_scratch(&mut pCtx.slice_jobs_scratch);
+            if (slice_err & dsBitstreamError) != 0 {
+                partial.all_ref_complete = false;
+            }
+            if slice_ret != ERR_NONE {
+                partial.all_ref_complete = false;
+                if partial.slice_recon_damaged {
+                    partial.entry.is_complete = false;
+                    if pCtx.iTotalNumMbRec != 0 {
+                        pCtx.inline_partial = Some(partial);
+                    }
+                    return slice_ret;
+                }
+                HandleReferenceLostL0(pCtx);
+                if pCtx.pParam.eEcActiveIdc == ERROR_CON_DISABLE {
+                    if pCtx.iTotalNumMbRec != 0 {
+                        pCtx.inline_partial = Some(partial);
+                    }
+                    return slice_ret;
+                }
+            }
+        }
+
+        if let Some(err) = batch_early_err {
+            partial.all_ref_complete = false;
+            partial.entry.is_complete = false;
+            if pCtx.iTotalNumMbRec != 0 {
+                pCtx.inline_partial = Some(partial);
+            }
+            return err;
+        }
+
+        if partial.all_ref_complete && (partial.list0_empty_on_inter || partial.used_l0_incomplete)
+        {
+            partial.all_ref_complete = false;
+        }
+        partial.entry.is_complete = partial.all_ref_complete && !partial.slice_recon_damaged;
+        if !partial.all_ref_complete {
+            pCtx.iErrorCode |= dsDataErrorConcealed;
+        }
+
+        if partial.last_layer_dq_id == kuiTargetLayerDqId {
+            let total_mbs = partial.mb_w * partial.mb_h;
+            let is_ref_pic = pCtx.uiNalRefIdc > 0;
+            pCtx.bUsedAsRef = is_ref_pic;
+            let marking = partial.last_ref_pic_marking.unwrap_or_default();
+            let nal_hdr_ext = partial.last_nal_header_ext;
+            let sps_ref = partial.last_sps_ref;
+
+            if pCtx.pParam.bParseOnly {
+                iRet = decode_frame_construction(
+                    pCtx,
+                    &mut partial.entry,
+                    sps_ref,
+                    nal_hdr_ext.bIdrFlag,
+                    partial.mb_eced_num,
+                    partial.mb_eced_prop_num,
+                    partial.slice_recon_damaged,
+                    ppDst,
+                    pDstInfo,
+                );
+                if iRet != ERR_NONE {
+                    pCtx.inline_partial = Some(partial);
+                    return iRet;
+                }
+                partial.pic_writer.finish();
+                if let Err(err) = finish_decoded_frame_tail(
+                    pCtx,
+                    &mut partial.entry,
+                    is_ref_pic,
+                    &marking,
+                    &nal_hdr_ext,
+                    sps_ref,
+                    iLastSliceFrameNum,
+                    false,
+                    true,
+                    None,
+                ) {
+                    return err;
+                }
+            } else if pCtx.bInstantDecFlag && (partial.total_mb_rec as usize) != total_mbs {
+                iRet = decode_frame_construction(
+                    pCtx,
+                    &mut partial.entry,
+                    sps_ref,
+                    nal_hdr_ext.bIdrFlag,
+                    partial.mb_eced_num,
+                    partial.mb_eced_prop_num,
+                    partial.slice_recon_damaged,
+                    ppDst,
+                    pDstInfo,
+                );
+                pCtx.inline_partial = Some(partial);
+                return iRet;
+            } else {
+                partial.ec = capture_ec_snapshot(
+                    pCtx,
+                    partial.entry.frame_poc,
+                    partial.entry.idr_flag,
+                    !pCtx.bInstantDecFlag,
+                );
+                let (ec_mb_w, ec_mb_h) = active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps)
+                    .map_or((partial.mb_w, partial.mb_h), |sps| {
+                        (sps.iMbWidth as usize, sps.iMbHeight as usize)
+                    });
+                let mut ec_ran = false;
+                pCtx.inline_worker.finalize_frame_into(
+                    partial.pic_writer,
+                    &partial.ec,
+                    ec_mb_w,
+                    ec_mb_h,
+                    is_ref_pic,
+                    false,
+                    &mut partial.total_mb_rec,
+                    &mut partial.mb_eced_num,
+                    &mut pCtx.iErrorCode,
+                    &mut ec_ran,
+                );
+                pCtx.iTotalNumMbRec = partial.total_mb_rec;
+                if ec_ran {
+                    partial.entry.is_complete = false;
+                    if let Some((iMbWidth, iMbHeight, iSpsId)) =
+                        active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps)
+                            .map(|sps| (sps.iMbWidth, sps.iMbHeight, sps.iSpsId))
+                    {
+                        partial.entry.mb_num = (iMbWidth * iMbHeight) as i32;
+                        partial.entry.sps_id = iSpsId;
+                    }
+                }
+                iRet = decode_frame_construction(
+                    pCtx,
+                    &mut partial.entry,
+                    sps_ref,
+                    nal_hdr_ext.bIdrFlag,
+                    partial.mb_eced_num,
+                    partial.mb_eced_prop_num,
+                    partial.slice_recon_damaged,
+                    ppDst,
+                    pDstInfo,
+                );
+                if iRet != ERR_NONE {
+                    return iRet;
+                }
+                if let Err(err) = finish_decoded_frame_tail(
+                    pCtx,
+                    &mut partial.entry,
+                    is_ref_pic,
+                    &marking,
+                    &nal_hdr_ext,
+                    sps_ref,
+                    iLastSliceFrameNum,
+                    false,
+                    true,
+                    Some((ppDst, pDstInfo)),
+                ) {
+                    return err;
+                }
+            }
+        } else {
+            pCtx.inline_partial = Some(partial);
+        }
+
+        if pNalCur.is_none() {
+            break;
+        }
+    }
+    ERR_NONE
 }
 
 pub fn CheckAndFinishLastPic(
     pCtx: &mut SWelsDecoderContext,
-    ppDst: &mut [*mut u8; 3],
+    ppDst: &mut [*const u8; 3],
     pDstInfo: &mut SBufferInfo,
 ) -> bool {
     if pCtx.access_unit.is_none() {
@@ -4413,216 +4967,197 @@ pub fn CheckAndFinishLastPic(
         }
     }
 
-    // Error concealment runs between access units — `ConstructAccessUnit` above may
-    // have just returned — so it derives the layer itself. The layer is moved out of
-    // the context for the block and restored at the single exit.
-    let mut owned_layer = pCtx.pDqLayersList.take();
-    let mut dq_cur = owned_layer.as_deref_mut();
-    let bRet = 'ec: {
-        if bAuBoundaryFlag && pCtx.iTotalNumMbRec != 0 && NeedErrorCon(pCtx, dq_cur.as_deref_mut())
-        {
-            if pCtx.pParam.eEcActiveIdc != ERROR_CON_DISABLE {
-                ImplementErrorCon(pCtx, dq_cur.as_deref_mut());
-                let sps_dims_id = active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps)
-                    .map(|sps| (sps.iMbWidth, sps.iMbHeight, sps.iSpsId));
-                let pps_id = active_pps(&pCtx.sSpsPpsCtx, pCtx.active_pps).map(|pps| pps.iPpsId);
-                if let Some((iMbWidth, iMbHeight, iSpsId)) = sps_dims_id {
-                    pCtx.iTotalNumMbRec = (iMbWidth * iMbHeight) as i32;
-                    if let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec) {
-                        pDec.iSpsId = iSpsId;
-                    }
-                }
-                if let Some(iPpsId) = pps_id {
-                    if let Some(pDec) = dec_pic(&mut pCtx.pPicBuff, pCtx.pDec) {
-                        pDec.iPpsId = iPpsId;
-                    }
-                }
-                DecodeFrameConstruction(pCtx, dq_cur.as_deref(), ppDst, pDstInfo);
-                let dec = pCtx.pDec;
-                {
-                    let info = &mut pCtx.pLastDecPicInfo;
-                    info.pPreviousDecodedPictureInDpb = dec;
-                    if info.sLastNalHdrExt.sNalUnitHeader.uiNalRefIdc > 0 {
-                        if MarkECFrameAsRef(pCtx, dq_cur.as_deref_mut()) == ERR_INFO_INVALID_PTR {
-                            pCtx.iErrorCode |= dsRefListNullPtrs;
-                            break 'ec false;
-                        }
-                        if !pCtx.pParam.bParseOnly {
-                            let sFrameCrop = pCtx.sFrameCrop;
-                            let out_ref = dec_pic(&mut pCtx.pPicBuff, dec).and_then(|pDec| {
-                                stamp_dst_planes(pDec, &sFrameCrop, ppDst, pDstInfo)
-                            });
-                            pCtx.last_output_pic = out_ref;
-                        }
-                    }
-                }
-            } else if pCtx.pParam.bParseOnly {
-                let pParser = parser_bs(&mut pCtx.pParserBsInfo);
-                if let Some(pParser) = pParser {
-                    pParser.iNalNum = 0;
-                }
-                pCtx.bFrameFinish = true;
-            } else {
-                if DecodeFrameConstruction(pCtx, dq_cur.as_deref(), ppDst, pDstInfo) != ERR_NONE {
-                    if pCtx
-                        .pLastDecPicInfo
-                        .sLastNalHdrExt
-                        .sNalUnitHeader
-                        .uiNalRefIdc
-                        > 0
-                        && pCtx.pLastDecPicInfo.sLastNalHdrExt.uiTemporalId == 0
-                    {
-                        pCtx.iErrorCode |= dsNoParamSets;
-                    } else {
-                        pCtx.iErrorCode |= dsBitstreamError;
-                    }
-                    pCtx.pDec = None;
-                    break 'ec false;
-                }
+    if bAuBoundaryFlag && pCtx.iTotalNumMbRec != 0 {
+        return finish_inline_partial_pic(pCtx, ppDst, pDstInfo);
+    }
+    true
+}
+
+/// Finalizes, error-conceals, and finishes any non-empty open `inline_partial`
+/// picture in `pCtx`.
+///
+/// Called both at AU boundaries in [`CheckAndFinishLastPic`] and after inline
+/// fallback in [`crate::decoder::thread_pool::MtPipeline`] so damaged partial
+/// pictures are concealed and committed consistently.
+pub(crate) fn finish_inline_partial_pic(
+    pCtx: &mut SWelsDecoderContext,
+    ppDst: &mut [*const u8; 3],
+    pDstInfo: &mut SBufferInfo,
+) -> bool {
+    let (ec_mb_w, ec_mb_h) = active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps)
+        .map(|sps| (sps.iMbWidth as usize, sps.iMbHeight as usize))
+        .unwrap_or_else(|| {
+            pCtx.inline_partial
+                .as_ref()
+                .map_or((0, 0), |p| (p.mb_w, p.mb_h))
+        });
+    let needs_ec = pCtx
+        .inline_partial
+        .as_ref()
+        .is_some_and(|_| need_error_con(&pCtx.inline_worker.dq, ec_mb_w, ec_mb_h));
+    if needs_ec && let Some(mut partial) = pCtx.inline_partial.take() {
+        if pCtx.pParam.eEcActiveIdc != ERROR_CON_DISABLE {
+            partial.ec =
+                capture_ec_snapshot(pCtx, partial.entry.frame_poc, partial.entry.idr_flag, true);
+            let nal_hdr_ext = partial.last_nal_header_ext;
+            let is_ref_pic = nal_hdr_ext.sNalUnitHeader.uiNalRefIdc > 0;
+            let mut ec_ran = false;
+            pCtx.inline_worker.finalize_frame_into(
+                partial.pic_writer,
+                &partial.ec,
+                ec_mb_w,
+                ec_mb_h,
+                is_ref_pic,
+                pCtx.pParam.bParseOnly,
+                &mut partial.total_mb_rec,
+                &mut partial.mb_eced_num,
+                &mut pCtx.iErrorCode,
+                &mut ec_ran,
+            );
+            if ec_ran {
+                partial.entry.is_complete = false;
             }
-            pCtx.pDec = None;
-            // Re-derived: `ConstructAccessUnit` ran above and decodes.
+            pCtx.iTotalNumMbRec = partial.total_mb_rec;
+            if let Some((iMbWidth, iMbHeight, iSpsId)) =
+                active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps)
+                    .map(|sps| (sps.iMbWidth, sps.iMbHeight, sps.iSpsId))
+            {
+                partial.entry.mb_num = (iMbWidth * iMbHeight) as i32;
+                partial.entry.sps_id = iSpsId;
+            }
+            let sps_ref = partial.last_sps_ref;
+            let _ = decode_frame_construction(
+                pCtx,
+                &mut partial.entry,
+                sps_ref,
+                partial.last_nal_header_ext.bIdrFlag,
+                partial.mb_eced_num,
+                partial.mb_eced_prop_num,
+                partial.slice_recon_damaged,
+                ppDst,
+                pDstInfo,
+            );
+            let marking = partial
+                .last_ref_pic_marking
+                .unwrap_or(pCtx.pLastDecPicInfo.sLastSliceHeader.sRefMarking);
+            let last_sps_ref = partial.last_sps_ref;
+            let last_fn = partial.entry.frame_num;
+            let stamp = if !pCtx.pParam.bParseOnly {
+                Some((ppDst, pDstInfo))
+            } else {
+                None
+            };
+            if finish_decoded_frame_tail(
+                pCtx,
+                &mut partial.entry,
+                is_ref_pic,
+                &marking,
+                &nal_hdr_ext,
+                last_sps_ref,
+                last_fn,
+                true,
+                false,
+                stamp,
+            )
+            .is_err()
+            {
+                return false;
+            }
+        } else if pCtx.pParam.bParseOnly {
+            if let Some(pParser) = parser_bs(&mut pCtx.pParserBsInfo) {
+                pParser.iNalNum = 0;
+            }
+            pCtx.bFrameFinish = true;
+        } else {
+            let total_mbs = partial.mb_w * partial.mb_h;
+            let sps_ref = partial.last_sps_ref;
+            let dfc_ret = if pCtx.bInstantDecFlag && (pCtx.iTotalNumMbRec as usize) != total_mbs {
+                decode_frame_construction(
+                    pCtx,
+                    &mut partial.entry,
+                    sps_ref,
+                    partial.last_nal_header_ext.bIdrFlag,
+                    partial.mb_eced_num,
+                    partial.mb_eced_prop_num,
+                    partial.slice_recon_damaged,
+                    ppDst,
+                    pDstInfo,
+                )
+            } else {
+                let mut ec_ran = false;
+                let ec_disabled = EcSnapshot::default();
+                pCtx.inline_worker.finalize_frame_into(
+                    partial.pic_writer,
+                    &ec_disabled,
+                    ec_mb_w,
+                    ec_mb_h,
+                    false,
+                    false,
+                    &mut partial.total_mb_rec,
+                    &mut partial.mb_eced_num,
+                    &mut pCtx.iErrorCode,
+                    &mut ec_ran,
+                );
+                decode_frame_construction(
+                    pCtx,
+                    &mut partial.entry,
+                    sps_ref,
+                    partial.last_nal_header_ext.bIdrFlag,
+                    partial.mb_eced_num,
+                    partial.mb_eced_prop_num,
+                    partial.slice_recon_damaged,
+                    ppDst,
+                    pDstInfo,
+                )
+            };
+            if dfc_ret != ERR_NONE {
+                if partial.last_nal_header_ext.sNalUnitHeader.uiNalRefIdc > 0
+                    && partial.last_nal_header_ext.uiTemporalId == 0
+                {
+                    pCtx.iErrorCode |= dsNoParamSets;
+                } else {
+                    pCtx.iErrorCode |= dsBitstreamError;
+                }
+                pCtx.inline_partial = None;
+                return false;
+            }
+        }
+        if !pCtx.pParam.bParseOnly && pCtx.pParam.eEcActiveIdc == ERROR_CON_DISABLE {
             let bStartNalIsRef = cur_au(&mut pCtx.access_unit)
                 .and_then(|au| au.node(au.uiStartPos as usize))
                 .is_some_and(|nal| nal.sNalHeaderExt.sNalUnitHeader.uiNalRefIdc > 0);
             if bStartNalIsRef {
-                {
-                    let info = &mut pCtx.pLastDecPicInfo;
-                    info.iPrevFrameNum = info.sLastSliceHeader.iFrameNum;
-                }
-            }
-            {
                 let info = &mut pCtx.pLastDecPicInfo;
-                FinishPictureOrderCount(info);
-                if info.bLastHasMmco5 {
-                    info.iPrevFrameNum = 0;
-                }
+                info.iPrevFrameNum = info.sLastSliceHeader.iFrameNum;
+            }
+            let info = &mut pCtx.pLastDecPicInfo;
+            FinishPictureOrderCount(info);
+            if info.bLastHasMmco5 {
+                info.iPrevFrameNum = 0;
+            }
+        } else if pCtx.pParam.bParseOnly {
+            let bStartNalIsRef = cur_au(&mut pCtx.access_unit)
+                .and_then(|au| au.node(au.uiStartPos as usize))
+                .is_some_and(|nal| nal.sNalHeaderExt.sNalUnitHeader.uiNalRefIdc > 0);
+            if bStartNalIsRef {
+                let info = &mut pCtx.pLastDecPicInfo;
+                info.iPrevFrameNum = info.sLastSliceHeader.iFrameNum;
+            }
+            let info = &mut pCtx.pLastDecPicInfo;
+            FinishPictureOrderCount(info);
+            if info.bLastHasMmco5 {
+                info.iPrevFrameNum = 0;
             }
         }
-        true
-    };
-    pCtx.pDqLayersList = owned_layer;
-    bRet
-}
-
-pub fn CheckRefPicturesComplete(
-    pCtx: &mut SWelsDecoderContext,
-    pCurDqLayer: Option<&DqLayerState>,
-) -> bool {
-    {
-        let Some(pCurDqLayer) = pCurDqLayer else {
-            return true;
-        };
-        // This scan reads the current picture's macroblock types and reference
-        // indices *while* resolving the reference-list entries those indices name,
-        // and a malformed stream can put the current picture in that list.
-        let (pDec, pRefs) = cur_and_refs(&mut pCtx.pPicBuff, pCtx.pDec);
-        let Some(pDec) = pDec.map(|p| &*p) else {
-            return true;
-        };
-        if pDec.pMbType.as_slice().is_empty() {
-            return true;
-        }
-        let all_list0_complete = (0..MAX_REF_PIC_COUNT).all(|refIdx| {
-            pRefs
-                .resolve(ref_id(&pCtx.sRefPic, LIST_0, refIdx), Some(pDec))
-                .is_none_or(|pRef| pRef.bIsComplete)
-        });
-        if all_list0_complete {
-            return true;
-        }
-        let mut bAllRefComplete = true;
-        let first_mb = pCurDqLayer
-            .sLayerInfo
-            .sSliceInLayer
-            .sSliceHeaderExt
-            .sSliceHeader
-            .iFirstMbInSlice;
-        let mut iRealMbIdx = first_mb;
-        let totalMb = pCurDqLayer.sLayerInfo.sSliceInLayer.iTotalMbInCurSlice;
-
-        for iMbIdx in 0..totalMb {
-            if iRealMbIdx < 0
-                || (iRealMbIdx as usize) >= pDec.pMbType.as_slice().len()
-                || (iRealMbIdx as usize) >= pDec.pRefIndex[0].as_slice().len()
-            {
-                break;
-            }
-            let mbType = *pDec.pMbType.get(iRealMbIdx as usize);
-            match mbType {
-                MB_TYPE_SKIP | MB_TYPE_16x16 => {
-                    let refIdx = (*pDec.pRefIndex[0].get(iRealMbIdx as usize))[0] as usize;
-                    if refIdx < MAX_REF_PIC_COUNT {
-                        if let Some(pRef) =
-                            pRefs.resolve(ref_id(&pCtx.sRefPic, LIST_0, refIdx), Some(pDec))
-                        {
-                            bAllRefComplete = bAllRefComplete && pRef.bIsComplete;
-                        }
-                    }
-                }
-                MB_TYPE_16x8 => {
-                    let refIdx0 = (*pDec.pRefIndex[0].get(iRealMbIdx as usize))[0] as usize;
-                    let refIdx1 = (*pDec.pRefIndex[0].get(iRealMbIdx as usize))[8] as usize;
-                    if refIdx0 < MAX_REF_PIC_COUNT {
-                        if let Some(pRef0) =
-                            pRefs.resolve(ref_id(&pCtx.sRefPic, LIST_0, refIdx0), Some(pDec))
-                        {
-                            bAllRefComplete = bAllRefComplete && pRef0.bIsComplete;
-                        }
-                    }
-                    if refIdx1 < MAX_REF_PIC_COUNT {
-                        if let Some(pRef1) =
-                            pRefs.resolve(ref_id(&pCtx.sRefPic, LIST_0, refIdx1), Some(pDec))
-                        {
-                            bAllRefComplete = bAllRefComplete && pRef1.bIsComplete;
-                        }
-                    }
-                }
-                MB_TYPE_8x16 => {
-                    let refIdx0 = (*pDec.pRefIndex[0].get(iRealMbIdx as usize))[0] as usize;
-                    let refIdx1 = (*pDec.pRefIndex[0].get(iRealMbIdx as usize))[2] as usize;
-                    if refIdx0 < MAX_REF_PIC_COUNT {
-                        if let Some(pRef0) =
-                            pRefs.resolve(ref_id(&pCtx.sRefPic, LIST_0, refIdx0), Some(pDec))
-                        {
-                            bAllRefComplete = bAllRefComplete && pRef0.bIsComplete;
-                        }
-                    }
-                    if refIdx1 < MAX_REF_PIC_COUNT {
-                        if let Some(pRef1) =
-                            pRefs.resolve(ref_id(&pCtx.sRefPic, LIST_0, refIdx1), Some(pDec))
-                        {
-                            bAllRefComplete = bAllRefComplete && pRef1.bIsComplete;
-                        }
-                    }
-                }
-                MB_TYPE_8x8 | MB_TYPE_8x8_REF0 => {
-                    let indices = [0, 2, 8, 10];
-                    for &sub in &indices {
-                        let refIdx = (*pDec.pRefIndex[0].get(iRealMbIdx as usize))[sub] as usize;
-                        if refIdx < MAX_REF_PIC_COUNT {
-                            if let Some(pRef) =
-                                pRefs.resolve(ref_id(&pCtx.sRefPic, LIST_0, refIdx), Some(pDec))
-                            {
-                                bAllRefComplete = bAllRefComplete && pRef.bIsComplete;
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-            if !bAllRefComplete {
-                break;
-            }
-            iRealMbIdx = first_mb + iMbIdx + 1;
-        }
-        bAllRefComplete
+        pCtx.last_frame_dpb_snapshot = capture_frame_dpb_snapshot(pCtx);
     }
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decoder::nalu::SNalUnit;
     use crate::safe::mb_grid::LIST_COUNT;
 
     /// `safe/mb_grid.rs` declares its own `LIST_COUNT`; this is the one place it and
@@ -4678,13 +5213,9 @@ mod tests {
 
     #[test]
     fn test_update_dec_stat_null_layer() {
-        {
-            {
-                let mut ctx = SWelsDecoderContext::new_boxed();
-                UpdateDecStatNoFreezingInfo(&mut ctx, None);
-                UpdateDecStat(&mut ctx, None, true);
-            }
-        }
+        let mut ctx = SWelsDecoderContext::new_boxed();
+        update_dec_stat_from_qp_stats(&mut ctx.pDecoderStatistics, false, false, None, true, false);
+        assert_eq!(ctx.pDecoderStatistics.uiDecodedFrameCount, 0);
     }
 
     #[test]
@@ -4725,22 +5256,44 @@ mod tests {
         }
     }
 
+    fn make_test_dpb_entry(frame_id: u64, poc: i32) -> DpbEntry {
+        let mut pic =
+            crate::decoder::progressive_pic::ProgressivePic::try_new(16, 16).expect("test pic");
+        let (pw, pr) =
+            crate::decoder::progressive_pic::ProgressivePic::open(&mut pic, frame_id, true)
+                .expect("open");
+        pw.finish();
+        let mut e = DpbEntry::from_reader(pr);
+        e.frame_id = frame_id;
+        e.frame_poc = poc;
+        e
+    }
+
     #[test]
     fn test_inline_delegation_stubs_null_layer() {
-        {
-            {
-                let mut ctx = SWelsDecoderContext::new_boxed();
-                let pCtx = &mut *ctx;
-                assert_eq!(WelsTargetSliceConstruction(pCtx, None), ERR_NONE);
-                assert_eq!(WelsDecodeSlice(pCtx, None, true, None, true), ERR_NONE);
-                assert_eq!(WelsInitRefList(pCtx, None, 0), ERR_NONE);
-                assert_eq!(WelsInitBSliceRefList(pCtx, None, 0), ERR_NONE);
-                assert_eq!(WelsReorderRefList(pCtx, None), ERR_INFO_INVALID_PTR);
-                assert_eq!(WelsReorderRefList2(pCtx, None), ERR_INFO_INVALID_PTR);
-                assert_eq!(WelsMarkAsRef(pCtx, None), ERR_INFO_INVALID_PTR);
-                WelsResetRefPic(pCtx);
-            }
-        }
+        let mut ctx = SWelsDecoderContext::new_boxed();
+        let pCtx = &mut *ctx;
+        assert_eq!(WelsInitRefList(pCtx, None, 0), ERR_NONE);
+        assert_eq!(WelsInitBSliceRefList(pCtx, None, 0), ERR_NONE);
+        assert_eq!(
+            WelsReorderRefList(pCtx, None, None, 0),
+            ERR_INFO_INVALID_PTR
+        );
+        assert_eq!(WelsReorderRefList2(pCtx, None, None), ERR_INFO_INVALID_PTR);
+        let mut entry = make_test_dpb_entry(1, 0);
+        assert_eq!(
+            WelsMarkAsRef(
+                pCtx,
+                &mut entry,
+                &SRefPicMarking::default(),
+                &SNalUnitHeaderExt::default(),
+                None
+            ),
+            ERR_NONE
+        );
+        assert_eq!(pCtx.sRefPic.uiShortRefCount[LIST_0], 1);
+        WelsResetRefPic(pCtx);
+        assert_eq!(pCtx.sRefPic.uiShortRefCount[LIST_0], 0);
     }
 
     #[test]
@@ -4769,23 +5322,13 @@ mod tests {
     fn test_chapter_7_frame_finalization() {
         {
             {
-                let mut ppDst = [std::ptr::null_mut(); 3];
+                let mut ppDst = [std::ptr::null(); 3];
                 let mut dst_info = SBufferInfo::default();
                 assert!(!CheckAndFinishLastPic(
                     &mut SWelsDecoderContext::new_boxed(),
                     &mut ppDst,
                     &mut dst_info
                 ));
-                // The absent layer is what the function refuses on.
-                assert_eq!(
-                    DecodeFrameConstruction(
-                        &mut SWelsDecoderContext::new_boxed(),
-                        None,
-                        &mut ppDst,
-                        &mut dst_info
-                    ),
-                    ERR_INFO_INVALID_PTR
-                );
                 WelsDecodeAccessUnitEnd(&mut SWelsDecoderContext::new_boxed());
 
                 let mut stat = SDecoderStatistics::default();
@@ -4915,13 +5458,17 @@ mod tests {
 
         // Entries 0 and 1 are the zeroed buffer; 2 is the first one a `ParseSps` has
         // filled. `uiTotalMbCount > 0` is the initialized test.
-        ctx.sSpsPpsCtx.sSpsBuffer[2].iSpsId = 2;
-        ctx.sSpsPpsCtx.sSpsBuffer[2].iMbWidth = 5;
-        ctx.sSpsPpsCtx.sSpsBuffer[2].iMbHeight = 3;
-        ctx.sSpsPpsCtx.sSpsBuffer[2].uiTotalMbCount = 15;
-        // A later entry, to show the scan stops at the first rather than the last.
-        ctx.sSpsPpsCtx.sSpsBuffer[7].iSpsId = 7;
-        ctx.sSpsPpsCtx.sSpsBuffer[7].uiTotalMbCount = 99;
+        {
+            let sps2 = ctx.sSpsPpsCtx.sps_mut(2);
+            sps2.iSpsId = 2;
+            sps2.iMbWidth = 5;
+            sps2.iMbHeight = 3;
+            sps2.uiTotalMbCount = 15;
+            // A later entry, to show the scan stops at the first rather than the last.
+            let sps7 = ctx.sSpsPpsCtx.sps_mut(7);
+            sps7.iSpsId = 7;
+            sps7.uiTotalMbCount = 99;
+        }
 
         // `CreatePicBuff` returns `None` on a bare context with zero dimensions, so
         // `SyncPictureResolutionExt` returns 1 at its own guard — after the scan has run
@@ -4999,7 +5546,7 @@ mod tests {
         ctx.sRawData = raw;
 
         let k_filler: [u8; 16] = [0, 0, 0, 1, 0x0c, 0x80, 0, 0, 0, 1, 0x0c, 0x80, 0, 0, 0, 1];
-        let mut dst = [std::ptr::null_mut(); 3];
+        let mut dst = [std::ptr::null(); 3];
         let mut dst_info = SBufferInfo::default();
         let ret = WelsDecodeBs(
             &mut ctx,
@@ -5067,17 +5614,23 @@ mod tests {
     fn test_alloc_pic_buff_uses_max_layer_resolution() {
         let mut ctx = SWelsDecoderContext::new_boxed();
         // Base layer SPS 0: 1x1 MB (16x16)
-        ctx.sSpsPpsCtx.sSpsBuffer[0].iSpsId = 0;
-        ctx.sSpsPpsCtx.sSpsBuffer[0].iMbWidth = 1;
-        ctx.sSpsPpsCtx.sSpsBuffer[0].iMbHeight = 1;
-        ctx.sSpsPpsCtx.sSpsBuffer[0].uiTotalMbCount = 1;
+        {
+            let sps0 = ctx.sSpsPpsCtx.sps_mut(0);
+            sps0.iSpsId = 0;
+            sps0.iMbWidth = 1;
+            sps0.iMbHeight = 1;
+            sps0.uiTotalMbCount = 1;
+        }
         ctx.sSpsPpsCtx.bSpsAvailFlags[0] = true;
 
         // Spatial enhancement Subset SPS 0: 4x3 MB (64x48)
-        ctx.sSpsPpsCtx.sSubsetSpsBuffer[0].sSps.iSpsId = 0;
-        ctx.sSpsPpsCtx.sSubsetSpsBuffer[0].sSps.iMbWidth = 4;
-        ctx.sSpsPpsCtx.sSubsetSpsBuffer[0].sSps.iMbHeight = 3;
-        ctx.sSpsPpsCtx.sSubsetSpsBuffer[0].sSps.uiTotalMbCount = 12;
+        {
+            let sub0 = ctx.sSpsPpsCtx.subset_sps_mut(0);
+            sub0.sSps.iSpsId = 0;
+            sub0.sSps.iMbWidth = 4;
+            sub0.sSps.iMbHeight = 3;
+            sub0.sSps.uiTotalMbCount = 12;
+        }
         ctx.sSpsPpsCtx.bSubspsAvailFlags[0] = true;
 
         ctx.active_sps = Some(SpsRef {
@@ -5096,7 +5649,7 @@ mod tests {
         assert_eq!(AllocPicBuffOnNewSeqBegin(&mut ctx), ERR_NONE);
         assert_eq!(ctx.iImgWidthInPixel, 64);
         assert_eq!(ctx.iImgHeightInPixel, 48);
-        let dq = ctx.pDqLayersList.as_ref().unwrap();
+        let dq = &ctx.inline_worker.dq;
         assert_eq!(dq.grid.dims().mb_width(), 4);
         assert_eq!(dq.grid.dims().mb_height(), 3);
     }
@@ -5320,48 +5873,30 @@ mod tests {
 
     #[test]
     fn test_temporal_scaling_and_implicit_weights_do_not_overflow_on_wide_pocs() {
-        use crate::decoder::picture::SPicture;
-
-        let mut pic0 = SPicture::default();
-        pic0.iFramePoc = i32::MIN + 10;
-        pic0.bUsedAsRef = true;
-
-        let mut pic1 = SPicture::default();
-        pic1.iFramePoc = i32::MAX - 10;
-        pic1.bUsedAsRef = true;
-
-        let pool = crate::decoder::pic_queue::PicPool::over(vec![
-            Some(Box::new(pic0)),
-            Some(Box::new(pic1)),
-        ]);
-        let (s0, s1) = (Some(pool.id(0)), Some(pool.id(1)));
+        let ref0 = make_test_dpb_entry(1, i32::MIN + 10);
+        let ref1 = make_test_dpb_entry(2, i32::MAX - 10);
 
         let mut ctx = SWelsDecoderContext::new_boxed();
-        ctx.pPicBuff = Some(pool);
-        ctx.sSpsPpsCtx.sPpsBuffer[0].iPpsId = 0;
-        ctx.sSpsPpsCtx.sPpsBuffer[0].uiWeightedBipredIdc = 2;
-        ctx.sSpsPpsCtx.bPpsAvailFlags[0] = true;
-        ctx.sRefPic.pRefList[LIST_0][0] = s0;
-        ctx.sRefPic.pRefList[LIST_1][0] = s1;
+        ctx.sRefPic.pRefList[LIST_0][0] = Some(ref0);
+        ctx.sRefPic.pRefList[LIST_1][0] = Some(ref1);
         ctx.sRefPic.uiRefCount = [1, 1];
 
-        let mut dq = Box::new(DqLayerState::for_grid(MbDims::none()));
-        dq.bUseWeightedBiPredIdc = true;
-        dq.sPredWeightTable = Some(SPredWeightTable::default());
-        {
-            let sh = &mut dq.sLayerInfo.sSliceInLayer.sSliceHeaderExt.sSliceHeader;
-            sh.pps_id = Some(0);
-            sh.iDirectSpatialMvPredFlag = 0;
-            sh.uiRefCount = [1, 1];
-            sh.iPicOrderCnt = 100; // `100 - (i32::MIN + 10)` exceeds `i32::MAX`
-        }
+        let mut sh = SSliceHeader::default();
+        sh.pps_id = Some(0);
+        sh.iDirectSpatialMvPredFlag = 0;
+        sh.uiRefCount = [1, 1];
+        sh.iPicOrderCnt = 100; // `100 - (i32::MIN + 10)` exceeds `i32::MAX`
 
-        ComputeColocatedTemporalScaling(&mut ctx, Some(&mut *dq));
-        assert_eq!(dq.sLayerInfo.sSliceInLayer.iMvScale[LIST_0][0], 256);
+        let mut bindings = SliceRefBindings::default();
+        bindings.use_weighted_bipred = true;
+        bindings.pred_weight_table = Some(SPredWeightTable::default());
 
-        CreateImplicitWeightTable(&mut ctx, Some(&mut *dq));
+        compute_colocated_temporal_scaling(&ctx.sRefPic, &sh, &mut bindings);
+        assert_eq!(bindings.mv_scale_l0[0], 256);
+
+        create_implicit_weight_table(&ctx.sRefPic, 2, &sh, &mut bindings);
         assert_eq!(
-            dq.sPredWeightTable.as_ref().unwrap().iImplicitWeight[0][0],
+            bindings.pred_weight_table.as_ref().unwrap().iImplicitWeight[0][0],
             0
         );
     }
@@ -5381,7 +5916,7 @@ mod tests {
         assert!(poc0 > IMinInt32);
 
         // POC type 1: saturating negative sum below `i32::MIN` must stay `> IMinInt32`
-        // so `ReleaseBufferedReadyPictureReorder` can always emit/flush the frame.
+        // so `ReorderQueue` always receives POCs strictly above the sentinel bound.
         let mut sps1 = SSps::default();
         sps1.uiPocType = 1;
         sps1.uiLog2MaxFrameNum = 4;
@@ -5398,11 +5933,12 @@ mod tests {
 
     #[test]
     fn test_reused_prefetched_pdec_derives_poc_fills_gaps_and_reprefetches_claimed_slot() {
-        let pool = CreatePicBuff(false, 4, 16, 16).unwrap();
-        let (id0, id1, id2, id3) = (pool.id(0), pool.id(1), pool.id(2), pool.id(3));
+        let mut pool = ProgressivePicPool::try_new(false, 4, 16, 16).unwrap();
 
         let mut ctx = SWelsDecoderContext::new_boxed();
-        ctx.pPicBuff = Some(pool);
+        let (pw0, reader0) = pool.acquire(true).unwrap();
+        pw0.finish();
+        ctx.pPicBuff = Some(Box::new(pool));
         ctx.pParam.bParseOnly = true;
         ctx.pParam.eEcActiveIdc = ERROR_CON_DISABLE;
         let sps_ref = Some(SpsRef {
@@ -5412,7 +5948,7 @@ mod tests {
         ctx.active_sps = sps_ref;
         ctx.active_pps = Some(0);
         {
-            let sps = &mut ctx.sSpsPpsCtx.sSpsBuffer[0];
+            let sps = ctx.sSpsPpsCtx.sps_mut(0);
             sps.iSpsId = 0;
             sps.uiPocType = 2;
             sps.uiLog2MaxFrameNum = 4;
@@ -5423,24 +5959,21 @@ mod tests {
             sps.uiTotalMbCount = 1;
         }
         ctx.sSpsPpsCtx.bSpsAvailFlags[0] = true;
-        ctx.sSpsPpsCtx.sPpsBuffer[0].iPpsId = 0;
+        ctx.sSpsPpsCtx.pps_mut(0).iPpsId = 0;
         ctx.sSpsPpsCtx.bPpsAvailFlags[0] = true;
 
-        // Seed `id0` as short-term reference `frame_num == 0`.
-        if let Some(p0) = ctx.pPicBuff.as_deref_mut().and_then(|p| p.slot_mut(id0)) {
-            p0.iFrameNum = 0;
-            p0.iFramePoc = 0;
-        }
-        crate::decoder::manage_dec_ref::AddShortTermToList(&mut ctx, false, Some(id0));
+        // Seed `reader0` as short-term reference `frame_num == 0`.
+        let mut e0 = DpbEntry::from_reader(reader0);
+        e0.frame_num = 0;
+        e0.frame_poc = 0;
+        crate::decoder::manage_dec_ref::AddShortTermToList(&mut ctx, e0);
         ctx.pLastDecPicInfo.iPrevFrameNum = 0;
         ctx.pLastDecPicInfo.iPrevPocFrameNum = 0;
-        // Simulate an aborted picture that left `pDec == Some(id1)` with `iTotalNumMbRec == 0`
-        // and a stale `iCurFramePoc`.
-        ctx.pDec = Some(id1);
+        // Simulate an aborted picture that left `iTotalNumMbRec == 0` and a stale `iCurFramePoc`.
         ctx.iTotalNumMbRec = 0;
         ctx.pLastDecPicInfo.iCurFramePoc = 999;
+        ctx.inline_worker.ensure_dims(MbDims::new(1, 1));
 
-        ctx.pDqLayersList = Some(Box::new(DqLayerState::for_grid(MbDims::new(1, 1))));
         let mut au = Box::new(SAccessUnit::default());
         let mut nal = SNalUnit::default();
         nal.sNalHeaderExt.sNalUnitHeader.eNalUnitType = NAL_UNIT_CODED_SLICE;
@@ -5456,37 +5989,41 @@ mod tests {
         au.uiEndPos = 0;
         ctx.access_unit = Some(au);
 
-        let mut dst = [std::ptr::null_mut(); 3];
+        let mut dst = [std::ptr::null(); 3];
         let mut dst_info = SBufferInfo::default();
         let _ = DecodeCurrentAccessUnit(&mut ctx, &mut dst, &mut dst_info);
 
-        // Missing frames 1 and 2 must be generated into `id1` and `id2` with POCs 2 and 4,
-        // and the incoming frame 3 must re-prefetch `id3` and derive POC 6 (not stale 999).
+        // Missing frames 1 and 2 must be generated into DPB with POCs 2 and 4,
+        // and the incoming frame 3 must derive POC 6 (not stale 999).
         assert_eq!(ctx.sRefPic.uiShortRefCount[LIST_0], 3);
-        let pool_ref = ctx.pPicBuff.as_deref().unwrap();
-        assert_eq!(pool_ref.slot(id1).unwrap().iFrameNum, 1);
-        assert_eq!(pool_ref.slot(id1).unwrap().iFramePoc, 2);
-        assert_eq!(pool_ref.slot(id2).unwrap().iFrameNum, 2);
-        assert_eq!(pool_ref.slot(id2).unwrap().iFramePoc, 4);
-        assert_eq!(pool_ref.slot(id3).unwrap().iFramePoc, 6);
-        assert_ne!(ctx.pLastDecPicInfo.iCurFramePoc, 999);
+        let gap2 = ctx.sRefPic.pShortRefList[LIST_0][0].as_ref().unwrap();
+        let gap1 = ctx.sRefPic.pShortRefList[LIST_0][1].as_ref().unwrap();
+        assert_eq!(gap1.frame_num, 1);
+        assert_eq!(gap1.frame_poc, 2);
+        assert_eq!(gap2.frame_num, 2);
+        assert_eq!(gap2.frame_poc, 4);
+        assert_eq!(ctx.pLastDecPicInfo.iCurFramePoc, 6);
     }
 
     #[test]
     fn slice_header_and_mmco_extreme_values_do_not_overflow() {
         let mut ctx = SWelsDecoderContext::new_boxed();
-        let sps = &mut ctx.sSpsPpsCtx.sSpsBuffer[0];
-        sps.uiLog2MaxFrameNum = 4;
-        sps.uiPocType = 2;
-        sps.iNumRefFrames = 4;
-        sps.iMbWidth = 2;
-        sps.iMbHeight = 2;
-        sps.uiTotalMbCount = 4;
-        sps.bFrameMbsOnlyFlag = true;
+        {
+            let sps = ctx.sSpsPpsCtx.sps_mut(0);
+            sps.uiLog2MaxFrameNum = 4;
+            sps.uiPocType = 2;
+            sps.iNumRefFrames = 4;
+            sps.iMbWidth = 2;
+            sps.iMbHeight = 2;
+            sps.uiTotalMbCount = 4;
+            sps.bFrameMbsOnlyFlag = true;
+        }
         ctx.sSpsPpsCtx.bSpsAvailFlags[0] = true;
-        let pps = &mut ctx.sSpsPpsCtx.sPpsBuffer[0];
-        pps.iPicInitQp = 26;
-        pps.bDeblockingFilterControlPresentFlag = true;
+        {
+            let pps = ctx.sSpsPpsCtx.pps_mut(0);
+            pps.iPicInitQp = 26;
+            pps.bDeblockingFilterControlPresentFlag = true;
+        }
         ctx.sSpsPpsCtx.bPpsAvailFlags[0] = true;
 
         use crate::decoder::bit_stream::TestBitWriter;
@@ -5536,16 +6073,18 @@ mod tests {
         }
 
         // Same validate-before-scale check for SVC inter-layer deblocking offsets.
-        let subset = &mut ctx.sSpsPpsCtx.sSubsetSpsBuffer[0];
-        subset.sSps.uiLog2MaxFrameNum = 4;
-        subset.sSps.uiPocType = 2;
-        subset.sSps.iNumRefFrames = 4;
-        subset.sSps.iMbWidth = 2;
-        subset.sSps.iMbHeight = 2;
-        subset.sSps.uiTotalMbCount = 4;
-        subset.sSps.bFrameMbsOnlyFlag = true;
-        subset.sSpsSvcExt.bInterLayerDeblockingFilterCtrlPresentFlag = true;
-        subset.sSpsSvcExt.bSliceHeaderRestrictionFlag = true;
+        {
+            let subset = ctx.sSpsPpsCtx.subset_sps_mut(0);
+            subset.sSps.uiLog2MaxFrameNum = 4;
+            subset.sSps.uiPocType = 2;
+            subset.sSps.iNumRefFrames = 4;
+            subset.sSps.iMbWidth = 2;
+            subset.sSps.iMbHeight = 2;
+            subset.sSps.uiTotalMbCount = 4;
+            subset.sSps.bFrameMbsOnlyFlag = true;
+            subset.sSpsSvcExt.bInterLayerDeblockingFilterCtrlPresentFlag = true;
+            subset.sSpsSvcExt.bSliceHeaderRestrictionFlag = true;
+        }
         ctx.sSpsPpsCtx.bSubspsAvailFlags[0] = true;
 
         let mut parse_svc_ext = |il_alpha_div2: i32, il_beta_div2: i32| -> (i32, SSliceHeaderExt) {
@@ -5650,5 +6189,230 @@ mod tests {
             (ret, sh.sRefMarking.sMmcoRef[0].iLongTermFrameIdx),
             (ERR_NONE, i32::MAX)
         );
+    }
+
+    fn init_replay_test_ctx() -> Box<SWelsDecoderContext> {
+        let mut ctx = SWelsDecoderContext::new_boxed();
+        let mut param = SDecodingParam::default();
+        param.uiTargetDqLayer = u8::MAX;
+        param.eEcActiveIdc = ERROR_CON_DISABLE;
+        param.sVideoProperty.eVideoBsType =
+            crate::api::codec_api::VIDEO_BITSTREAM_TYPE::VIDEO_BITSTREAM_SVC;
+        ctx.pParam = param;
+        WelsDecoderLastDecPicInfoDefaults(&mut ctx.pLastDecPicInfo);
+        ctx.reorder_queue.reset();
+        WelsDecoderDefaults(&mut ctx, None);
+        WelsDecoderSpsPpsDefaults(&mut ctx.sSpsPpsCtx);
+        assert_eq!(WelsInitStaticMemory(&mut ctx), 0);
+        DecoderConfigParam(&mut ctx, &param);
+        ctx
+    }
+
+    #[test]
+    fn st_error_side_effects_sets_param_sets_lost_only_when_matching_st() {
+        let mut dst_info = SBufferInfo::default();
+
+        // Default Annex-B non-IDR under ERROR_CON_DISABLE: bParamSetsLostFlag stays false.
+        let mut ctx = init_replay_test_ctx();
+        ctx.bParamSetsLostFlag = false;
+        ctx.iErrorCode = dsBitstreamError;
+        assert_eq!(
+            apply_st_error_and_stats_side_effects(&mut ctx, NAL_UNIT_CODED_SLICE, &mut dst_info),
+            None
+        );
+        assert!(!ctx.bParamSetsLostFlag);
+
+        // IDR under ERROR_CON_DISABLE: sets bParamSetsLostFlag.
+        let mut ctx = init_replay_test_ctx();
+        ctx.bParamSetsLostFlag = false;
+        ctx.iErrorCode = dsBitstreamError;
+        assert_eq!(
+            apply_st_error_and_stats_side_effects(
+                &mut ctx,
+                NAL_UNIT_CODED_SLICE_IDR,
+                &mut dst_info
+            ),
+            None
+        );
+        assert!(ctx.bParamSetsLostFlag);
+
+        // Param-set NAL under ERROR_CON_DISABLE: sets bParamSetsLostFlag.
+        let mut ctx = init_replay_test_ctx();
+        ctx.bParamSetsLostFlag = false;
+        ctx.iErrorCode = dsBitstreamError;
+        assert_eq!(
+            apply_st_error_and_stats_side_effects(&mut ctx, NAL_UNIT_SPS, &mut dst_info),
+            None
+        );
+        assert!(ctx.bParamSetsLostFlag);
+
+        // VIDEO_BITSTREAM_AVC non-IDR under ERROR_CON_DISABLE: sets bParamSetsLostFlag.
+        let mut ctx = init_replay_test_ctx();
+        ctx.bParamSetsLostFlag = false;
+        ctx.eVideoType = crate::api::codec_api::VIDEO_BITSTREAM_TYPE::VIDEO_BITSTREAM_AVC;
+        ctx.iErrorCode = dsBitstreamError;
+        assert_eq!(
+            apply_st_error_and_stats_side_effects(&mut ctx, NAL_UNIT_CODED_SLICE, &mut dst_info),
+            None
+        );
+        assert!(ctx.bParamSetsLostFlag);
+
+        // Concealed frame under EC: keeps bParamSetsLostFlag false, marks dsDataErrorConcealed.
+        let mut ctx = init_replay_test_ctx();
+        ctx.bParamSetsLostFlag = false;
+        ctx.pParam.eEcActiveIdc = ERROR_CON_SLICE_COPY;
+        ctx.iErrorCode = dsBitstreamError;
+        ctx.iMbNum = 4;
+        ctx.iMbEcedNum = 1;
+        dst_info.iBufferStatus = 1;
+        assert_eq!(
+            apply_st_error_and_stats_side_effects(
+                &mut ctx,
+                NAL_UNIT_CODED_SLICE_IDR,
+                &mut dst_info
+            ),
+            None
+        );
+        assert!(!ctx.bParamSetsLostFlag);
+        assert_ne!(ctx.iErrorCode & dsDataErrorConcealed, 0);
+        assert_eq!(ctx.pDecoderStatistics.uiDecodedFrameCount, 1);
+    }
+
+    #[test]
+    fn decode_current_au_preserves_prior_slices_for_ec_on_later_slice_validation_error() {
+        use crate::decoder::bit_stream::TestBitWriter;
+
+        let mut ctx = init_replay_test_ctx();
+        ctx.pParam.eEcActiveIdc = ERROR_CON_SLICE_COPY;
+        ctx.pParam.sVideoProperty.eVideoBsType = crate::api::codec_api::VIDEO_BITSTREAM_DEFAULT;
+        let param = ctx.pParam;
+        DecoderConfigParam(&mut ctx, &param);
+
+        let mut sps_w = TestBitWriter::new();
+        sps_w.write_bits(8, 66); // Baseline
+        sps_w.write_bits(8, 0xC0);
+        sps_w.write_bits(8, 30);
+        sps_w.write_ue(0); // sps_id
+        sps_w.write_ue(0); // log2_max_frame_num_minus4
+        sps_w.write_ue(2); // poc_type = 2
+        sps_w.write_ue(1); // max_num_ref_frames = 1
+        sps_w.write_bit(0); // gaps_in_frame_num_value_allowed_flag = 0
+        sps_w.write_ue(1); // pic_width_in_mbs_minus1 = 1 -> 2 MBs wide
+        sps_w.write_ue(0); // pic_height_in_map_units_minus1 = 0 -> 1 MB tall
+        sps_w.write_bits(4, 0b1100); // frame_mbs_only=1, direct_8x8=1, crop=0, vui=0
+
+        let mut pps_w = TestBitWriter::new();
+        pps_w.write_ue(0); // pps_id
+        pps_w.write_ue(0); // sps_id
+        pps_w.write_bits(2, 0);
+        pps_w.write_ue(0);
+        pps_w.write_ue(0);
+        pps_w.write_ue(0);
+        pps_w.write_bits(3, 0);
+        pps_w.write_ue(0);
+        pps_w.write_ue(0);
+        pps_w.write_ue(0);
+        pps_w.write_bits(3, 0);
+
+        let make_idr_slice = |first_mb: u32, y_val: u8| {
+            let mut w = TestBitWriter::new();
+            w.write_ue(first_mb);
+            w.write_ue(7); // I_SLICE
+            w.write_ue(0); // pps_id
+            w.write_bits(4, 0); // frame_num
+            w.write_ue(0); // idr_pic_id
+            w.write_bits(2, 0); // no_output=0, ltr=0
+            w.write_ue(0); // slice_qp_delta
+            w.write_ue(25); // I_PCM
+            w.byte_align_zero();
+            w.write_bytes(&[y_val; 256]);
+            w.write_bytes(&[128u8; 128]);
+            w.into_annexb(0x65)
+        };
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&sps_w.into_annexb(0x67));
+        stream.extend_from_slice(&pps_w.into_annexb(0x68));
+        stream.extend_from_slice(&make_idr_slice(0, 77));
+        stream.extend_from_slice(&make_idr_slice(1, 99));
+
+        let mut pp_dst = [std::ptr::null(); 3];
+        let mut dst_info = SBufferInfo::default();
+        let st = WelsDecodeBs(
+            &mut ctx,
+            &stream,
+            stream.len() as i32,
+            &mut pp_dst,
+            &mut dst_info,
+            std::ptr::null_mut(),
+        );
+        assert_eq!(st, dsErrorFree);
+
+        {
+            let au = ctx.access_unit.as_deref_mut().expect("queued AU");
+            assert_eq!(au.uiAvailUnitsNum, 2);
+            au.uiEndPos = 1;
+            au.node_mut(1)
+                .unwrap()
+                .sNalData
+                .sVclNal
+                .sSliceHeaderExt
+                .sSliceHeader
+                .iMbWidth = 999;
+        }
+        ctx.bAuReadyFlag = true;
+
+        let ret = ConstructAccessUnit(&mut ctx, &mut pp_dst, &mut dst_info);
+        assert_eq!(ret, ERR_INFO_INVALID_PARAM);
+        assert_eq!(ctx.iTotalNumMbRec, 1);
+        assert!(ctx.inline_partial.is_some());
+
+        assert!(finish_inline_partial_pic(
+            &mut ctx,
+            &mut pp_dst,
+            &mut dst_info
+        ));
+        assert_eq!(dst_info.iBufferStatus, 1);
+        assert_ne!(ctx.iErrorCode & dsDataErrorConcealed, 0);
+    }
+
+    #[test]
+    fn finish_frame_construction_does_not_set_buffer_status_when_stamp_fails() {
+        use crate::decoder::progressive_pic::ProgressivePic;
+        let mut ctx = init_replay_test_ctx();
+        ctx.pParam.eEcActiveIdc = ERROR_CON_SLICE_COPY;
+        let mut pic = ProgressivePic::try_new(32, 32).expect("alloc");
+        let (writer, reader) = ProgressivePic::open(&mut pic, 1, true).expect("open");
+        writer.abort();
+
+        let mut entry = DpbEntry::from_reader(reader);
+        entry.is_complete = true;
+        let mut pp_dst = [std::ptr::dangling(); 3];
+        let mut dst_info = SBufferInfo::default();
+        dst_info.pDst = pp_dst;
+
+        let ret = finish_frame_construction_common(
+            &mut ctx,
+            &mut entry,
+            2,
+            2,
+            FrameQpStats::default(),
+            false,
+            None,
+            None,
+            true,
+            4,
+            0,
+            0,
+            false,
+            true,
+            &mut pp_dst,
+            &mut dst_info,
+        );
+        assert_eq!(ret, ERR_INFO_INVALID_PARAM);
+        assert_eq!(dst_info.iBufferStatus, 0);
+        assert_eq!(pp_dst, [std::ptr::null(); 3]);
+        assert_eq!(dst_info.pDst, [std::ptr::null(); 3]);
+        assert!(ctx.last_output_pic.is_none());
     }
 }

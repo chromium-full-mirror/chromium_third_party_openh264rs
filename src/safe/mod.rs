@@ -6,12 +6,12 @@
 
 //! Safe vocabulary types for the codec.
 //!
-//! Index/position types (`BsCursor`, `MbIndex`, `PicId`, etc.) do not borrow buffers;
+//! Index/position types (`BsCursor`, `MbIndex`, [`pool::Id`], etc.) do not borrow buffers;
 //! buffers are passed in as parameters or wrapped in ephemeral lifetime-carrying views
 //! ([`plane::PlaneCursor`], [`plane::PlaneCursorMut`], [`plane::PlaneBand`],
 //! [`plane::PlaneBandMut`], [`plane::PlaneSpan`], [`plane::PlaneSpanMut`],
 //! [`mb_grid::MbWindow`], [`mb_grid::MbSplit`], [`mb_grid::MbSlice`],
-//! [`mvd_cost::MvdCostCursor`], [`pool::PoolRest`]).
+//! [`mvd_cost::MvdCostCursor`]).
 //!
 //! Bounds come from slice indexing: beyond validating their construction
 //! invariant these types add no checks of their own, they arrange for the

@@ -30,7 +30,7 @@
 #![deny(unsafe_code)]
 #![forbid(unsafe_code)]
 
-//! CPU feature flags — `codec/common/inc/cpu_core.h`.
+//! CPU feature flags and core-count detection — `codec/common/inc/cpu_core.h`.
 //!
 //! Values are reused across architectures (`WELS_CPU_NEON` and `WELS_CPU_SSE` are both
 //! `0x4`, `WELS_CPU_MMI` and `WELS_CPU_MMX` both `0x1`): the bits are namespaced by
@@ -84,6 +84,13 @@ pub const WELS_CPU_MMI: u32 = 0x00000001;
 pub const WELS_CPU_MSA: u32 = 0x00000002;
 pub const WELS_CPU_LSX: u32 = 0x00000003;
 pub const WELS_CPU_LASX: u32 = 0x00000004;
+
+/// Detected host logical CPU core count (at least `1`).
+pub fn GetCPUCount() -> i32 {
+    std::thread::available_parallelism()
+        .map(|n| n.get().min(i32::MAX as usize) as i32)
+        .unwrap_or(1)
+}
 
 #[cfg(test)]
 mod tests {

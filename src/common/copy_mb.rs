@@ -36,7 +36,7 @@
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 #![forbid(unsafe_code)]
 
-use crate::safe::plane::{BlockRows, PlaneCursorMut, RefSamples};
+use crate::safe::plane::{BlockRows, PlaneCursorMut, RefSamples, RowSampleView};
 
 #[cold]
 #[inline(never)]
@@ -61,12 +61,13 @@ pub(crate) fn copy_block<const W: usize, const H: usize, S: RefSamples + Copy>(
         let s = src.span::<W, H>(0, 0);
         let mut d = dst.span_mut::<W, H>(0, 0);
         if let (Some((mut sh, st)), Some((mut dh, dt))) =
-            (s.split_rows::<W, H>(), d.split_rows_mut::<W, H>())
+            (s.split_views::<W, H>(), d.split_rows_mut::<W, H>())
         {
             for _ in 0..(H - 1) {
-                *dh.next().expect("copy_block dst row") = sh.next().expect("copy_block src row");
+                *dh.next().expect("copy_block dst row") =
+                    sh.next().expect("copy_block src row").sub::<W>(0);
             }
-            *dt = st();
+            *dt = st.sub::<W>(0);
             return;
         }
     }

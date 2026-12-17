@@ -42,9 +42,6 @@ fn idx(center: usize, dx: isize, dy: isize, stride: usize) -> usize {
 }
 
 /// An owned, padded pixel plane: the buffer, its geometry, and nothing else.
-///
-/// Mirrors the `pBuffer[i]` / `pData[i]` / `iLinesize[i]` triple of `SPicture`
-/// (`decoder/picture.rs`), collapsed into one value that owns its bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaddedPlane {
     /// `(height + 2*pad) * stride` bytes, or more — an allocation whose row count was
@@ -98,6 +95,7 @@ impl PaddedPlane {
     /// `pad * stride + pad`, `stride < width + 2*pad`, or a buffer too small to hold
     /// `(height + 2*pad)` rows — each leaves some legal logical coordinate
     /// unaddressable.
+    #[cfg(test)]
     pub fn from_parts(
         buf: Vec<u8>,
         stride: usize,
@@ -143,8 +141,8 @@ impl PaddedPlane {
     /// addressable byte.
     ///
     /// `stride` may be zero here and nowhere else: with no bytes to index it is
-    /// metadata, not geometry, and [`from_parts`](Self::from_parts) would have to divide
-    /// by it to recover the padding. `SPicture::default()` uses `empty(0)`.
+    /// metadata, not geometry, and `from_parts` would have to divide
+    /// by it to recover the padding.
     pub fn empty(stride: usize) -> Self {
         assert!(stride <= u32::MAX as usize, "stride {stride} exceeds u32");
         Self {
@@ -164,12 +162,14 @@ impl PaddedPlane {
     }
 
     /// Picture width in pixels, excluding padding.
+    #[cfg(test)]
     #[inline]
     pub fn width(&self) -> usize {
         self.width
     }
 
     /// Picture height in pixels, excluding padding.
+    #[cfg(test)]
     #[inline]
     pub fn height(&self) -> usize {
         self.height
@@ -211,27 +211,6 @@ impl PaddedPlane {
         &mut self.buf
     }
 
-    /// The buffer's root address, without taking a slice of it.
-    ///
-    /// Not a convenience over `as_mut_slice().as_mut_ptr()` but a different aliasing
-    /// statement: `&mut self.buf` deref-coerces to `&mut [u8]`, a `Unique` retag over
-    /// the whole allocation, which pops every pointer previously derived from this
-    /// plane — so a caller that keeps one raw cursor and then asks the same plane for
-    /// another would invalidate the first (`WelsInitCurrentLayer` stamps `pEncData`
-    /// from the source picture's planes, and `AnalyzePictureComplexity` asks the same
-    /// picture for its planes again later in the frame).
-    ///
-    /// `Vec::as_mut_ptr` reads the pointer out of the `Vec`'s own header instead, so
-    /// repeated calls are sibling `SharedReadWrite` derivations that coexist, which is
-    /// what every raw cursor here assumes.
-    ///
-    /// Still `&mut self`, because the pointer is writable and the borrow checker is what
-    /// keeps a `&[u8]` from being live at the same time.
-    #[inline]
-    pub fn root_ptr(&mut self) -> *mut u8 {
-        self.buf.as_mut_ptr()
-    }
-
     /// Sample at logical `(x, y)`; negative coordinates read the padding.
     #[cfg(test)]
     #[inline]
@@ -256,6 +235,7 @@ impl PaddedPlane {
     }
 
     /// Mutable slice of `len` samples of row `y` starting at logical `x0`.
+    #[cfg(test)]
     #[inline]
     pub fn row_mut(&mut self, y: isize, x0: isize, len: usize) -> &mut [u8] {
         let start = idx(self.origin, x0, y, self.stride);
@@ -278,6 +258,7 @@ impl PaddedPlane {
 
     /// A write cursor anchored at logical `(x, y)` — the safe form of the roving
     /// `pDstY` pointer in C++ `decode_slice.cpp:1944`.
+    #[cfg(any(test, feature = "bench-internals"))]
     #[inline(always)]
     pub fn cursor_mut(&mut self, x: isize, y: isize) -> PlaneCursorMut<'_> {
         debug_assert!(self.stride <= u32::MAX as usize);
@@ -287,66 +268,6 @@ impl PaddedPlane {
             center,
             stride: self.stride,
         }
-    }
-
-    /// Two read cursors at the same logical `(x, y)` on two planes, sharing the
-    /// `y * stride` multiply when both planes have the same stride and origin
-    /// (the invariant for Cb/Cr planes in 4:2:0 pictures).
-    #[inline(always)]
-    pub fn cursor_pair<'a>(
-        a: &'a PaddedPlane,
-        b: &'a PaddedPlane,
-        x: isize,
-        y: isize,
-    ) -> (PlaneCursor<'a>, PlaneCursor<'a>) {
-        debug_assert!(a.stride <= u32::MAX as usize && b.stride <= u32::MAX as usize);
-        let ca = idx(a.origin, x, y, a.stride);
-        let cb = if a.stride == b.stride && a.origin == b.origin {
-            ca
-        } else {
-            idx(b.origin, x, y, b.stride)
-        };
-        (
-            PlaneCursor {
-                buf: &a.buf,
-                center: ca,
-                stride: a.stride,
-            },
-            PlaneCursor {
-                buf: &b.buf,
-                center: cb,
-                stride: b.stride,
-            },
-        )
-    }
-
-    /// Mutable twin of [`cursor_pair`](Self::cursor_pair).
-    #[inline(always)]
-    pub fn cursor_mut_pair<'a>(
-        a: &'a mut PaddedPlane,
-        b: &'a mut PaddedPlane,
-        x: isize,
-        y: isize,
-    ) -> (PlaneCursorMut<'a>, PlaneCursorMut<'a>) {
-        debug_assert!(a.stride <= u32::MAX as usize && b.stride <= u32::MAX as usize);
-        let ca = idx(a.origin, x, y, a.stride);
-        let cb = if a.stride == b.stride && a.origin == b.origin {
-            ca
-        } else {
-            idx(b.origin, x, y, b.stride)
-        };
-        (
-            PlaneCursorMut {
-                buf: &mut a.buf,
-                center: ca,
-                stride: a.stride,
-            },
-            PlaneCursorMut {
-                buf: &mut b.buf,
-                center: cb,
-                stride: b.stride,
-            },
-        )
     }
 
     /// A read-only horizontal band covering logical rows `[y_start, y_end)` (including
@@ -507,6 +428,24 @@ impl<'a> PlaneBand<'a> {
         }
     }
 
+    /// Constructs a read-only horizontal band from a slice, stride, and pre-biased
+    /// logical `(0, 0)` offset (`pad as isize - y_start * stride as isize`).
+    #[inline(always)]
+    pub(crate) fn from_raw_parts(buf: &'a [u8], stride: usize, biased_origin: isize) -> Self {
+        debug_assert!(stride <= u32::MAX as usize);
+        Self {
+            buf,
+            stride,
+            biased_origin,
+        }
+    }
+
+    /// Whether this band covers no bytes.
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
     #[inline(always)]
     fn local_center(&self, x: isize, y: isize) -> usize {
         (self.biased_origin + y * self.stride as isize + x) as usize
@@ -521,6 +460,64 @@ impl<'a> PlaneBand<'a> {
             center: self.local_center(x, y),
             stride: self.stride,
         }
+    }
+}
+
+/// Read-only Y/Cb/Cr horizontal bands whose Cb and Cr planes have been
+/// validated once to share identical `stride` and `biased_origin`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct YuvPlaneBands<'a> {
+    y: PlaneBand<'a>,
+    u_buf: &'a [u8],
+    v_buf: &'a [u8],
+    c_stride: usize,
+    c_biased_origin: isize,
+}
+
+impl<'a> YuvPlaneBands<'a> {
+    #[inline(always)]
+    pub(crate) fn from_bands(bands: [PlaneBand<'a>; 3]) -> Self {
+        let [y, u, v] = bands;
+        assert!(
+            u.stride == v.stride && u.biased_origin == v.biased_origin,
+            "chroma bands must share stride ({} vs {}) and biased_origin ({} vs {})",
+            u.stride,
+            v.stride,
+            u.biased_origin,
+            v.biased_origin,
+        );
+        debug_assert!(y.stride <= u32::MAX as usize && u.stride <= u32::MAX as usize);
+        Self {
+            y,
+            u_buf: u.buf,
+            v_buf: v.buf,
+            c_stride: u.stride,
+            c_biased_origin: u.biased_origin,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn cursors(
+        &self,
+        lx: isize,
+        ly: isize,
+        cx: isize,
+        cy: isize,
+    ) -> (PlaneCursor<'a>, PlaneCursor<'a>, PlaneCursor<'a>) {
+        debug_assert!(self.y.stride <= u32::MAX as usize && self.c_stride <= u32::MAX as usize);
+        let src_y = self.y.cursor(lx, ly);
+        let cc = (self.c_biased_origin + cy * self.c_stride as isize + cx) as usize;
+        let src_u = PlaneCursor {
+            buf: self.u_buf,
+            center: cc,
+            stride: self.c_stride,
+        };
+        let src_v = PlaneCursor {
+            buf: self.v_buf,
+            center: cc,
+            stride: self.c_stride,
+        };
+        (src_y, src_u, src_v)
     }
 }
 
@@ -549,7 +546,33 @@ impl<'a> PlaneBandMut<'a> {
         }
     }
 
-    #[cfg(test)]
+    /// Constructs a mutable horizontal band from a slice, stride, and pre-biased
+    /// logical `(0, 0)` offset (`pad as isize - y_start * stride as isize`).
+    #[inline(always)]
+    pub(crate) fn from_raw_parts(buf: &'a mut [u8], stride: usize, biased_origin: isize) -> Self {
+        debug_assert!(stride <= u32::MAX as usize);
+        Self {
+            buf,
+            stride,
+            biased_origin,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn stride(&self) -> usize {
+        self.stride
+    }
+
+    #[inline(always)]
+    pub(crate) fn biased_origin(&self) -> isize {
+        self.biased_origin
+    }
+
+    #[inline(always)]
+    pub(crate) fn buf_mut(&mut self) -> &mut [u8] {
+        self.buf
+    }
+
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.buf.is_empty()
@@ -558,6 +581,12 @@ impl<'a> PlaneBandMut<'a> {
     #[inline(always)]
     fn local_center(&self, x: isize, y: isize) -> usize {
         (self.biased_origin + y * self.stride as isize + x) as usize
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn local_center_cold(&self, x: isize, y: isize) -> usize {
+        self.local_center(x, y)
     }
 
     /// Reborrows this band as a read-only [`PlaneBand`].
@@ -599,6 +628,36 @@ impl<'a> PlaneBandMut<'a> {
             center,
             stride: self.stride,
         }
+    }
+
+    /// Mutable chroma cursor pair sharing the `y * stride` multiply when both
+    /// bands have identical stride and biased origin.
+    #[inline(always)]
+    pub(crate) fn cursor_mut_pair<'b>(
+        a: &'b mut PlaneBandMut<'a>,
+        b: &'b mut PlaneBandMut<'a>,
+        x: isize,
+        y: isize,
+    ) -> (PlaneCursorMut<'b>, PlaneCursorMut<'b>) {
+        debug_assert!(a.stride <= u32::MAX as usize && b.stride <= u32::MAX as usize);
+        let ca = a.local_center(x, y);
+        let cb = if a.stride == b.stride && a.biased_origin == b.biased_origin {
+            ca
+        } else {
+            b.local_center_cold(x, y)
+        };
+        (
+            PlaneCursorMut {
+                buf: a.buf,
+                center: ca,
+                stride: a.stride,
+            },
+            PlaneCursorMut {
+                buf: b.buf,
+                center: cb,
+                stride: b.stride,
+            },
+        )
     }
 }
 
@@ -1453,30 +1512,6 @@ impl<'a> PlaneCursorMut<'a> {
         PlaneSpanMut::cut(self.buf, start, self.stride, W, H)
     }
 
-    /// `len` samples of relative row `sy` starting at relative column `sx0`, copied
-    /// onto relative row `dy` starting at column `0`, within this one plane.
-    ///
-    /// A reference list entry naming the picture being decoded makes motion compensation
-    /// read and write one allocation, so there is no second cursor to hand
-    /// [`row`](Self::row) and [`row_mut`](Self::row_mut) at once. Both windows are indices
-    /// into the same slice, and `copy_within` has memmove semantics, so an overlapping
-    /// window is defined.
-    ///
-    /// # Panics
-    /// If either window leaves the buffer, at the slice index — same contract as
-    /// [`row`](Self::row).
-    #[inline]
-    pub fn copy_row_within(&mut self, sx0: isize, sy: isize, dy: isize, len: usize) {
-        let src = idx(self.center, sx0, sy, self.stride);
-        let dst = idx(self.center, 0, dy, self.stride);
-        // Both ends are checked before anything moves: `copy_within` panics on an
-        // out-of-range source range or destination start, and the explicit index of the
-        // destination end makes the message name this plane rather than the slice
-        // primitive.
-        let _ = &self.buf[dst..][..len];
-        self.buf.copy_within(src..src + len, dst);
-    }
-
     /// The same view rebased by `(dx, dy)`, consuming it — the `pDstY.add(16)` of
     /// the MB walk.
     #[cfg(test)]
@@ -1507,23 +1542,6 @@ impl<'a> PlaneCursorMut<'a> {
             center,
             stride: self.stride,
         }
-    }
-
-    /// A read-only cursor at the same anchor, borrowing this one.
-    #[inline]
-    pub fn as_ref(&self) -> PlaneCursor<'_> {
-        PlaneCursor {
-            buf: self.buf,
-            center: self.center,
-            stride: self.stride,
-        }
-    }
-
-    /// Byte offset of the anchor within the underlying buffer.
-    #[cfg(test)]
-    #[inline]
-    pub fn center(&self) -> usize {
-        self.center
     }
 
     /// Bytes per row.
@@ -1684,7 +1702,7 @@ mod tests {
         assert_eq!(p.stride(), 224);
         assert_eq!(p.as_slice().len(), 0);
         assert_eq!(p.origin(), 0);
-        // And the zero-stride form, which only `SPicture::default()` builds.
+        // And the zero-stride empty form.
         assert_eq!(PaddedPlane::empty(0).stride(), 0);
     }
 
@@ -1803,15 +1821,6 @@ mod tests {
     }
 
     #[test]
-    fn cursor_mut_as_ref_sees_the_same_samples() {
-        let mut p = PaddedPlane::new(32, 32, 16, 64);
-        let mut c = p.cursor_mut(0, 0);
-        c.set(1, 1, 42);
-        assert_eq!(c.as_ref().at(1, 1), 42);
-        assert_eq!(c.as_ref().center(), c.center());
-    }
-
-    #[test]
     #[should_panic(expected = "cursor anchor")]
     fn cursor_rejects_an_anchor_outside_the_buffer() {
         let buf = [0u8; 64];
@@ -1912,5 +1921,65 @@ mod tests {
         let bands = p.split_bands_mut(&[(0, 16), (16, 32)]);
         // Reading row 16 from a band ending at row 16 must panic.
         let _ = bands[0].cursor(0, 15).at(0, 1);
+    }
+
+    #[test]
+    fn yuv_plane_bands_cursors_match_individual_bands() {
+        let mut y = PaddedPlane::new(32, 32, 8, 64);
+        let mut u = PaddedPlane::new(16, 16, 4, 32);
+        let mut v = PaddedPlane::new(16, 16, 4, 32);
+        for row in 0..32isize {
+            for col in 0..32isize {
+                y.set(col, row, ((row * 3 + col) & 0xff) as u8);
+            }
+        }
+        for row in 0..16isize {
+            for col in 0..16isize {
+                u.set(col, row, ((row * 5 + col + 1) & 0xff) as u8);
+                v.set(col, row, ((row * 7 + col + 2) & 0xff) as u8);
+            }
+        }
+        let bands = [
+            PlaneBand::from_raw_parts(&y.buf, y.stride(), (8 * y.stride() + 8) as isize),
+            PlaneBand::from_raw_parts(&u.buf, u.stride(), (4 * u.stride() + 4) as isize),
+            PlaneBand::from_raw_parts(&v.buf, v.stride(), (4 * v.stride() + 4) as isize),
+        ];
+        let yuv = YuvPlaneBands::from_bands(bands);
+        for &(lx, ly, cx, cy) in &[(0isize, 0isize, 0isize, 0isize), (16, 16, 8, 8), (3, 12, 5, 7)]
+        {
+            let (cy_yuv, cu_yuv, cv_yuv) = yuv.cursors(lx, ly, cx, cy);
+            assert_eq!(cy_yuv.at(0, 0), bands[0].cursor(lx, ly).at(0, 0));
+            assert_eq!(cy_yuv.at(1, 2), bands[0].cursor(lx, ly).at(1, 2));
+            assert_eq!(cu_yuv.at(0, 0), bands[1].cursor(cx, cy).at(0, 0));
+            assert_eq!(cv_yuv.at(0, 0), bands[2].cursor(cx, cy).at(0, 0));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "chroma bands must share stride")]
+    fn yuv_plane_bands_rejects_mismatched_chroma_stride() {
+        let y = PaddedPlane::new(32, 32, 8, 64);
+        let u = PaddedPlane::new(16, 16, 4, 32);
+        let v = PaddedPlane::new(16, 16, 4, 48);
+        let bands = [
+            PlaneBand::from_raw_parts(&y.buf, y.stride(), (8 * y.stride() + 8) as isize),
+            PlaneBand::from_raw_parts(&u.buf, u.stride(), (4 * u.stride() + 4) as isize),
+            PlaneBand::from_raw_parts(&v.buf, v.stride(), (4 * v.stride() + 4) as isize),
+        ];
+        let _ = YuvPlaneBands::from_bands(bands);
+    }
+
+    #[test]
+    #[should_panic(expected = "chroma bands must share stride")]
+    fn yuv_plane_bands_rejects_mismatched_chroma_biased_origin() {
+        let y = PaddedPlane::new(32, 32, 8, 64);
+        let u = PaddedPlane::new(16, 16, 4, 32);
+        let v = PaddedPlane::new(16, 16, 4, 32);
+        let bands = [
+            PlaneBand::from_raw_parts(&y.buf, y.stride(), (8 * y.stride() + 8) as isize),
+            PlaneBand::from_raw_parts(&u.buf, u.stride(), (4 * u.stride() + 4) as isize),
+            PlaneBand::from_raw_parts(&v.buf, v.stride(), (4 * v.stride() + 5) as isize),
+        ];
+        let _ = YuvPlaneBands::from_bands(bands);
     }
 }

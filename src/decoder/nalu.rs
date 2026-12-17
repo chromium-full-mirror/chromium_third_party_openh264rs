@@ -74,6 +74,10 @@ use crate::decoder::slice::{
 // ============================================================================
 
 pub const MAX_NAL_UNIT_NUM_IN_AU: usize = 32;
+/// Hard ceiling on VCL NAL units buffered in one access unit across ST and MT
+/// before failing with `dsOutOfMemory` (covers 1080p 1-slice-per-MB streams
+/// such as `jm_1080p_allslice.264` with 8,160 slices/AU).
+pub const MAX_AU_NALS: u32 = 8192;
 pub const NAL_UNIT_HEADER_EXT_SIZE: usize = 3;
 pub const SPS_PPS_BS_SIZE: usize = 128;
 
@@ -615,16 +619,6 @@ pub const g_kuiDequantScaling8x8Default: [[u8; 64]; 2] = [
 // ============================================================================
 // Bitstream Parsing & Access Unit Parser Implementation
 // ============================================================================
-
-/// Equality of two POD parameter-set structs, standing in for the `memcmp`
-/// guards in `ParseSps` / `ParsePps` (`au_parser.cpp`).
-fn bytes_equal<T: PartialEq>(a: &T, b: &T) -> bool {
-    a == b
-}
-
-fn bytes_copy<T: Copy>(dst: &mut T, src: &T) {
-    *dst = *src;
-}
 
 /// Decodes the 3-byte SVC NAL Unit Header Extension.
 ///
@@ -1253,6 +1247,12 @@ pub fn ParseNalHeader(
                     }
                     pCtx.bAuReadyFlag = true;
                     pCtx.bNextNewSeqBegin = new_seq(pCtx);
+                } else if uiAvailNalNum > MAX_AU_NALS {
+                    if let Some(au) = cur_au(&mut pCtx.access_unit) {
+                        ForceClearCurrentNal(au);
+                    }
+                    pCtx.iErrorCode |= dsOutOfMemory;
+                    return None;
                 }
             }
         }
@@ -2181,29 +2181,26 @@ pub fn ParseSps(
     if kbUseSubsetFlag {
         if CheckSpsActive(pCtx, tmp_ref, true) {
             // Overwriting the active subset SPS: only act when it actually changed.
-            if !bytes_equal(&pCtx.sSpsPpsCtx.sSubsetSpsBuffer[idx], &*pSubsetSps) {
+            let changed = !pCtx.sSpsPpsCtx.sSubsetSpsBuffer[idx]
+                .as_deref()
+                .is_some_and(|cur| cur == &*pSubsetSps);
+            if changed {
                 if au_has_nals(pCtx) {
-                    bytes_copy(
-                        &mut pCtx.sSpsPpsCtx.sSubsetSpsBuffer[MAX_SPS_COUNT],
-                        &*pSubsetSps,
-                    );
+                    pCtx.sSpsPpsCtx.set_subset_sps(MAX_SPS_COUNT, *pSubsetSps);
                     mark_au_ready(pCtx);
                     pCtx.sSpsPpsCtx.iOverwriteFlags |= OVERWRITE_SUBSETSPS;
                 } else if active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps)
                     .is_some_and(|s| s.iSpsId == pSubsetSps.sSps.iSpsId)
                 {
-                    bytes_copy(
-                        &mut pCtx.sSpsPpsCtx.sSubsetSpsBuffer[MAX_SPS_COUNT],
-                        &*pSubsetSps,
-                    );
+                    pCtx.sSpsPpsCtx.set_subset_sps(MAX_SPS_COUNT, *pSubsetSps);
                     pCtx.sSpsPpsCtx.iOverwriteFlags |= OVERWRITE_SUBSETSPS;
                 } else {
-                    bytes_copy(&mut pCtx.sSpsPpsCtx.sSubsetSpsBuffer[idx], &*pSubsetSps);
+                    pCtx.sSpsPpsCtx.set_subset_sps(idx, *pSubsetSps);
                     pCtx.sSpsPpsCtx.bump_generation();
                 }
             }
         } else {
-            bytes_copy(&mut pCtx.sSpsPpsCtx.sSubsetSpsBuffer[idx], &*pSubsetSps);
+            pCtx.sSpsPpsCtx.set_subset_sps(idx, *pSubsetSps);
             pCtx.sSpsPpsCtx.bSubspsAvailFlags[idx] = true;
             pCtx.sSpsPpsCtx.bSubspsExistAheadFlag = true;
             pCtx.sSpsPpsCtx.bump_generation();
@@ -2211,29 +2208,26 @@ pub fn ParseSps(
     } else {
         if CheckSpsActive(pCtx, tmp_ref, false) {
             // Overwriting the active SPS: only act when it actually changed.
-            if !bytes_equal(&pCtx.sSpsPpsCtx.sSpsBuffer[idx], &pSubsetSps.sSps) {
+            let changed = !pCtx.sSpsPpsCtx.sSpsBuffer[idx]
+                .as_deref()
+                .is_some_and(|cur| cur == &pSubsetSps.sSps);
+            if changed {
                 if au_has_nals(pCtx) {
-                    bytes_copy(
-                        &mut pCtx.sSpsPpsCtx.sSpsBuffer[MAX_SPS_COUNT],
-                        &pSubsetSps.sSps,
-                    );
+                    pCtx.sSpsPpsCtx.set_sps(MAX_SPS_COUNT, pSubsetSps.sSps);
                     pCtx.sSpsPpsCtx.iOverwriteFlags |= OVERWRITE_SPS;
                     mark_au_ready(pCtx);
                 } else if active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps)
                     .is_some_and(|s| s.iSpsId == pSubsetSps.sSps.iSpsId)
                 {
-                    bytes_copy(
-                        &mut pCtx.sSpsPpsCtx.sSpsBuffer[MAX_SPS_COUNT],
-                        &pSubsetSps.sSps,
-                    );
+                    pCtx.sSpsPpsCtx.set_sps(MAX_SPS_COUNT, pSubsetSps.sSps);
                     pCtx.sSpsPpsCtx.iOverwriteFlags |= OVERWRITE_SPS;
                 } else {
-                    bytes_copy(&mut pCtx.sSpsPpsCtx.sSpsBuffer[idx], &pSubsetSps.sSps);
+                    pCtx.sSpsPpsCtx.set_sps(idx, pSubsetSps.sSps);
                     pCtx.sSpsPpsCtx.bump_generation();
                 }
             }
         } else {
-            bytes_copy(&mut pCtx.sSpsPpsCtx.sSpsBuffer[idx], &pSubsetSps.sSps);
+            pCtx.sSpsPpsCtx.set_sps(idx, pSubsetSps.sSps);
             pCtx.sSpsPpsCtx.bSpsAvailFlags[idx] = true;
             pCtx.sSpsPpsCtx.bSpsExistAheadFlag = true;
             pCtx.sSpsPpsCtx.bump_generation();
@@ -2412,8 +2406,10 @@ pub fn ParsePps(
         pPps.bPicScalingMatrixPresentFlag = uiCode != 0;
 
         if pPps.bPicScalingMatrixPresentFlag {
-            if pCtx.sSpsPpsCtx.bSpsAvailFlags[pPps.iSpsId as usize] {
-                let src = ScalingListSource::of(&pCtx.sSpsPpsCtx.sSpsBuffer[pPps.iSpsId as usize]);
+            if pCtx.sSpsPpsCtx.bSpsAvailFlags[pPps.iSpsId as usize]
+                && let Some(sps) = pCtx.sSpsPpsCtx.sSpsBuffer[pPps.iSpsId as usize].as_deref()
+            {
+                let src = ScalingListSource::of(sps);
                 let iRet = ParseScalingList(
                     &src,
                     buf,
@@ -2449,16 +2445,18 @@ pub fn ParsePps(
     let pps_idx = uiPpsId as usize;
     if CheckPpsActive(pCtx, pPps.iPpsId) {
         // Re-sent PPS for an active or pending id: only flag an overwrite when it changed.
-        let unchanged = bytes_equal(&pCtx.sSpsPpsCtx.sPpsBuffer[pps_idx], pPps);
+        let unchanged = pCtx.sSpsPpsCtx.sPpsBuffer[pps_idx]
+            .as_deref()
+            .is_some_and(|cur| cur == pPps);
         if !unchanged {
-            bytes_copy(&mut pCtx.sSpsPpsCtx.sPpsBuffer[MAX_PPS_COUNT], pPps);
+            pCtx.sSpsPpsCtx.set_pps(MAX_PPS_COUNT, *pPps);
             pCtx.sSpsPpsCtx.iOverwriteFlags |= OVERWRITE_PPS;
             if au_has_nals(pCtx) {
                 mark_au_ready(pCtx);
             }
         }
     } else {
-        bytes_copy(&mut pCtx.sSpsPpsCtx.sPpsBuffer[pps_idx], pPps);
+        pCtx.sSpsPpsCtx.set_pps(pps_idx, *pPps);
         pCtx.sSpsPpsCtx.bPpsAvailFlags[pps_idx] = true;
         pCtx.sSpsPpsCtx.bump_generation();
     }
@@ -2915,11 +2913,17 @@ pub fn ParseScalingList(
 /// Grows the node list, keeping every existing node **at its address**
 /// (`memmgr_nal_unit.cpp:120`). Pushing boxed nodes onto a `Vec` leaves the old nodes
 /// where they were, so the growth is invisible to anything holding one.
+///
+/// Capped at `MAX_AU_NALS + 1` slots (the extra slot holds the first VCL NAL of
+/// the next AU while `ParseNalHeader` checks the boundary).
 pub fn ExpandNalUnitList(pAu: &mut SAccessUnit, kiOrgSize: i32, kiExpSize: i32) -> i32 {
     if kiExpSize <= kiOrgSize {
         return ERR_INVALID_PARAMETERS;
     }
     let want = kiExpSize as usize;
+    if want > (MAX_AU_NALS as usize) + 1 {
+        return ERR_INFO_OUT_OF_MEMORY;
+    }
     if pAu
         .nal_units
         .try_reserve(want - pAu.nal_units.len())
@@ -2935,8 +2939,13 @@ pub fn ExpandNalUnitList(pAu: &mut SAccessUnit, kiOrgSize: i32, kiExpSize: i32) 
 
 /// Retrieves the next available [`SNalUnit`] node from the AU list, expanding capacity if needed.
 pub fn MemGetNextNal(pAu: &mut SAccessUnit) -> Option<usize> {
+    const MAX_NAL_SLOTS: u32 = MAX_AU_NALS + 1;
+    if pAu.uiAvailUnitsNum >= MAX_NAL_SLOTS {
+        return None;
+    }
     if pAu.uiAvailUnitsNum >= pAu.count() {
-        let kuiExpandingSize = pAu.count() + (MAX_NAL_UNIT_NUM_IN_AU as u32 >> 1);
+        let kuiExpandingSize =
+            (pAu.count() + (MAX_NAL_UNIT_NUM_IN_AU as u32 >> 1)).min(MAX_NAL_SLOTS);
         let org = pAu.count() as i32;
         if ExpandNalUnitList(pAu, org, kuiExpandingSize as i32) != ERR_NONE {
             return None;

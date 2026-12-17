@@ -94,10 +94,10 @@ pub(crate) fn resolution_change_stream_matches_the_reference_and_does_not_abort(
 
 /// End-to-end regression test: transitioning from a multi-ref B-frame stream (`ref=5`,
 /// `bframes=3`, 176x144) to a smaller resolution and smaller DPB (`narrow_16x16.264`,
-/// 16x16) destroys and rebuilds the picture pool via `DestroyPicBuff` + `CreatePicBuff`.
-/// Switching at the new SPS/IDR must not leave stale handles that panic in `PoolRest::get`
-/// and must match a fresh decoder bit-for-bit. (Individual pool-resize and `SliceRefTable`
-/// guards are unit-tested in `decoder::pic_queue` and `decoder::manage_dec_ref`.)
+/// 16x16) destroys and rebuilds the picture pool via `ProgressivePicPool::try_new`.
+/// Switching at the new SPS/IDR must not leave stale handles and must match a fresh
+/// decoder bit-for-bit. (Individual pool-resize and `SliceRefBindings` guards are
+/// unit-tested in `decoder::pic_queue` and `decoder::frame_job`.)
 #[test]
 #[cfg_attr(not(has_test_data), ignore = "test input files not found")]
 pub(crate) fn bframe_to_smaller_resolution_decodes_cleanly_without_stale_refs() {

@@ -7,8 +7,8 @@
 //!
 //! The stream is 24 frames at `iNumRefFrame = 1` followed by 24 at `iNumRefFrame = 4`,
 //! 320x192 throughout: same picture size, different picture-queue size, which is
-//! `WelsRequestMem`'s third arm (`decoder.cpp:493-509`) and drives `IncreasePicBuff`.
-//! The shrinking direction, `DecreasePicBuff`, is covered by `safe/pool.rs`'s tests.
+//! `WelsRequestMem`'s resize arm (`ProgressivePicPool::{grow, shrink}`).
+//! The shrinking direction is covered below and in `decoder::pic_queue`'s unit tests.
 
 use openh264rs::api::codec_api::*;
 use openh264rs::split_annexb_units;
@@ -212,10 +212,10 @@ pub(crate) fn dropped_ref_in_gaps_allowed_stream_reports_ref_lost() {
 
 /// End-to-end regression test: transitioning from a multi-ref B-frame stream (`ref=5`,
 /// `bframes=3`, 176x144) to a smaller-DPB stream at the same resolution shrinks the
-/// picture pool in place via `DecreasePicBuff`. Switching at the new SPS/IDR must not
-/// leave stale handles that panic in `PoolRest::get` and must match a fresh decoder
-/// bit-for-bit. (Individual pool-resize and `SliceRefTable` guards are unit-tested in
-/// `decoder::pic_queue` and `decoder::manage_dec_ref`.)
+/// picture pool in place via `ProgressivePicPool::shrink`. Switching at the new SPS/IDR
+/// must not leave stale handles and must match a fresh decoder bit-for-bit. (Individual
+/// pool-resize and `SliceRefBindings` guards are unit-tested in `decoder::pic_queue` and
+/// `decoder::frame_job`.)
 #[test]
 #[cfg_attr(not(has_test_data), ignore = "test input files not found")]
 pub(crate) fn bframe_dpb_shrink_decodes_cleanly_without_stale_refs() {

@@ -404,7 +404,10 @@ pub fn Read32BitsCabac(
 fn refill_cabac_sentinel(win: &[u8], pos: usize, low: u64) -> Result<(usize, u64), i32> {
     let s = low.trailing_zeros();
     if s >= 64 {
-        return Err(GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_CABAC_NO_BS_TO_READ));
+        return Err(GENERATE_ERROR_NO(
+            ERR_LEVEL_MB_DATA,
+            ERR_CABAC_NO_BS_TO_READ,
+        ));
     }
     let mut tmp = SWelsCabacDecEngine {
         uiOffset: low,
@@ -705,13 +708,16 @@ mod tests {
         let mut ctx = SWelsDecoderContext::new_boxed();
         ctx.eSliceType = crate::decoder::slice::EWelsSliceType::I_SLICE;
         WelsCabacContextInit(
-            &mut ctx.pCabacCtx,
+            &mut ctx.inline_worker.cabac_ctx,
             crate::decoder::slice::EWelsSliceType::I_SLICE as u8,
             0,
             26,
         );
         // The active contexts *are* the model row the two indices select.
-        assert_eq!(ctx.pCabacCtx, G_WELS_CABAC_CONTEXTS[0][26]);
+        assert_eq!(
+            ctx.inline_worker.cabac_ctx.as_ref(),
+            &G_WELS_CABAC_CONTEXTS[0][26]
+        );
     }
 
     // -----------------------------------------------------------------------

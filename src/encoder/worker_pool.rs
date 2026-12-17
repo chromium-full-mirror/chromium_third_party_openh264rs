@@ -33,12 +33,12 @@
 
 //! # The persistent worker pool
 //!
-//! [`WorkerPool`] keeps `N` threads alive for the encoder's lifetime and offers
-//! `std::thread::scope`'s API — `pool.scope(|s| { s.spawn(..) .. h.join() })` — to
-//! the encoder's three slice forks (`EncodeFixedSlicesForked`,
-//! `EncodeSizeLimitedSlicesForked`, `UpdateMbMapForked` in
-//! `slice_multi_threading.rs`), which would otherwise create and destroy one OS
-//! thread per worker per frame.
+//! [`WorkerPool`] keeps `N` threads (`openh264-enc-{k}`) alive for the
+//! encoder's lifetime and exposes [`WorkerPool::for_each_mut`] (backed by a
+//! scoped fork-join `scope` / `spawn_detached` helper) to the encoder's three
+//! slice forks (`EncodeFixedSlicesForked`, `EncodeSizeLimitedSlicesForked`,
+//! `UpdateMbMapForked` in `slice_multi_threading.rs`), which would otherwise
+//! create and destroy one OS thread per worker per frame.
 //!
 //! # Shape
 //!
@@ -48,14 +48,13 @@
 //!   lock.
 //! * Per scope: an outstanding-job counter and the owning thread's handle, in an
 //!   `Arc` so a worker can finish its bookkeeping after the scope has returned.
-//! * Per job: a packet holding the result (`Ok(T)` or the panic payload) and a
-//!   `done` flag.
 //!
-//! The calling thread helps: while it waits in [`JobHandle::join`] or at the end of
-//! [`WorkerPool::scope`] it runs any job still in the queue itself, so a frame never
-//! waits on a worker's wake-up latency for a job nobody has started, and a pool of
-//! zero workers runs everything inline. The pool decides which thread runs a job,
-//! never how the slices are grouped into jobs.
+//! The calling thread helps: `for_each_mut` executes `items[0]` directly on the
+//! caller, and while waiting at the end of a scope the caller runs any job
+//! still in the queue itself, so a frame never waits on a worker's wake-up
+//! latency for a job nobody has started, and a pool of zero workers runs
+//! everything inline. The pool decides which thread runs a job, never how the
+//! slices are grouped into jobs.
 //!
 //! Parking and waking are `std::thread::park`/`unpark`; every other piece of
 //! synchronisation is `std::sync`.
@@ -65,11 +64,11 @@
 //! A job borrows the frame's stack (`'scope`), and a persistent thread is
 //! `'static`, so the closure has to cross that boundary: it is boxed as
 //! `Box<dyn FnOnce() + Send + 'scope>` and its lifetime is erased to `'static`
-//! at the one `unsafe` site in this module (`Scope::spawn`). The argument is
-//! `std::thread::scope`'s:
+//! at the one `unsafe` site in this module (`Scope::push_scoped`). The
+//! argument is `std::thread::scope`'s:
 //!
 //! 1. **The scope does not return, and does not unwind past its own frame, until
-//!    every job it spawned has completed.** `ScopeData::running` is incremented
+//!    every job it spawned has completed.** `ScopeData::state` is incremented
 //!    at spawn and decremented by the thread that ran the job; `scope` waits for
 //!    it to reach zero before returning `f`'s result, and the wait is
 //!    unconditional — `f` runs under `catch_unwind`, so a panic in the scope body
@@ -78,29 +77,28 @@
 //!    everything the job wrote to whatever reads it after the scope.
 //! 2. **The decrement is the last thing a job does with anything borrowed.** The
 //!    user's closure is consumed by its call, so its captures are dropped when it
-//!    returns; the result `T` (which may itself borrow `'scope`) is stored in the
-//!    packet and the running thread's reference to the packet is dropped before
-//!    the decrement, so if the handle was already gone the `T` is dropped then
-//!    too. After the decrement the thread touches only the `Arc<ScopeData>` it
-//!    owns, which is heap, and its own queue.
+//!    returns; `for_each_mut` catches panics inside the user closure and drops
+//!    any panic payload inside `drop_catching_panic` before the decrement. After
+//!    the decrement the thread touches only the `Arc<ScopeData>` it owns, which
+//!    is heap, and its own queue.
 //! 3. **`'scope` cannot shrink.** `Scope` is invariant in `'scope` (the
-//!    `PhantomData<&'scope mut &'scope ()>` marker), and `spawn` demands
+//!    `PhantomData<&'scope mut &'scope ()>` marker), and `spawn_detached` demands
 //!    `F: 'scope`, so a job cannot capture a local that dies before `f` returns.
 //!
 //! So the erased `'static` is never relied on: the closure is called, and its
 //! captures dropped, strictly before the borrows it holds can end. Panics inside
-//! a job are caught (`catch_unwind`), stored, and returned from `join` as `Err`,
-//! which the forks map to `ENC_RETURN_UNEXPECTED`; a job that panicked and was
-//! never joined makes `scope` panic at its end, as `std` does.
+//! `for_each_mut` are caught and returned as `false`, which the forks map to
+//! `ENC_RETURN_UNEXPECTED`; a job spawned directly on an internal scope that
+//! panics makes `scope` panic at its end, as `std` does.
 //!
 //! # Ownership and thread-safety
 //!
 //! The pool's threads are owned by [`WorkerPool`] and joined in its `Drop`.
 //! `WorkerPool` is `Sync` by its fields (atomics, a mutex, thread handles), never
 //! by hand, which is what lets `&sWelsEncCtx` — which holds the pool through
-//! `pSliceThreading` — cross a spawn. `Scope` and `JobHandle` are `!Sync`/`!Send`:
-//! a handle is joined on the thread that owns the scope, because that is the thread
-//! a completing job unparks.
+//! `pSliceThreading` — cross into worker jobs. `Scope` is `!Sync`/`!Send`:
+//! jobs are spawned on the thread that owns the scope, because that is the
+//! thread a completing job unparks.
 //!
 //! # Invariants the encoder relies on
 //!
@@ -110,14 +108,13 @@
 //! * It lives in `SSliceThreading`, which the context drops at
 //!   `WelsUninitEncoderExt`, so the threads end with the encoder and none outlives
 //!   it.
-//! * A worker panic is reported through `join` and leaves the pool usable.
+//! * A worker panic is caught by `for_each_mut` and leaves the pool usable.
 
-use std::any::Any;
 use std::collections::VecDeque;
 use std::fmt;
 use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, Thread};
 
@@ -125,9 +122,6 @@ use std::thread::{self, Thread};
 /// carries the soundness argument for the `'static`.
 type Job = ScopedJob<'static>;
 type ScopedJob<'a> = Box<dyn FnOnce() + Send + 'a>;
-/// A panic payload, as `std::thread::Result` carries it.
-#[allow(dead_code)] // Retained for future multi-threaded decoding.
-pub type Payload = Box<dyn Any + Send + 'static>;
 
 /// A parked worker's mailbox: its thread handle, registered by the worker itself
 /// before it first parks, and the flag a producer claims to wake it.
@@ -264,8 +258,8 @@ impl Shared {
         let _ = slot.thread.set(thread::current());
         loop {
             if let Some(job) = self.try_pop() {
-                // The job is a `Scope::spawn` wrapper: it catches its own panics
-                // and does all the scope bookkeeping, so nothing here can unwind.
+                // The job is a `Scope::spawn_detached` wrapper: it catches its own
+                // panics and does all the scope bookkeeping, so nothing here can unwind.
                 job();
                 continue;
             }
@@ -302,8 +296,8 @@ impl WorkerPool {
     }
 
     /// A pool of `workers` threads. `0` is valid: every job then runs on the
-    /// calling thread inside `scope`. Falls back to an inline 0-worker pool if OS
-    /// thread creation fails; [`WorkerPool::try_new`] reports the OS error instead.
+    /// calling thread. Falls back to an inline 0-worker pool if OS thread
+    /// creation fails; [`WorkerPool::try_new`] reports the OS error instead.
     pub fn new(workers: usize) -> Self {
         Self::try_new(workers).unwrap_or_else(|_| Self::empty())
     }
@@ -331,7 +325,7 @@ impl WorkerPool {
         for k in 0..workers {
             let shared = Arc::clone(&pool.shared);
             let spawned = thread::Builder::new()
-                .name(format!("openh264-worker-{k}"))
+                .name(format!("openh264-enc-{k}"))
                 .spawn(move || shared.worker_main(&shared.workers[k]));
             match spawned {
                 Ok(h) => pool.threads.push(h),
@@ -348,27 +342,26 @@ impl WorkerPool {
     }
 
     /// How many worker threads the pool owns.
-    #[allow(dead_code)] // Retained for future multi-threaded decoding.
-    pub fn workers(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn workers(&self) -> usize {
         self.threads.len()
     }
 
     /// Runs `f` with a scope; every job spawned on it has finished when this
     /// returns, whether `f` returned or panicked.
     ///
-    /// The signature is `std::thread::scope`'s: jobs may borrow anything that
-    /// outlives `'env`, and `'scope` is invariant so it cannot be shrunk to
-    /// outlive a local of `f`. Scopes may nest — `f` may call `scope` again on
-    /// the same pool, and so may a job — because the calling thread helps with
-    /// queued jobs while it waits, so an inner scope never waits on a worker that
-    /// is itself waiting.
+    /// Jobs may borrow anything that outlives `'env`, and `'scope` is invariant
+    /// so it cannot be shrunk to outlive a local of `f`. Scopes may nest — `f`
+    /// may open another scope on the same pool, and so may a job — because the
+    /// calling thread helps with queued jobs while it waits, so an inner scope
+    /// never waits on a worker that is itself waiting.
     ///
     /// # Panics
     /// Resumes a panic of `f` after waiting for the jobs; resumes unwind with
-    /// "a job spawned on the worker pool panicked" if a job panicked and its
-    /// handle was never joined, as `std::thread::scope` does.
+    /// "a job spawned on the worker pool panicked" if a job panicked, as
+    /// `std::thread::scope` does.
     #[track_caller]
-    pub fn scope<'env, F, R>(&'env self, f: F) -> R
+    fn scope<'env, F, R>(&'env self, f: F) -> R
     where
         F: for<'scope> FnOnce(&'scope Scope<'scope, 'env>) -> R,
     {
@@ -387,8 +380,8 @@ impl WorkerPool {
             // still be borrowing them.
             let res = catch_unwind(AssertUnwindSafe(|| f(&scope)));
 
-            // The wait, on both paths: what makes the erased `'static` in `spawn` sound
-            // (module header, point 1).
+            // The wait, on both paths: what makes the erased `'static` in
+            // `spawn_detached` sound (module header, point 1).
             scope.wait_all();
             res
         };
@@ -408,7 +401,6 @@ impl WorkerPool {
     /// Runs `f` on every element of `items` in parallel, executing `items[0]`
     /// directly on the calling thread while background workers execute `items[1..]`.
     ///
-    /// Avoids per-job `Arc<Packet>`/`Mutex` allocations and `JobHandle` vectors.
     /// Panics inside any job are caught and reported via the return value (`true`
     /// if all jobs succeeded, `false` if any panicked). When `items.len() <= 1`,
     /// no pool synchronization or heap allocation occurs.
@@ -425,7 +417,7 @@ impl WorkerPool {
             return match catch_unwind(AssertUnwindSafe(|| f(first))) {
                 Ok(()) => true,
                 Err(payload) => {
-                    let _ = drop_catching_panic(payload);
+                    drop_catching_panic(payload);
                     false
                 }
             };
@@ -438,13 +430,13 @@ impl WorkerPool {
                 s.spawn_detached(move || {
                     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| f_ref(item))) {
                         panicked_ref.store(true, Ordering::Release);
-                        let _ = drop_catching_panic(payload);
+                        drop_catching_panic(payload);
                     }
                 });
             }
             if let Err(payload) = catch_unwind(AssertUnwindSafe(|| f_ref(first))) {
                 panicked_ref.store(true, Ordering::Release);
-                let _ = drop_catching_panic(payload);
+                drop_catching_panic(payload);
             }
         });
         !panicked.load(Ordering::Acquire)
@@ -508,21 +500,21 @@ struct ScopeData {
     /// Low bits: jobs spawned and not yet completed (`RUNNING_MASK`).
     /// High bit (`WAITING_ALL_BIT`): set while the owner is parked in `wait_all`.
     state: AtomicUsize,
-    /// Jobs that panicked and whose `Err` no `join` has taken yet.
+    /// Jobs spawned directly on the scope that panicked.
     unhandled_panics: AtomicUsize,
     /// The thread that called `scope`, unparked only when waiting.
     owner: Thread,
 }
 
-/// A scope to spawn jobs in. See [`WorkerPool::scope`].
-pub struct Scope<'scope, 'env: 'scope> {
+/// A scope to spawn jobs in. See `WorkerPool::scope`.
+struct Scope<'scope, 'env: 'scope> {
     shared: &'env Arc<Shared>,
     data: Arc<ScopeData>,
     /// Invariance over `'scope`: without it a job could spawn a job borrowing one
     /// of its own locals.
     scope: PhantomData<&'scope mut &'scope ()>,
     env: PhantomData<&'env mut &'env ()>,
-    /// `!Sync` (and `!Send`): jobs are spawned and joined on the owning thread,
+    /// `!Sync` (and `!Send`): jobs are spawned on the owning thread,
     /// the one a completing job unparks.
     not_sync: PhantomData<*mut ()>,
 }
@@ -552,16 +544,12 @@ impl Drop for RollbackRunning<'_> {
     }
 }
 
-/// Drops `value` inside `catch_unwind`, returning `true` if `Drop` panicked.
-/// If dropping the resulting panic payload also panics, it unwinds into the
-/// caller's [`AbortOnUnwind`] guard rather than escaping the job wrapper.
-fn drop_catching_panic<T>(value: T) -> bool {
-    match catch_unwind(AssertUnwindSafe(move || drop(value))) {
-        Ok(()) => false,
-        Err(payload) => {
-            let _ = catch_unwind(AssertUnwindSafe(move || drop(payload)));
-            true
-        }
+/// Drops `value` inside `catch_unwind`.
+/// If dropping a panic payload also panics, it unwinds into the caller's
+/// [`AbortOnUnwind`] guard rather than escaping the job wrapper.
+fn drop_catching_panic<T>(value: T) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(value))) {
+        let _ = catch_unwind(AssertUnwindSafe(move || drop(payload)));
     }
 }
 
@@ -575,19 +563,19 @@ impl<'scope, 'env> Scope<'scope, 'env> {
         let boxed: ScopedJob<'scope> = Box::new(wrapper);
         // SAFETY: lifetime erasure only — the same trait object with `'scope` read
         // as `'static`, an identical fat-pointer layout. Sound because the closure
-        // is called, and every capture and result dropped, before `'scope` can end:
-        // `scope` waits for `ScopeData::running` to reach zero on both its return
-        // and its unwind path (guarded by `AbortOnUnwind`), and every caller of
-        // `push_scoped` decrements `running` only after the user's closure has been
-        // consumed and its result handed over (catching panicking drops and aborting
-        // on any escape). See the module header.
+        // is called, and every capture dropped, before `'scope` can end: `scope`
+        // waits for `ScopeData::state` (`RUNNING_MASK`) to reach zero on both its
+        // return and its unwind path (guarded by `AbortOnUnwind`), and
+        // `spawn_detached` decrements `state` only after the user's closure has
+        // been consumed and any panic payload dropped (catching panicking drops
+        // and aborting on any escape). See the module header.
         #[allow(unsafe_code)]
         let job: Job = unsafe { std::mem::transmute::<ScopedJob<'scope>, Job>(boxed) };
         self.shared.push(job);
     }
 
-    /// Spawns a job without allocating a `Packet`/`JobHandle`, synchronized solely
-    /// by `Scope::wait_all()`. Used by [`WorkerPool::for_each_mut`].
+    /// Spawns a job synchronized solely by `Scope::wait_all()`. Used by
+    /// [`WorkerPool::for_each_mut`].
     fn spawn_detached<F>(&'scope self, f: F)
     where
         F: FnOnce() + Send + 'scope,
@@ -600,7 +588,7 @@ impl<'scope, 'env> Scope<'scope, 'env> {
             let no_unwind = AbortOnUnwind;
             if let Err(payload) = catch_unwind(AssertUnwindSafe(f)) {
                 data.unhandled_panics.fetch_add(1, Ordering::Relaxed);
-                let _ = drop_catching_panic(payload);
+                drop_catching_panic(payload);
             }
             let prev = data.state.fetch_sub(1, Ordering::AcqRel);
             if prev == (1 | WAITING_ALL_BIT) {
@@ -609,66 +597,6 @@ impl<'scope, 'env> Scope<'scope, 'env> {
             std::mem::forget(no_unwind);
         });
         std::mem::forget(rollback);
-    }
-
-    /// Hands the job to the pool and returns a handle for its result. The job
-    /// runs on the first idle worker, or on the calling thread while it waits
-    /// in [`JobHandle::join`] or at the end of the scope, whichever comes first.
-    /// The job may borrow anything `'env` outlives.
-    #[allow(dead_code)] // Retained for future multi-threaded decoding.
-    pub fn spawn<F, T>(&'scope self, f: F) -> JobHandle<'scope, T>
-    where
-        F: FnOnce() -> T + Send + 'scope,
-        T: Send + 'scope,
-    {
-        let packet = Arc::new(Packet {
-            result: Mutex::new(None),
-            state: AtomicU8::new(PACKET_RUNNING),
-        });
-        let their_packet = Arc::clone(&packet);
-        let data = Arc::clone(&self.data);
-        self.data.state.fetch_add(1, Ordering::Relaxed);
-        let rollback = RollbackRunning(&self.data);
-
-        self.push_scoped(move || {
-            let no_unwind = AbortOnUnwind;
-            // `f` is consumed by the call: its captures are dropped by the time
-            // this returns, panic or not.
-            let result = catch_unwind(AssertUnwindSafe(f));
-            if result.is_err() {
-                // Before `PACKET_DONE`, so a `join` that observes the `Err` always
-                // finds this count already raised.
-                data.unhandled_panics.fetch_add(1, Ordering::Relaxed);
-            }
-            *their_packet
-                .result
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(result);
-            let wake_joiner =
-                their_packet.state.swap(PACKET_DONE, Ordering::AcqRel) == PACKET_WAITING;
-            // The result may borrow `'scope`; if the handle is already gone this
-            // drops it, and it happens before the decrement (module header,
-            // point 2). Catch any panic in `T::drop` or a panic payload's `Drop`
-            // so `data.state` is always decremented and a panicking `T::drop` is
-            // still reported by `scope()`.
-            if drop_catching_panic(their_packet) {
-                data.unhandled_panics.fetch_add(1, Ordering::Relaxed);
-            }
-            let prev = data.state.fetch_sub(1, Ordering::AcqRel);
-            if wake_joiner || prev == (1 | WAITING_ALL_BIT) {
-                data.owner.unpark();
-            }
-            // `data` is an `Arc` — heap, not the frame — and is dropped here.
-            std::mem::forget(no_unwind);
-        });
-        std::mem::forget(rollback);
-
-        JobHandle {
-            packet,
-            shared: self.shared,
-            data: &self.data,
-            not_send: PhantomData,
-        }
     }
 
     /// Waits until every job of this scope has completed, running queued ones on
@@ -715,97 +643,12 @@ impl fmt::Debug for Scope<'_, '_> {
     }
 }
 
-/// [`Packet::state`] values: `RUNNING -> WAITING -> DONE` (caller parked) or
-/// `RUNNING -> DONE` (worker finished before caller parked).
-#[allow(dead_code)] // Retained for future multi-threaded decoding.
-const PACKET_RUNNING: u8 = 0;
-#[allow(dead_code)] // Retained for future multi-threaded decoding.
-const PACKET_WAITING: u8 = 1;
-#[allow(dead_code)] // Retained for future multi-threaded decoding.
-const PACKET_DONE: u8 = 2;
-
-/// A job's result slot.
-#[allow(dead_code)] // Retained for future multi-threaded decoding.
-struct Packet<T> {
-    result: Mutex<Option<Result<T, Payload>>>,
-    /// Single-atomic completion + waiter state machine (`AcqRel`).
-    state: AtomicU8,
-}
-
-/// An owned permission to wait for one job; see [`Scope::spawn`].
-#[allow(dead_code)] // Retained for future multi-threaded decoding.
-pub struct JobHandle<'scope, T> {
-    packet: Arc<Packet<T>>,
-    shared: &'scope Arc<Shared>,
-    data: &'scope ScopeData,
-    /// `!Send`: joined on the scope's owning thread.
-    not_send: PhantomData<*mut ()>,
-}
-
-#[allow(dead_code)] // Retained for future multi-threaded decoding.
-impl<T> JobHandle<'_, T> {
-    /// Waits for this job; `Err` carries the panic payload if it panicked, like
-    /// `ScopedJoinHandle::join`. While the job is still queued, or another job
-    /// is, this thread runs them itself rather than waiting.
-    pub fn join(self) -> Result<T, Payload> {
-        loop {
-            if self.packet.state.load(Ordering::Acquire) == PACKET_DONE {
-                break;
-            }
-            if let Some(job) = self.shared.try_pop() {
-                job();
-                continue;
-            }
-            if self
-                .packet
-                .state
-                .compare_exchange(
-                    PACKET_RUNNING,
-                    PACKET_WAITING,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-            {
-                while self.packet.state.load(Ordering::Acquire) != PACKET_DONE {
-                    thread::park();
-                }
-                break;
-            }
-        }
-        let result = self
-            .packet
-            .result
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .expect("a finished job has a result, and a handle joins once");
-        if result.is_err() {
-            self.data.unhandled_panics.fetch_sub(1, Ordering::Relaxed);
-        }
-        result
-    }
-
-    /// Whether the job has completed (not blocking).
-    pub fn is_finished(&self) -> bool {
-        self.packet.state.load(Ordering::Acquire) == PACKET_DONE
-    }
-}
-
-impl<T> fmt::Debug for JobHandle<'_, T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("JobHandle")
-            .field("done", &self.is_finished())
-            .finish()
-    }
-}
-
 // ============================================================================
 // Tests
 // ============================================================================
 
 #[cfg(test)]
-mod tests {
+mod miri_tests {
     use super::*;
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -816,26 +659,25 @@ mod tests {
     /// scope is checked against a job that might still hold them.
     #[test]
     fn jobs_borrow_locals_and_publish_their_writes() {
+        #[cfg(miri)]
+        const ROUNDS: u32 = 8;
+        #[cfg(not(miri))]
+        const ROUNDS: u32 = 200;
         let pool = WorkerPool::new(3);
-        for round in 0..200 {
+        for round in 0..ROUNDS {
             let input: Vec<u32> = (0..16).map(|i| i + round).collect();
             let mut output = [0u32; 16];
             let hits = AtomicU32::new(0);
             pool.scope(|s| {
-                let mut handles = Vec::new();
                 for (k, out) in output.chunks_mut(4).enumerate() {
                     let input = &input;
                     let hits = &hits;
-                    handles.push(s.spawn(move || {
+                    s.spawn_detached(move || {
                         for (j, o) in out.iter_mut().enumerate() {
                             *o = input[k * 4 + j] * 2;
                         }
                         hits.fetch_add(1, Ordering::Relaxed);
-                        k
-                    }));
-                }
-                for (k, h) in handles.into_iter().enumerate() {
-                    assert_eq!(h.join().unwrap(), k);
+                    });
                 }
             });
             assert_eq!(hits.load(Ordering::Relaxed), 4);
@@ -843,59 +685,15 @@ mod tests {
         }
     }
 
-    /// A job's result may itself borrow `'scope`.
-    #[test]
-    fn results_come_back_through_join_and_may_borrow_the_scope() {
-        let pool = WorkerPool::new(2);
-        let text = String::from("hello, worker");
-        let (a, b) = pool.scope(|s| {
-            let ha = s.spawn(|| &text[..5]);
-            let hb = s.spawn(|| text.len());
-            (ha.join().unwrap(), hb.join().unwrap())
-        });
-        assert_eq!(a, "hello");
-        assert_eq!(b, 13);
-    }
-
-    /// A panicking job is an `Err` from `join` carrying the payload, and the pool
-    /// runs the next scope as if nothing happened.
-    #[test]
-    #[cfg(panic = "unwind")]
-    fn a_panicking_job_is_an_err_and_does_not_poison_the_pool() {
-        let pool = WorkerPool::new(2);
-        let r = pool.scope(|s| {
-            let bad = s.spawn(|| -> u32 { panic!("slice {} failed", 7) });
-            let good = s.spawn(|| 42u32);
-            (bad.join(), good.join())
-        });
-        let payload = r.0.expect_err("the panic must come back as Err");
-        // A formatted panic's payload is a `String`, unless the compiler folded
-        // the literal arguments and it is a `&str`; either way the text is there.
-        let text = payload
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| payload.downcast_ref::<&str>().copied());
-        assert_eq!(text, Some("slice 7 failed"));
-        assert_eq!(r.1.unwrap(), 42);
-        // The pool is intact: same workers, another scope, all jobs run.
-        let n = AtomicU32::new(0);
-        pool.scope(|s| {
-            for _ in 0..6 {
-                s.spawn(|| n.fetch_add(1, Ordering::Relaxed));
-            }
-        });
-        assert_eq!(n.load(Ordering::Relaxed), 6);
-    }
-
-    /// A job that panicked and was never joined makes the scope panic at its end
-    /// — `std::thread::scope`'s rule — and the pool is still usable after.
+    /// A job that panicked makes the scope panic at its end — `std::thread::scope`'s
+    /// rule — and the pool is still usable after.
     #[test]
     #[cfg(panic = "unwind")]
     fn an_unjoined_panic_surfaces_at_the_end_of_the_scope() {
         let pool = WorkerPool::new(1);
         let r = catch_unwind(AssertUnwindSafe(|| {
             pool.scope(|s| {
-                s.spawn(|| panic!("dropped on the floor"));
+                s.spawn_detached(|| panic!("dropped on the floor"));
             })
         }));
         let payload = r.expect_err("the scope must panic");
@@ -903,7 +701,9 @@ mod tests {
             payload.downcast_ref::<&str>().copied(),
             Some("a job spawned on the worker pool panicked")
         );
-        assert_eq!(pool.scope(|s| s.spawn(|| 5).join().unwrap()), 5);
+        let mut check = [4u32];
+        assert!(pool.for_each_mut(&mut check, |x| *x += 1));
+        assert_eq!(check, [5]);
     }
 
     /// A panic in the scope body with a job in flight: the scope must not unwind
@@ -916,7 +716,7 @@ mod tests {
         let gate = Barrier::new(2);
         let r = catch_unwind(AssertUnwindSafe(|| {
             pool.scope(|s| {
-                s.spawn(|| {
+                s.spawn_detached(|| {
                     gate.wait();
                     // Long enough that an unwinding scope which did not wait would
                     // have returned by now.
@@ -934,28 +734,6 @@ mod tests {
         );
     }
 
-    /// A job's result with a destructor that touches the frame: when the handle
-    /// is dropped without a join, the worker drops the result before its
-    /// decrement, so by the end of the scope the borrow is gone.
-    #[test]
-    fn an_unjoined_result_is_dropped_before_the_scope_ends() {
-        struct Tally<'a>(&'a AtomicU32);
-        impl Drop for Tally<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_add(1, Ordering::Release);
-            }
-        }
-        let pool = WorkerPool::new(2);
-        let dropped = AtomicU32::new(0);
-        pool.scope(|s| {
-            for _ in 0..3 {
-                let h = s.spawn(|| Tally(&dropped));
-                drop(h);
-            }
-        });
-        assert_eq!(dropped.load(Ordering::Acquire), 3);
-    }
-
     /// Scopes nest on the same thread: the inner scope's jobs run while the
     /// outer scope's are outstanding, and both complete.
     #[test]
@@ -964,12 +742,20 @@ mod tests {
         let outer_hits = AtomicU32::new(0);
         let inner_sum = pool.scope(|s| {
             for _ in 0..3 {
-                s.spawn(|| outer_hits.fetch_add(1, Ordering::Relaxed));
+                s.spawn_detached(|| {
+                    outer_hits.fetch_add(1, Ordering::Relaxed);
+                });
             }
+            let acc = AtomicU32::new(0);
             pool.scope(|inner| {
-                let hs: Vec<_> = (0..4u32).map(|k| inner.spawn(move || k * k)).collect();
-                hs.into_iter().map(|h| h.join().unwrap()).sum::<u32>()
-            })
+                let acc = &acc;
+                for k in 0..4u32 {
+                    inner.spawn_detached(move || {
+                        acc.fetch_add(k * k, Ordering::Relaxed);
+                    });
+                }
+            });
+            acc.load(Ordering::Relaxed)
         });
         assert_eq!(inner_sum, 0 + 1 + 4 + 9);
         assert_eq!(outer_hits.load(Ordering::Relaxed), 3);
@@ -981,60 +767,72 @@ mod tests {
     #[test]
     fn a_job_may_open_a_nested_scope_on_the_pool() {
         let pool = WorkerPool::new(1);
-        let total = pool.scope(|s| {
+        let total = AtomicU32::new(0);
+        pool.scope(|s| {
             let pool = &pool;
-            let h = s.spawn(move || {
+            let total = &total;
+            s.spawn_detached(move || {
+                let inner_sum = AtomicU32::new(0);
                 pool.scope(|inner| {
-                    let a = inner.spawn(|| 20);
-                    let b = inner.spawn(|| 22);
-                    a.join().unwrap() + b.join().unwrap()
-                })
+                    inner.spawn_detached(|| {
+                        inner_sum.fetch_add(20, Ordering::Relaxed);
+                    });
+                    inner.spawn_detached(|| {
+                        inner_sum.fetch_add(22, Ordering::Relaxed);
+                    });
+                });
+                total.store(inner_sum.load(Ordering::Relaxed), Ordering::Relaxed);
             });
-            h.join().unwrap()
         });
-        assert_eq!(total, 42);
+        assert_eq!(total.load(Ordering::Relaxed), 42);
     }
 
     /// The calling thread helps: with one worker blocked in job A until job B has
-    /// run, `join(B)` runs B on the caller. Without helping this test hangs.
+    /// run, `wait_all` runs B on the caller. Without helping this test hangs.
     #[test]
     fn the_caller_runs_queued_jobs_while_it_waits() {
         let pool = WorkerPool::new(1);
         let b_done = AtomicBool::new(false);
         let a_started = Barrier::new(2);
+        let a_ran_on = Mutex::new(None);
+        let b_ran_on = Mutex::new(None);
         pool.scope(|s| {
-            let a = s.spawn(|| {
+            s.spawn_detached(|| {
+                *a_ran_on.lock().unwrap() = thread::current().name().map(str::to_owned);
                 a_started.wait();
                 while !b_done.load(Ordering::Acquire) {
                     thread::yield_now();
                 }
-                "a"
             });
             a_started.wait();
-            let b = s.spawn(|| {
+            s.spawn_detached(|| {
+                *b_ran_on.lock().unwrap() = thread::current().name().map(str::to_owned);
                 b_done.store(true, Ordering::Release);
-                thread::current().name().map(str::to_owned)
             });
-            let ran_on = b.join().unwrap();
-            assert_eq!(a.join().unwrap(), "a");
-            assert_ne!(
-                ran_on.as_deref(),
-                Some("openh264-worker-0"),
-                "the only worker was busy in A, so B must have run on the caller"
-            );
         });
+        assert_eq!(
+            a_ran_on.lock().unwrap().as_deref(),
+            Some("openh264-enc-0"),
+            "job A must have run on worker 0"
+        );
+        assert_ne!(
+            b_ran_on.lock().unwrap().as_deref(),
+            Some("openh264-enc-0"),
+            "the only worker was busy in A, so B must have run on the caller"
+        );
     }
 
-    /// More jobs than workers, and their results in spawn order.
+    /// More jobs than workers, and their results in item order.
     #[test]
     fn more_jobs_than_workers() {
+        #[cfg(miri)]
+        const N: usize = 24;
+        #[cfg(not(miri))]
+        const N: usize = 200;
         let pool = WorkerPool::new(2);
-        let n = 200;
-        let results: Vec<usize> = pool.scope(|s| {
-            let hs: Vec<_> = (0..n).map(|k| s.spawn(move || k * 3)).collect();
-            hs.into_iter().map(|h| h.join().unwrap()).collect()
-        });
-        assert_eq!(results, (0..n).map(|k| k * 3).collect::<Vec<_>>());
+        let mut results: Vec<usize> = (0..N).collect();
+        assert!(pool.for_each_mut(&mut results, |k| *k *= 3));
+        assert_eq!(results, (0..N).map(|k| k * 3).collect::<Vec<_>>());
     }
 
     /// A scope with no jobs returns at once with `f`'s value.
@@ -1050,31 +848,27 @@ mod tests {
         let pool = WorkerPool::new(0);
         assert_eq!(pool.workers(), 0);
         let me = thread::current().id();
-        let ids = pool.scope(|s| {
-            let hs: Vec<_> = (0..3).map(|_| s.spawn(|| thread::current().id())).collect();
-            hs.into_iter()
-                .map(|h| h.join().unwrap())
-                .collect::<Vec<_>>()
-        });
-        assert!(ids.iter().all(|id| *id == me));
+        let mut ids: [Option<thread::ThreadId>; 3] = [None; 3];
+        assert!(pool.for_each_mut(&mut ids, |slot| *slot = Some(thread::current().id())));
+        assert!(ids.iter().all(|id| *id == Some(me)));
     }
 
     /// Jobs must not be re-run or lost across many small scopes — the encoder's
-    /// shape, one scope per frame.
+    /// shape, one `for_each_mut` per frame.
     #[test]
     fn many_frames_of_four_jobs() {
+        #[cfg(miri)]
+        const FRAMES: u64 = 16;
+        #[cfg(not(miri))]
+        const FRAMES: u64 = 2000;
         let pool = WorkerPool::new(4);
-        let frames = 2000;
         let mut acc = 0u64;
-        for frame in 0..frames as u64 {
+        for frame in 0..FRAMES {
             let bufs: Vec<Vec<u64>> = (0..4).map(|k| vec![frame + k; 8]).collect();
-            let sum: u64 = pool.scope(|s| {
-                let hs: Vec<_> = bufs
-                    .iter()
-                    .map(|b| s.spawn(move || b.iter().sum::<u64>()))
-                    .collect();
-                hs.into_iter().map(|h| h.join().unwrap()).sum()
-            });
+            let mut sums = [0u64; 4];
+            let mut items: Vec<_> = bufs.iter().zip(sums.iter_mut()).collect();
+            assert!(pool.for_each_mut(&mut items, |(b, out)| **out = b.iter().sum::<u64>()));
+            let sum: u64 = sums.into_iter().sum();
             assert_eq!(sum, (0..4).map(|k| (frame + k) * 8).sum::<u64>());
             acc += sum;
         }
@@ -1091,7 +885,7 @@ mod tests {
         assert_eq!(shared.live.load(Ordering::Acquire), 3);
         // Park the workers first, so the drop has to wake them.
         pool.scope(|s| {
-            s.spawn(|| 1).join().unwrap();
+            s.spawn_detached(|| {});
         });
         thread::sleep(Duration::from_millis(5));
         drop(pool);
@@ -1100,7 +894,7 @@ mod tests {
         assert_eq!(shared.pending.load(Ordering::Acquire), 0);
     }
 
-    /// The pool is `Sync` (the context that holds it crosses the spawn as
+    /// The pool is `Sync` (the context that holds it crosses into worker jobs as
     /// `&sWelsEncCtx`), and `Send`.
     #[test]
     fn the_pool_is_send_and_sync() {
@@ -1205,8 +999,7 @@ mod tests {
         for _ in 0..8 {
             let p = pool.scope(|s| {
                 let ptr = Arc::as_ptr(&s.data) as usize;
-                let h = s.spawn(|| 1u32);
-                assert_eq!(h.join().unwrap(), 1);
+                s.spawn_detached(|| {});
                 ptr
             });
             ptrs.push(p);
@@ -1227,64 +1020,6 @@ mod tests {
             ptrs.windows(2).all(|w| w[0] == w[1]),
             "expected Arc<ScopeData> reuse across consecutive scopes, saw {ptrs:?}"
         );
-    }
-
-    /// Dropping an unjoined `JobHandle` whose result `T` panics in `Drop` must still
-    /// drop `T` before the scope exits, decrement `ScopeData::state` (no deadlock),
-    /// surface the panic via `scope()`, and leave the worker thread alive.
-    #[test]
-    #[cfg(panic = "unwind")]
-    fn panicking_drop_of_unjoined_result_does_not_deadlock_or_escape() {
-        struct PanicOnDrop<'a>(&'a AtomicBool);
-        impl Drop for PanicOnDrop<'_> {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
-                panic!("result drop boom");
-            }
-        }
-
-        for workers in [0usize, 2] {
-            let pool = WorkerPool::new(workers);
-            let shared = pool.shared_for_tests();
-            let dropped = AtomicBool::new(false);
-            let sibling_done = AtomicBool::new(false);
-            let release = AtomicBool::new(false);
-
-            let res = catch_unwind(AssertUnwindSafe(|| {
-                pool.scope(|s| {
-                    // Drop the handle before the job completes so `their_packet`
-                    // runs `PanicOnDrop::drop` inside the job wrapper.
-                    let _ = s.spawn(|| {
-                        while !release.load(Ordering::Acquire) && workers > 0 {
-                            thread::yield_now();
-                        }
-                        PanicOnDrop(&dropped)
-                    });
-                    // Sibling job borrowing `sibling_done` must finish before
-                    // `scope()` returns or unwinds.
-                    let _ = s.spawn(|| {
-                        if workers > 0 {
-                            thread::sleep(Duration::from_millis(5));
-                        }
-                        sibling_done.store(true, Ordering::Release);
-                    });
-                    release.store(true, Ordering::Release);
-                });
-            }));
-
-            assert!(
-                res.is_err(),
-                "panicking result Drop must surface from scope"
-            );
-            assert!(dropped.load(Ordering::Acquire));
-            assert!(
-                sibling_done.load(Ordering::Acquire),
-                "sibling job must complete before scope unwinds"
-            );
-            assert_eq!(shared.live.load(Ordering::Acquire), workers);
-            // Pool remains usable after the panicking Drop.
-            assert_eq!(pool.scope(|s| s.spawn(|| 42u32).join().unwrap()), 42);
-        }
     }
 
     /// A panic whose payload itself panics in `Drop` must not kill workers,
@@ -1325,25 +1060,16 @@ mod tests {
             let mut one = [1u32];
             assert!(!pool.for_each_mut(&mut one, |_| std::panic::panic_any(BombPayload)));
 
-            // 2. Unjoined `scope::spawn` with a `BombPayload`.
-            let release = AtomicBool::new(false);
+            // 2. `scope` with `spawn_detached` and a `BombPayload`.
             let res = catch_unwind(AssertUnwindSafe(|| {
                 pool.scope(|s| {
-                    // Drop the handle before the job completes so `their_packet`
-                    // runs `BombPayload::drop` inside the job wrapper.
-                    let _ = s.spawn(|| {
-                        while !release.load(Ordering::Acquire) && workers > 0 {
-                            thread::yield_now();
-                        }
-                        std::panic::panic_any(BombPayload);
-                    });
-                    let _ = s.spawn(|| {
+                    s.spawn_detached(|| std::panic::panic_any(BombPayload));
+                    s.spawn_detached(|| {
                         if workers > 0 {
                             thread::sleep(Duration::from_millis(5));
                         }
                         sibling_done.store(true, Ordering::Release);
                     });
-                    release.store(true, Ordering::Release);
                 });
             }));
             assert!(res.is_err());

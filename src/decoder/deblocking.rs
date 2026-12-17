@@ -48,7 +48,7 @@ pub const TOP_FLAG_MASK: i32 = 0x02;
 pub const MB_BLOCK4x4_NUM: usize = 16;
 pub const LIST_0: usize = 0;
 pub const LIST_1: usize = 1;
-pub const REF_NOT_IN_LIST: i8 = -1;
+pub const LIST_A: usize = 2;
 pub const MV_A: usize = 2;
 
 // AVC Macroblock Types
@@ -79,13 +79,16 @@ pub fn IS_INTER_16x16(mb_type: u32) -> bool {
 // and reach this module through the glob re-export below.
 
 pub use crate::common::deblocking_common::*;
-pub use crate::decoder::decoder_context::{MAX_DPB_COUNT, PicId, SDeblockingFilter};
+pub use crate::decoder::decoder_context::{MAX_DPB_COUNT, SDeblockingFilter};
 pub use crate::decoder::decoder_core::DqLayerState;
-pub use crate::decoder::picture::SPicture;
 pub use crate::decoder::slice::EWelsSliceType;
 
-use crate::decoder::decoder_context::SliceCtx;
-use crate::safe::plane::{PaddedPlane, PlaneCursorMut};
+use crate::common::expand_pic::expand_mb_row;
+use crate::decoder::decoder_core::SliceDeblockParams;
+use crate::decoder::progressive_pic::{
+    MbMetaRef, PAD_CHROMA, PAD_LUMA, ROW_PX_CHROMA, ROW_PX_LUMA,
+};
+use crate::safe::plane::{PlaneBandMut, PlaneCursorMut};
 use crate::simd::kernels;
 
 // Boundary Strength Evaluation Macros & Helper Primitives
@@ -350,15 +353,15 @@ pub fn DeblockingBSInsideMBAvsbase8x8(
 pub fn DeblockingBSInsideMBNormal(
     _pFilter: &mut SDeblockingFilter,
     pCurDqLayer: &DqLayerState,
-    pDec: &SPicture,
+    meta: &MbMetaRef<'_>,
     nBS: &mut [[u32; 4]; 2],
     pNnzTab: &[i8; 24],
     iMbXy: i32,
 ) {
     let mb = iMbXy as usize;
-    let r = pDec.pRefPicture[LIST_0].get(mb);
+    let r = pCurDqLayer.ref_picture[LIST_0].get(mb);
     let is_8x8 = *pCurDqLayer.grid.transform_size8x8_flag.get(mb);
-    let mv = pDec.pMv[LIST_0].get(mb);
+    let mv = &meta.mv[LIST_0][mb];
 
     if all_4_refs_equal(r) && all_16_mv_equal(mv) {
         if is_8x8 {
@@ -416,22 +419,19 @@ pub fn DeblockingBSInsideMBNormal(
 pub fn DeblockingBSliceBSInsideMBNormal(
     _pFilter: &mut SDeblockingFilter,
     pCurDqLayer: &DqLayerState,
-    pDec: &SPicture,
+    meta: &MbMetaRef<'_>,
     nBS: &mut [[u32; 4]; 2],
     pNnzTab: &[i8; 24],
     iMbXy: i32,
 ) {
     let mb = iMbXy as usize;
-    let r0 = pDec.pRefPicture[LIST_0].get(mb);
-    let r1 = pDec.pRefPicture[LIST_1].get(mb);
-    let mv0 = pDec.pMv[LIST_0].get(mb);
-    let mv1 = pDec.pMv[LIST_1].get(mb);
+    let r0 = pCurDqLayer.ref_picture[LIST_0].get(mb);
+    let r1 = pCurDqLayer.ref_picture[LIST_1].get(mb);
+    let mv0 = &meta.mv[LIST_0][mb];
+    let mv1 = &meta.mv[LIST_1][mb];
     let is_8x8 = *pCurDqLayer.grid.transform_size8x8_flag.get(mb);
 
-    if all_4_refs_equal(r0)
-        && all_4_refs_equal(r1)
-        && all_16_mv_equal(mv0)
-        && all_16_mv_equal(mv1)
+    if all_4_refs_equal(r0) && all_4_refs_equal(r1) && all_16_mv_equal(mv0) && all_16_mv_equal(mv1)
     {
         if is_8x8 {
             DeblockingBSInsideMBAvsbase8x8(pNnzTab, nBS, 1);
@@ -600,7 +600,7 @@ fn edge_mv4<const EDGE: usize, const CURR: bool>(
 #[inline(never)]
 fn marginal_bs_p<const EDGE: usize>(
     pCurDqLayer: &DqLayerState,
-    pDec: &SPicture,
+    meta: &MbMetaRef<'_>,
     iNeighMb: i32,
     iMbXy: i32,
 ) -> u32 {
@@ -615,19 +615,25 @@ fn marginal_bs_p<const EDGE: usize>(
         return 0x0202_0202;
     }
     let need_mask = (nzc_bs >> 1) ^ 0x0101_0101;
-    let r_curr = pDec.pRefPicture[LIST_0].get(mb);
-    let r_neigh = pDec.pRefPicture[LIST_0].get(nb);
+    let r_curr = pCurDqLayer.ref_picture[LIST_0].get(mb);
+    let r_neigh = pCurDqLayer.ref_picture[LIST_0].get(nb);
     let (ref_p0, ref_q0) = if EDGE == 0 {
-        (dup2_u8(r_curr[0], r_curr[2]), dup2_u8(r_neigh[1], r_neigh[3]))
+        (
+            dup2_u8(r_curr[0], r_curr[2]),
+            dup2_u8(r_neigh[1], r_neigh[3]),
+        )
     } else {
-        (dup2_u8(r_curr[0], r_curr[1]), dup2_u8(r_neigh[2], r_neigh[3]))
+        (
+            dup2_u8(r_curr[0], r_curr[1]),
+            dup2_u8(r_neigh[2], r_neigh[3]),
+        )
     };
     let ref_ne = nz_byte_mask(ref_p0 ^ ref_q0);
     if (need_mask & !ref_ne) == 0 {
         return nzc_bs | (need_mask & ref_ne);
     }
-    let mv_p = edge_mv4::<EDGE, true>(pDec.pMv[LIST_0].get(mb), is_8x8_curr);
-    let mv_q = edge_mv4::<EDGE, false>(pDec.pMv[LIST_0].get(nb), is_8x8_neigh);
+    let mv_p = edge_mv4::<EDGE, true>(&meta.mv[LIST_0][mb], is_8x8_curr);
+    let mv_q = edge_mv4::<EDGE, false>(&meta.mv[LIST_0][nb], is_8x8_neigh);
     let mv_ne = kernels::deblock::mv_diff_ge4_x4(&mv_p, &mv_q);
     nzc_bs | (need_mask & (ref_ne | mv_ne))
 }
@@ -635,7 +641,7 @@ fn marginal_bs_p<const EDGE: usize>(
 #[inline(never)]
 fn marginal_bs_b<const EDGE: usize>(
     pCurDqLayer: &DqLayerState,
-    pDec: &SPicture,
+    meta: &MbMetaRef<'_>,
     iNeighMb: i32,
     iMbXy: i32,
 ) -> u32 {
@@ -650,10 +656,10 @@ fn marginal_bs_b<const EDGE: usize>(
         return 0x0202_0202;
     }
     let need_mask = (nzc_bs >> 1) ^ 0x0101_0101;
-    let rp0 = pDec.pRefPicture[LIST_0].get(mb);
-    let rq0 = pDec.pRefPicture[LIST_0].get(nb);
-    let rp1 = pDec.pRefPicture[LIST_1].get(mb);
-    let rq1 = pDec.pRefPicture[LIST_1].get(nb);
+    let rp0 = pCurDqLayer.ref_picture[LIST_0].get(mb);
+    let rq0 = pCurDqLayer.ref_picture[LIST_0].get(nb);
+    let rp1 = pCurDqLayer.ref_picture[LIST_1].get(mb);
+    let rq1 = pCurDqLayer.ref_picture[LIST_1].get(nb);
     let (ref_p0, ref_q0, ref_p1, ref_q1) = if EDGE == 0 {
         (
             dup2_u8(rp0[0], rp0[2]),
@@ -676,10 +682,10 @@ fn marginal_bs_b<const EDGE: usize>(
     if (need_s | need_c) == 0 {
         return nzc_bs | need_mask;
     }
-    let p0 = edge_mv4::<EDGE, true>(pDec.pMv[LIST_0].get(mb), is_8x8_curr);
-    let q0 = edge_mv4::<EDGE, false>(pDec.pMv[LIST_0].get(nb), is_8x8_neigh);
-    let p1 = edge_mv4::<EDGE, true>(pDec.pMv[LIST_1].get(mb), is_8x8_curr);
-    let q1 = edge_mv4::<EDGE, false>(pDec.pMv[LIST_1].get(nb), is_8x8_neigh);
+    let p0 = edge_mv4::<EDGE, true>(&meta.mv[LIST_0][mb], is_8x8_curr);
+    let q0 = edge_mv4::<EDGE, false>(&meta.mv[LIST_0][nb], is_8x8_neigh);
+    let p1 = edge_mv4::<EDGE, true>(&meta.mv[LIST_1][mb], is_8x8_curr);
+    let q1 = edge_mv4::<EDGE, false>(&meta.mv[LIST_1][nb], is_8x8_neigh);
     let s_fail = if need_s != 0 {
         s_ref_ne | kernels::deblock::mv_diff_ge4_pair_x4(&p0, &q0, &p1, &q1)
     } else {
@@ -1021,7 +1027,7 @@ pub fn FilteringEdgeChromaIntraV<'a>(
 
 fn DeblockingInterMb(
     pCurDqLayer: &DqLayerState,
-    pDec: &mut SPicture,
+    planes: &mut [PlaneBandMut<'_>; 3],
     pFilter: &mut SDeblockingFilter,
     nBS: &[[u32; 4]; 2],
     iBoundryFlag: i32,
@@ -1061,11 +1067,11 @@ fn DeblockingInterMb(
     let iCurLumaQp = *pCurDqLayer.grid.luma_qp.get(iMbXyIndex as usize) as i32;
     let pCurChromaQp = *pCurDqLayer.grid.chroma_qp.get(iMbXyIndex as usize);
 
-    let [planeY, planeCb, planeCr] = pDec.planes_mut();
+    let [planeY, planeCb, planeCr] = planes;
     let (xY, yY) = ((iMbX << 4) as isize, (iMbY << 4) as isize);
     let (xC, yC) = ((iMbX << 3) as isize, (iMbY << 3) as isize);
     let mut curY = planeY.cursor_mut(xY, yY);
-    let (mut curCb, mut curCr) = PaddedPlane::cursor_mut_pair(planeCb, planeCr, xC, yC);
+    let (mut curCb, mut curCr) = PlaneBandMut::cursor_mut_pair(planeCb, planeCr, xC, yC);
     let iLineSize = curY.stride() as i32;
     let iLineSizeUV = curCb.stride() as i32;
 
@@ -1268,9 +1274,9 @@ fn DeblockingInterMb(
 
 // Intra Macroblock Deblocking Pipelines
 
-pub fn FilteringEdgeLumaHV(
+fn FilteringEdgeLumaHV(
     pCurDqLayer: &DqLayerState,
-    pDec: &mut SPicture,
+    planeY: &mut PlaneBandMut<'_>,
     pFilter: &mut SDeblockingFilter,
     iBoundryFlag: i32,
 ) {
@@ -1278,10 +1284,9 @@ pub fn FilteringEdgeLumaHV(
     let iMbX = pCurDqLayer.iMbX;
     let iMbY = pCurDqLayer.iMbY;
     let iMbWidth = pCurDqLayer.iMbWidth;
-    let iLineSize = pDec.linesize(0);
+    let iLineSize = planeY.stride() as i32;
 
     // The macroblock's origin as a coordinate, and the plane it walks.
-    let planeY = pDec.plane_mut(0);
     let (xY, yY) = ((iMbX << 4) as isize, (iMbY << 4) as isize);
     let mut curY = planeY.cursor_mut(xY, yY);
     let iCurQp = *pCurDqLayer.grid.luma_qp.get(iMbXyIndex as usize) as i32;
@@ -1398,9 +1403,10 @@ pub fn FilteringEdgeLumaHV(
     }
 }
 
-pub fn FilteringEdgeChromaHV(
+fn FilteringEdgeChromaHV<'a>(
     pCurDqLayer: &DqLayerState,
-    pDec: &mut SPicture,
+    planeCb: &mut PlaneBandMut<'a>,
+    planeCr: &mut PlaneBandMut<'a>,
     pFilter: &mut SDeblockingFilter,
     iBoundryFlag: i32,
 ) {
@@ -1408,12 +1414,10 @@ pub fn FilteringEdgeChromaHV(
     let iMbX = pCurDqLayer.iMbX;
     let iMbY = pCurDqLayer.iMbY;
     let iMbWidth = pCurDqLayer.iMbWidth;
-    let iLineSize = pDec.linesize(1);
+    let iLineSize = planeCb.stride() as i32;
 
-    let [_, planeCb, planeCr] = pDec.planes_mut();
     let (xC, yC) = ((iMbX << 3) as isize, (iMbY << 3) as isize);
-    let mut curCb = planeCb.cursor_mut(xC, yC);
-    let mut curCr = planeCr.cursor_mut(xC, yC);
+    let (mut curCb, mut curCr) = PlaneBandMut::cursor_mut_pair(planeCb, planeCr, xC, yC);
     let pCurQp = *pCurDqLayer.grid.chroma_qp.get(iMbXyIndex as usize);
 
     let mut iTc = [0i8; 4];
@@ -1534,12 +1538,13 @@ pub fn FilteringEdgeChromaHV(
 #[inline(never)]
 fn DeblockingIntraMb(
     pCurDqLayer: &DqLayerState,
-    pDec: &mut SPicture,
+    planes: &mut [PlaneBandMut<'_>; 3],
     pFilter: &mut SDeblockingFilter,
     iBoundryFlag: i32,
 ) {
-    FilteringEdgeLumaHV(pCurDqLayer, pDec, pFilter, iBoundryFlag);
-    FilteringEdgeChromaHV(pCurDqLayer, pDec, pFilter, iBoundryFlag);
+    let [planeY, planeCb, planeCr] = planes;
+    FilteringEdgeLumaHV(pCurDqLayer, planeY, pFilter, iBoundryFlag);
+    FilteringEdgeChromaHV(pCurDqLayer, planeCb, planeCr, pFilter, iBoundryFlag);
 }
 
 // Macroblock-Level Top-Level Deblocking Dispatcher
@@ -1548,30 +1553,29 @@ fn DeblockingIntraMb(
 /// list 1, read from the per-slice record so the answer is that macroblock's own slice's. A
 /// macroblock of an I or P slice always answers false.
 #[inline(always)]
-fn MbUsesList1(pDec: &SPicture, iMbXy: i32) -> bool {
-    pDec.ref_pic_written[LIST_1]
-        && u32::from_ne_bytes(*pDec.pRefPicture[LIST_1].get(iMbXy as usize)) != 0
+fn MbUsesList1(pCurDqLayer: &DqLayerState, iMbXy: i32) -> bool {
+    pCurDqLayer.ref_pic_written[LIST_1]
+        && u32::from_ne_bytes(*pCurDqLayer.ref_picture[LIST_1].get(iMbXy as usize)) != 0
 }
 
-pub fn WelsDeblockingMb(
-    pCurDqLayer: &mut DqLayerState,
-    pDec: &mut SPicture,
+pub(crate) fn deblock_mb_bands(
+    pCurDqLayer: &DqLayerState,
+    planes: &mut [PlaneBandMut<'_>; 3],
+    meta: &MbMetaRef<'_>,
     pFilter: &mut SDeblockingFilter,
     iBoundryFlag: i32,
 ) {
+    if planes[0].is_empty() {
+        return;
+    }
     let iMbXyIndex = pCurDqLayer.iMbXyIndex;
-    let iCurMbType = *pDec.pMbType.get(iMbXyIndex as usize);
+    let iCurMbType = meta.mb_type[iMbXyIndex as usize];
 
-    let pSliceHeader = &pCurDqLayer
-        .sLayerInfo
-        .sSliceInLayer
-        .sSliceHeaderExt
-        .sSliceHeader;
-    let bBSlice = pSliceHeader.eSliceType == EWelsSliceType::B_SLICE;
+    let bBSlice = pFilter.eSliceType == EWelsSliceType::B_SLICE as i32;
 
     match iCurMbType {
         MB_TYPE_INTRA4x4 | MB_TYPE_INTRA8x8 | MB_TYPE_INTRA16x16 | MB_TYPE_INTRA_PCM => {
-            DeblockingIntraMb(pCurDqLayer, pDec, pFilter, iBoundryFlag);
+            DeblockingIntraMb(pCurDqLayer, planes, pFilter, iBoundryFlag);
         }
         _ => {
             let mut nBS = [[0u32; 4]; 2];
@@ -1605,7 +1609,7 @@ pub fn WelsDeblockingMb(
 
             if all_coded {
                 if (iBoundryFlag & LEFT_FLAG_MASK) != 0 {
-                    let uiMbType = *pDec.pMbType.get((iMbXyIndex - 1) as usize);
+                    let uiMbType = meta.mb_type[(iMbXyIndex - 1) as usize];
                     nBS[0][0] = if IS_INTRA(uiMbType) {
                         0x04040404u32
                     } else {
@@ -1613,7 +1617,7 @@ pub fn WelsDeblockingMb(
                     };
                 }
                 if (iBoundryFlag & TOP_FLAG_MASK) != 0 {
-                    let uiMbType = *pDec.pMbType.get((iMbXyIndex - pCurDqLayer.iMbWidth) as usize);
+                    let uiMbType = meta.mb_type[(iMbXyIndex - pCurDqLayer.iMbWidth) as usize];
                     nBS[1][0] = if IS_INTRA(uiMbType) {
                         0x04040404u32
                     } else {
@@ -1632,11 +1636,11 @@ pub fn WelsDeblockingMb(
                     nBS[1][3] = 0x02020202u32;
                 }
             } else {
-                let check_list1 = pDec.ref_pic_written[LIST_1];
+                let check_list1 = pCurDqLayer.ref_pic_written[LIST_1];
 
                 if (iBoundryFlag & LEFT_FLAG_MASK) != 0 {
                     let iMbNb = iMbXyIndex - 1;
-                    let uiMbType = *pDec.pMbType.get(iMbNb as usize);
+                    let uiMbType = meta.mb_type[iMbNb as usize];
 
                     // The left neighbour can belong to another slice, and 8.7.2.1's two-list
                     // derivation is the one to use whenever *either* macroblock uses two lists: a B
@@ -1644,25 +1648,25 @@ pub fn WelsDeblockingMb(
                     // that predicts from list 0 alone stays on the one-list routine.
                     let val = if IS_INTRA(uiMbType) {
                         0x04040404u32
-                    } else if bBSlice || (check_list1 && MbUsesList1(pDec, iMbNb)) {
-                        marginal_bs_b::<0>(pCurDqLayer, pDec, iMbNb, iMbXyIndex)
+                    } else if bBSlice || (check_list1 && MbUsesList1(pCurDqLayer, iMbNb)) {
+                        marginal_bs_b::<0>(pCurDqLayer, meta, iMbNb, iMbXyIndex)
                     } else {
-                        marginal_bs_p::<0>(pCurDqLayer, pDec, iMbNb, iMbXyIndex)
+                        marginal_bs_p::<0>(pCurDqLayer, meta, iMbNb, iMbXyIndex)
                     };
                     nBS[0][0] = val;
                 }
 
                 if (iBoundryFlag & TOP_FLAG_MASK) != 0 {
                     let iMbNb = iMbXyIndex - pCurDqLayer.iMbWidth;
-                    let uiMbType = *pDec.pMbType.get(iMbNb as usize);
+                    let uiMbType = meta.mb_type[iMbNb as usize];
 
                     // As for the left edge above.
                     let val = if IS_INTRA(uiMbType) {
                         0x04040404u32
-                    } else if bBSlice || (check_list1 && MbUsesList1(pDec, iMbNb)) {
-                        marginal_bs_b::<1>(pCurDqLayer, pDec, iMbNb, iMbXyIndex)
+                    } else if bBSlice || (check_list1 && MbUsesList1(pCurDqLayer, iMbNb)) {
+                        marginal_bs_b::<1>(pCurDqLayer, meta, iMbNb, iMbXyIndex)
                     } else {
-                        marginal_bs_p::<1>(pCurDqLayer, pDec, iMbNb, iMbXyIndex)
+                        marginal_bs_p::<1>(pCurDqLayer, meta, iMbNb, iMbXyIndex)
                     };
                     nBS[1][0] = val;
                 }
@@ -1685,7 +1689,7 @@ pub fn WelsDeblockingMb(
                     DeblockingBSliceBSInsideMBNormal(
                         pFilter,
                         pCurDqLayer,
-                        pDec,
+                        meta,
                         &mut nBS,
                         pNnzTab,
                         iMbXyIndex,
@@ -1694,7 +1698,7 @@ pub fn WelsDeblockingMb(
                     DeblockingBSInsideMBNormal(
                         pFilter,
                         pCurDqLayer,
-                        pDec,
+                        meta,
                         &mut nBS,
                         pNnzTab,
                         iMbXyIndex,
@@ -1702,7 +1706,7 @@ pub fn WelsDeblockingMb(
                 }
             }
 
-            DeblockingInterMb(pCurDqLayer, pDec, pFilter, &nBS, iBoundryFlag);
+            DeblockingInterMb(pCurDqLayer, planes, pFilter, &nBS, iBoundryFlag);
         }
     }
 }
@@ -1710,36 +1714,67 @@ pub fn WelsDeblockingMb(
 // Slice-Level In-Loop Deblocking Filter Pipelines
 
 #[inline(always)]
-fn ref_pic_tag(pic: Option<PicId>) -> u8 {
-    match pic {
-        Some(id) => u8::try_from(id.raw_u32()).expect("DPB pool size must fit in u8"),
-        None => 0,
-    }
+pub(crate) fn build_ref_tag_lut256(ref_tags: &[u8; MAX_DPB_COUNT]) -> [u8; 256] {
+    let mut lut = [0u8; 256];
+    lut[..MAX_DPB_COUNT].copy_from_slice(ref_tags);
+    lut
 }
 
 #[inline(always)]
-fn build_ref_tag_lut(ref_list: &[Option<PicId>; MAX_DPB_COUNT]) -> [u8; MAX_DPB_COUNT] {
-    std::array::from_fn(|i| ref_pic_tag(ref_list[i]))
-}
-
-#[inline(always)]
-fn resolve_mb_ref_pics(
+pub(crate) fn resolve_mb_ref_pics_lut256(
     ref_idx_mb: &[i8; MB_BLOCK4x4_NUM],
-    ref_tags: &[u8; MAX_DPB_COUNT],
+    lut: &[u8; 256],
 ) -> [u8; 4] {
-    let lookup = |idx: i8| -> u8 {
-        if idx > REF_NOT_IN_LIST {
-            ref_tags[idx as usize]
-        } else {
-            0
-        }
-    };
     [
-        lookup(ref_idx_mb[0]),
-        lookup(ref_idx_mb[2]),
-        lookup(ref_idx_mb[8]),
-        lookup(ref_idx_mb[10]),
+        lut[ref_idx_mb[0] as u8 as usize],
+        lut[ref_idx_mb[2] as u8 as usize],
+        lut[ref_idx_mb[8] as u8 as usize],
+        lut[ref_idx_mb[10] as u8 as usize],
     ]
+}
+
+#[inline(always)]
+pub(crate) fn record_mb_ref_pics_entry(
+    is_p: bool,
+    is_b: bool,
+    clear_l0: bool,
+    clear_l1: bool,
+    ref_lut0: &[u8; 256],
+    ref_lut1: &[u8; 256],
+    pCurDqLayer: &mut DqLayerState,
+    mb_type: u32,
+    ref_idx0: &[i8; MB_BLOCK4x4_NUM],
+    ref_idx1: &[i8; MB_BLOCK4x4_NUM],
+    mb_xy: usize,
+) {
+    if is_b {
+        if IS_INTRA(mb_type) {
+            *pCurDqLayer.ref_picture[LIST_0].get_mut(mb_xy) = [0; 4];
+            *pCurDqLayer.ref_picture[LIST_1].get_mut(mb_xy) = [0; 4];
+        } else {
+            let r0 = resolve_mb_ref_pics_lut256(ref_idx0, ref_lut0);
+            let r1 = resolve_mb_ref_pics_lut256(ref_idx1, ref_lut1);
+            *pCurDqLayer.ref_picture[LIST_0].get_mut(mb_xy) = r0;
+            *pCurDqLayer.ref_picture[LIST_1].get_mut(mb_xy) = r1;
+        }
+    } else if is_p {
+        let r0 = if IS_INTRA(mb_type) {
+            [0; 4]
+        } else {
+            resolve_mb_ref_pics_lut256(ref_idx0, ref_lut0)
+        };
+        *pCurDqLayer.ref_picture[LIST_0].get_mut(mb_xy) = r0;
+        if clear_l1 {
+            *pCurDqLayer.ref_picture[LIST_1].get_mut(mb_xy) = [0; 4];
+        }
+    } else {
+        if clear_l0 {
+            *pCurDqLayer.ref_picture[LIST_0].get_mut(mb_xy) = [0; 4];
+        }
+        if clear_l1 {
+            *pCurDqLayer.ref_picture[LIST_1].get_mut(mb_xy) = [0; 4];
+        }
+    }
 }
 
 #[inline(always)]
@@ -1748,39 +1783,25 @@ fn record_mb_ref_pics(
     is_b: bool,
     clear_l0: bool,
     clear_l1: bool,
-    ref_tags0: &[u8; MAX_DPB_COUNT],
-    ref_tags1: &[u8; MAX_DPB_COUNT],
-    pDec: &mut SPicture,
+    ref_lut0: &[u8; 256],
+    ref_lut1: &[u8; 256],
+    pCurDqLayer: &mut DqLayerState,
+    meta: &MbMetaRef<'_>,
     mb_xy: usize,
 ) {
-    if is_b {
-        if IS_INTRA(*pDec.pMbType.get(mb_xy)) {
-            *pDec.pRefPicture[LIST_0].get_mut(mb_xy) = [0; 4];
-            *pDec.pRefPicture[LIST_1].get_mut(mb_xy) = [0; 4];
-        } else {
-            let r0 = resolve_mb_ref_pics(pDec.pRefIndex[LIST_0].get(mb_xy), ref_tags0);
-            let r1 = resolve_mb_ref_pics(pDec.pRefIndex[LIST_1].get(mb_xy), ref_tags1);
-            *pDec.pRefPicture[LIST_0].get_mut(mb_xy) = r0;
-            *pDec.pRefPicture[LIST_1].get_mut(mb_xy) = r1;
-        }
-    } else if is_p {
-        let r0 = if IS_INTRA(*pDec.pMbType.get(mb_xy)) {
-            [0; 4]
-        } else {
-            resolve_mb_ref_pics(pDec.pRefIndex[LIST_0].get(mb_xy), ref_tags0)
-        };
-        *pDec.pRefPicture[LIST_0].get_mut(mb_xy) = r0;
-        if clear_l1 {
-            *pDec.pRefPicture[LIST_1].get_mut(mb_xy) = [0; 4];
-        }
-    } else {
-        if clear_l0 {
-            *pDec.pRefPicture[LIST_0].get_mut(mb_xy) = [0; 4];
-        }
-        if clear_l1 {
-            *pDec.pRefPicture[LIST_1].get_mut(mb_xy) = [0; 4];
-        }
-    }
+    record_mb_ref_pics_entry(
+        is_p,
+        is_b,
+        clear_l0,
+        clear_l1,
+        ref_lut0,
+        ref_lut1,
+        pCurDqLayer,
+        meta.mb_type[mb_xy],
+        &meta.ref_index[LIST_0][mb_xy],
+        &meta.ref_index[LIST_1][mb_xy],
+        mb_xy,
+    );
 }
 
 #[inline(always)]
@@ -1789,39 +1810,39 @@ fn prepare_slice_ref_pic_state(
     first_mb: i32,
     total_mb_in_slice: i32,
     total_mb_count: i32,
-    pDec: &mut SPicture,
+    pCurDqLayer: &mut DqLayerState,
 ) -> (bool, bool, bool, bool, bool) {
     let is_p = eSliceType == EWelsSliceType::P_SLICE as u8;
     let is_b = eSliceType == EWelsSliceType::B_SLICE as u8;
-    let clear_l0 = !is_p && !is_b && pDec.ref_pic_written[LIST_0];
-    let clear_l1 = !is_b && pDec.ref_pic_written[LIST_1];
+    let clear_l0 = !is_p && !is_b && pCurDqLayer.ref_pic_written[LIST_0];
+    let clear_l1 = !is_b && pCurDqLayer.ref_pic_written[LIST_1];
 
     // Pure I-slice with no prior inter slice in this picture: intra MBs never read
-    // `pRefPicture`, so neither list needs clearing or writing.
+    // `ref_picture`, so neither list needs clearing or writing.
     if !is_p && !is_b && !clear_l0 && !clear_l1 {
         return (is_p, is_b, clear_l0, clear_l1, false);
     }
 
-    let pic_len = pDec.pRefPicture[LIST_0].as_slice().len();
+    let dq_len = pCurDqLayer.ref_picture[LIST_0].as_slice().len();
     let covers_all = first_mb == 0
-        && (total_mb_in_slice as usize) >= pic_len
-        && pic_len <= total_mb_count as usize;
+        && (total_mb_in_slice as usize) >= dq_len
+        && dq_len <= total_mb_count as usize;
 
-    // Lazily clear any stale handles from an earlier pooled-picture tenant only when
+    // Lazily clear any stale handles from an earlier frame only when
     // this slice does not overwrite every macroblock slot of the list.
     if is_p || is_b {
-        if !covers_all && pDec.ref_pic_dirty[LIST_0] {
-            pDec.pRefPicture[LIST_0].as_mut_slice().fill([0; 4]);
+        if !covers_all && pCurDqLayer.ref_pic_dirty[LIST_0] {
+            pCurDqLayer.ref_picture[LIST_0].as_mut_slice().fill([0; 4]);
         }
-        pDec.ref_pic_dirty[LIST_0] = false;
-        pDec.ref_pic_written[LIST_0] = true;
+        pCurDqLayer.ref_pic_dirty[LIST_0] = false;
+        pCurDqLayer.ref_pic_written[LIST_0] = true;
     }
     if is_b {
-        if !covers_all && pDec.ref_pic_dirty[LIST_1] {
-            pDec.pRefPicture[LIST_1].as_mut_slice().fill([0; 4]);
+        if !covers_all && pCurDqLayer.ref_pic_dirty[LIST_1] {
+            pCurDqLayer.ref_picture[LIST_1].as_mut_slice().fill([0; 4]);
         }
-        pDec.ref_pic_dirty[LIST_1] = false;
-        pDec.ref_pic_written[LIST_1] = true;
+        pCurDqLayer.ref_pic_dirty[LIST_1] = false;
+        pCurDqLayer.ref_pic_written[LIST_1] = true;
     }
 
     (is_p, is_b, clear_l0, clear_l1, true)
@@ -1829,23 +1850,25 @@ fn prepare_slice_ref_pic_state(
 
 /// `WelsRecordRefPicturesSlice` — `deblocking.cpp:1284`. Records, for every macroblock of the
 /// slice just decoded, the reference picture each of its four 8x8 blocks predicts from,
-/// resolved through the slice's reference lists (8.7.2.1), walking the slice as
-/// [`WelsDeblockingFilterSlice`] below does.
+/// resolved through the slice's deduplicated reference tags (8.7.2.1), walking the slice as
+/// row deblocking does.
 ///
 /// Called when deblocking is disabled, so a slice that does not filter its own edges still
 /// leaves behind what a neighbouring slice reads across the boundary.
 pub fn WelsRecordRefPicturesSlice(
-    pCtx: &SliceCtx<'_>,
-    pCurDqLayer: &DqLayerState,
-    pDec: &mut SPicture,
+    pCurDqLayer: &mut DqLayerState,
+    meta: &MbMetaRef<'_>,
+    ref_tags: &[[u8; MAX_DPB_COUNT]; LIST_A],
 ) {
-    let pSliceHeaderExt = &pCurDqLayer.sLayerInfo.sSliceInLayer.sSliceHeaderExt;
-    let iTotalMbCount = pCtx
-        .sps_of(pSliceHeaderExt.sSliceHeader.sps_ref)
-        .map_or(0, |sps| sps.uiTotalMbCount as i32);
+    let iTotalMbCount = pCurDqLayer.iMbWidth.saturating_mul(pCurDqLayer.iMbHeight);
     let iTotalNumMb = pCurDqLayer.sLayerInfo.sSliceInLayer.iTotalMbInCurSlice;
     let mut iCountNumMb = 0i32;
-    let mut iNextMbXyIndex = pSliceHeaderExt.sSliceHeader.iFirstMbInSlice;
+    let mut iNextMbXyIndex = pCurDqLayer
+        .sLayerInfo
+        .sSliceInLayer
+        .sSliceHeaderExt
+        .sSliceHeader
+        .iFirstMbInSlice;
 
     if iTotalNumMb <= 0 || iNextMbXyIndex < 0 || iNextMbXyIndex >= iTotalMbCount {
         return;
@@ -1858,14 +1881,14 @@ pub fn WelsRecordRefPicturesSlice(
         iNextMbXyIndex,
         iTotalNumMb,
         iTotalMbCount,
-        pDec,
+        pCurDqLayer,
     );
     if !need_record {
         return;
     }
 
-    let ref_tags0 = build_ref_tag_lut(&pCtx.sRefPic.pRefList[LIST_0]);
-    let ref_tags1 = build_ref_tag_lut(&pCtx.sRefPic.pRefList[LIST_1]);
+    let ref_lut0 = build_ref_tag_lut256(&ref_tags[LIST_0]);
+    let ref_lut1 = build_ref_tag_lut256(&ref_tags[LIST_1]);
 
     loop {
         record_mb_ref_pics(
@@ -1873,9 +1896,10 @@ pub fn WelsRecordRefPicturesSlice(
             is_b,
             clear_l0,
             clear_l1,
-            &ref_tags0,
-            &ref_tags1,
-            pDec,
+            &ref_lut0,
+            &ref_lut1,
+            pCurDqLayer,
+            meta,
             iNextMbXyIndex as usize,
         );
 
@@ -1891,83 +1915,152 @@ pub fn WelsRecordRefPicturesSlice(
     }
 }
 
-pub fn WelsDeblockingFilterSlice(
-    pCtx: &SliceCtx<'_>,
-    pCurDqLayer: &mut DqLayerState,
-    pDec: &mut SPicture,
+/// Expands reference border padding for a single macroblock row `mb_y` (`0..mb_h`)
+/// across luma and chroma plane bands.
+pub(crate) fn expand_mb_row_planes(
+    planes: &mut [PlaneBandMut<'_>; 3],
+    mb_y: usize,
+    mb_h: usize,
+    pic_w: usize,
+    pic_h: usize,
 ) {
-    let pSliceHeaderExt = &pCurDqLayer.sLayerInfo.sSliceInLayer.sSliceHeaderExt;
-    let iMbWidth = pCurDqLayer.iMbWidth;
-    let iTotalMbCount = pCtx
-        .sps_of(pSliceHeaderExt.sSliceHeader.sps_ref)
-        .map_or(0, |sps| sps.uiTotalMbCount as i32);
-
-    let mut pFilter = SDeblockingFilter::default();
-    let mut iNextMbXyIndex: i32;
-    let iTotalNumMb = pCurDqLayer.sLayerInfo.sSliceInLayer.iTotalMbInCurSlice;
-    let mut iCountNumMb = 0i32;
-    let mut iBoundryFlag: i32;
-    let iFilterIdc = pSliceHeaderExt.sSliceHeader.uiDisableDeblockingFilterIdc as i32;
-
-    let eSliceType = pCurDqLayer.sLayerInfo.sSliceInLayer.eSliceType;
-    pFilter.eSliceType = eSliceType as i32;
-
-    pFilter.iSliceAlphaC0Offset = pSliceHeaderExt.sSliceHeader.iSliceAlphaC0Offset as i8;
-    pFilter.iSliceBetaOffset = pSliceHeaderExt.sSliceHeader.iSliceBetaOffset as i8;
-
-    if iFilterIdc == 0 || iFilterIdc == 2 {
-        iNextMbXyIndex = pSliceHeaderExt.sSliceHeader.iFirstMbInSlice;
-        if iTotalNumMb <= 0 || iNextMbXyIndex < 0 || iNextMbXyIndex >= iTotalMbCount {
-            return;
-        }
-        let (is_p, is_b, clear_l0, clear_l1, record_fused) = prepare_slice_ref_pic_state(
-            eSliceType,
-            iNextMbXyIndex,
-            iTotalNumMb,
-            iTotalMbCount,
-            pDec,
+    if !planes[0].is_empty() {
+        expand_mb_row(
+            &mut planes[0],
+            mb_y,
+            mb_h,
+            pic_w,
+            pic_h,
+            PAD_LUMA,
+            ROW_PX_LUMA,
         );
-        let ref_tags0 = build_ref_tag_lut(&pCtx.sRefPic.pRefList[LIST_0]);
-        let ref_tags1 = build_ref_tag_lut(&pCtx.sRefPic.pRefList[LIST_1]);
-
-        pCurDqLayer.iMbX = iNextMbXyIndex % iMbWidth;
-        pCurDqLayer.iMbY = iNextMbXyIndex / iMbWidth;
-        pCurDqLayer.iMbXyIndex = iNextMbXyIndex;
-
-        loop {
-            if record_fused {
-                record_mb_ref_pics(
-                    is_p,
-                    is_b,
-                    clear_l0,
-                    clear_l1,
-                    &ref_tags0,
-                    &ref_tags1,
-                    pDec,
-                    iNextMbXyIndex as usize,
-                );
-            }
-            iBoundryFlag = DeblockingAvailableNoInterlayer(pCurDqLayer, iFilterIdc);
-
-            WelsDeblockingMb(pCurDqLayer, pDec, &mut pFilter, iBoundryFlag);
-
-            iCountNumMb += 1;
-            if iCountNumMb >= iTotalNumMb {
-                break;
-            }
-
-            iNextMbXyIndex += 1;
-            if iNextMbXyIndex >= iTotalMbCount {
-                break;
-            }
-            pCurDqLayer.iMbX += 1;
-            if pCurDqLayer.iMbX >= iMbWidth {
-                pCurDqLayer.iMbX = 0;
-                pCurDqLayer.iMbY += 1;
-            }
-            pCurDqLayer.iMbXyIndex = iNextMbXyIndex;
-        }
     }
+    let cw = pic_w >> 1;
+    let ch = pic_h >> 1;
+    if !planes[1].is_empty() {
+        expand_mb_row(
+            &mut planes[1],
+            mb_y,
+            mb_h,
+            cw,
+            ch,
+            PAD_CHROMA,
+            ROW_PX_CHROMA,
+        );
+    }
+    if !planes[2].is_empty() {
+        expand_mb_row(
+            &mut planes[2],
+            mb_y,
+            mb_h,
+            cw,
+            ch,
+            PAD_CHROMA,
+            ROW_PX_CHROMA,
+        );
+    }
+}
+
+/// Deblocks all macroblocks in row `mb_y` (`0..dq.iMbHeight`) using each MB's
+/// recorded slice parameters (`dq.row_state.mb_slice_idx` -> `slice_params`).
+pub(crate) fn deblock_mb_row_bands(
+    dq: &mut DqLayerState,
+    planes: &mut [PlaneBandMut<'_>; 3],
+    meta: &MbMetaRef<'_>,
+    mb_y: usize,
+) {
+    let mb_w = dq.iMbWidth as usize;
+    if mb_w == 0
+        || mb_y >= dq.iMbHeight as usize
+        || dq.row_state.slice_params.is_empty()
+        || planes[0].is_empty()
+    {
+        return;
+    }
+    let (saved_xy, saved_x, saved_y) = (dq.iMbXyIndex, dq.iMbX, dq.iMbY);
+    let row_base = mb_y * mb_w;
+    let mut last_slice_idx: Option<u16> = None;
+    let mut cur_params = SliceDeblockParams::default();
+    let mut filter = SDeblockingFilter::default();
+
+    for mb_x in 0..mb_w {
+        let mb_xy = row_base + mb_x;
+        let slice_idx = *dq.row_state.mb_slice_idx.get(mb_xy);
+        if last_slice_idx != Some(slice_idx) {
+            let Some(&params) = dq.row_state.slice_params.get(slice_idx as usize) else {
+                continue;
+            };
+            cur_params = params;
+            filter.eSliceType = params.slice_type as i32;
+            filter.iSliceAlphaC0Offset = params.alpha_offset;
+            filter.iSliceBetaOffset = params.beta_offset;
+            last_slice_idx = Some(slice_idx);
+        }
+        if cur_params.filter_idc != 0 && cur_params.filter_idc != 2 {
+            continue;
+        }
+        dq.iMbX = mb_x as i32;
+        dq.iMbY = mb_y as i32;
+        dq.iMbXyIndex = mb_xy as i32;
+        let boundary_flag = DeblockingAvailableNoInterlayer(dq, cur_params.filter_idc as i32);
+        deblock_mb_bands(dq, planes, meta, &mut filter, boundary_flag);
+    }
+
+    dq.iMbXyIndex = saved_xy;
+    dq.iMbX = saved_x;
+    dq.iMbY = saved_y;
+}
+
+/// Deblocks all remaining un-deblocked macroblocks in the frame whose
+/// `mb_correctly_decoded_flag` is `true` (tail rows and MBs after slice gaps).
+///
+/// Idempotent once `dq.row_state.deblocked_rows >= dq.iMbHeight`.
+pub(crate) fn finalize_frame_deblocking_bands(
+    dq: &mut DqLayerState,
+    planes: &mut [PlaneBandMut<'_>; 3],
+    meta: &MbMetaRef<'_>,
+) {
+    let mb_w = dq.iMbWidth as usize;
+    let mb_h = dq.iMbHeight as usize;
+    let total_mbs = mb_w.saturating_mul(mb_h);
+    if total_mbs == 0 || dq.row_state.deblocked_rows >= mb_h || planes[0].is_empty() {
+        return;
+    }
+    let start_mb = (dq.row_state.deblocked_rows * mb_w).min(total_mbs);
+    let (saved_xy, saved_x, saved_y) = (dq.iMbXyIndex, dq.iMbX, dq.iMbY);
+    let mut last_slice_idx: Option<u16> = None;
+    let mut cur_params = SliceDeblockParams::default();
+    let mut filter = SDeblockingFilter::default();
+
+    for mb_xy in start_mb..total_mbs {
+        if !*dq.grid.mb_correctly_decoded_flag.get(mb_xy) {
+            continue;
+        }
+        let slice_idx = *dq.row_state.mb_slice_idx.get(mb_xy);
+        if last_slice_idx != Some(slice_idx) {
+            let Some(&params) = dq.row_state.slice_params.get(slice_idx as usize) else {
+                continue;
+            };
+            cur_params = params;
+            filter.eSliceType = params.slice_type as i32;
+            filter.iSliceAlphaC0Offset = params.alpha_offset;
+            filter.iSliceBetaOffset = params.beta_offset;
+            last_slice_idx = Some(slice_idx);
+        }
+        if cur_params.filter_idc != 0 && cur_params.filter_idc != 2 {
+            continue;
+        }
+        dq.iMbX = (mb_xy % mb_w) as i32;
+        dq.iMbY = (mb_xy / mb_w) as i32;
+        dq.iMbXyIndex = mb_xy as i32;
+        let boundary_flag = DeblockingAvailableNoInterlayer(dq, cur_params.filter_idc as i32);
+        deblock_mb_bands(dq, planes, meta, &mut filter, boundary_flag);
+    }
+
+    dq.iMbXyIndex = saved_xy;
+    dq.iMbX = saved_x;
+    dq.iMbY = saved_y;
+    dq.row_state.deblocked_rows = mb_h;
 }
 
 #[cfg(test)]
@@ -1979,10 +2072,9 @@ mod tests {
     // IDR resets the POC counter, as does MMCO 5). Each test below holds the MVs equal and
     // varies only the reference.
 
-    /// Two distinct slots, the shape every one of these tests needs.
+    /// Two distinct non-zero reference tags.
     fn two_refs() -> (u8, u8) {
-        let p = crate::safe::pool::Pool::new(vec![(), ()]);
-        (ref_pic_tag(Some(p.id(0))), ref_pic_tag(Some(p.id(1))))
+        (1, 2)
     }
 
     /// Two different references read as boundary strength 1 even though every
@@ -1990,7 +2082,7 @@ mod tests {
     #[test]
     fn p3_mb_bs_mv_separates_distinct_references() {
         let (a, b) = two_refs();
-        let none = ref_pic_tag(None);
+        let none = 0u8;
         let zero_mv = [[0i16; 2]; 4];
 
         let got = bs_edge_p_4(

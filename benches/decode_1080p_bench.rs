@@ -9,7 +9,8 @@
 //!
 //! Environment knobs: `FFMPEG` (path to the binary), `BENCH_FRAMES` (default
 //! 60), `BENCH_ITERS` (timed passes per stream, default 3), `BENCH_PATTERN`
-//! (lavfi source, default `testsrc2`).
+//! (lavfi source, default `testsrc2`), `BENCH_THREADS` (optional comma-separated
+//! decoder thread counts, e.g. `0,1,2,3,4,8`).
 
 #![allow(non_snake_case)]
 
@@ -180,8 +181,15 @@ fn decoding_param() -> SDecodingParam {
     param
 }
 
-fn new_rust_decoder() -> Decoder {
+fn new_rust_decoder(threads: i32) -> Decoder {
     let mut dec = Decoder::new();
+    if threads != 0 {
+        assert_eq!(
+            dec.set_num_of_threads(threads),
+            CM_RESULT_SUCCESS,
+            "Rust decoder set_num_of_threads({threads}) failed"
+        );
+    }
     let param = decoding_param();
     let init = dec.initialize(&param);
     assert_eq!(init, CM_RESULT_SUCCESS, "Rust decoder initialize failed");
@@ -246,6 +254,7 @@ struct Measurement {
     frames: usize,
     hash: String,
     best: Duration,
+    effective_threads: i32,
 }
 
 impl Measurement {
@@ -265,15 +274,16 @@ impl Measurement {
 
 /// Verifies the decoder once (which also warms the caches), then runs the timed passes
 /// on a fresh decoder every time and reports the best time.
-fn measure_stream(units: &[&[u8]], iters: usize) -> Measurement {
-    let rust_verified = {
-        let mut dec = new_rust_decoder();
-        run_pass(&mut dec, units, true)
+fn measure_stream(units: &[&[u8]], iters: usize, threads: i32) -> Measurement {
+    let (rust_verified, effective_threads) = {
+        let mut dec = new_rust_decoder(threads);
+        let eff = dec.num_of_threads();
+        (run_pass(&mut dec, units, true), eff)
     };
 
     let mut rust_best = Duration::MAX;
     for _ in 0..iters {
-        let mut dec = new_rust_decoder();
+        let mut dec = new_rust_decoder(threads);
         let timed = run_pass(&mut dec, units, false);
         assert_eq!(
             timed.frames, rust_verified.frames,
@@ -286,6 +296,7 @@ fn measure_stream(units: &[&[u8]], iters: usize) -> Measurement {
         frames: rust_verified.frames,
         hash: rust_verified.hash.unwrap_or_default(),
         best: rust_best,
+        effective_threads,
     }
 }
 
@@ -299,10 +310,28 @@ fn env_usize(key: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
+fn parse_bench_threads() -> Vec<i32> {
+    let Ok(raw) = std::env::var("BENCH_THREADS") else {
+        return vec![0];
+    };
+    let parsed: Vec<i32> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.parse::<i32>()
+                .unwrap_or_else(|e| panic!("invalid BENCH_THREADS entry '{s}': {e}"))
+        })
+        .collect();
+    if parsed.is_empty() { vec![0] } else { parsed }
+}
+
 fn main() {
     let frames = env_usize("BENCH_FRAMES", 60);
     let iters = env_usize("BENCH_ITERS", 3);
     let pattern = std::env::var("BENCH_PATTERN").unwrap_or_else(|_| "testsrc2".to_string());
+    let thread_counts = parse_bench_threads();
+    let sweep_mode = thread_counts.as_slice() != [0];
 
     let ffmpeg = resolve_ffmpeg();
 
@@ -321,6 +350,9 @@ fn main() {
             .unwrap_or_else(|| "NOT FOUND (falling back to cached streams)".into())
     );
     println!(" timing     : best of {iters} passes, decode calls only (no hashing)");
+    if sweep_mode {
+        println!(" threads    : {thread_counts:?}");
+    }
 
     let mut any_stream = false;
 
@@ -341,14 +373,64 @@ fn main() {
             units.len()
         );
 
-        let rust = measure_stream(&units, iters);
-        println!(
-            "   Rust : {:8.2} fps   {:8.3} ms/frame   {} frames   SHA-1 {}",
-            rust.fps(),
-            rust.ms_per_frame(),
-            rust.frames,
-            &rust.hash[..16]
-        );
+        let mut base = sweep_mode.then(|| {
+            let b = measure_stream(&units, iters, 0);
+            println!(
+                "   Rust (t=0, eff={}): {:8.2} fps   {:8.3} ms/frame   (1.00x)   {} frames   SHA-1 {}",
+                b.effective_threads,
+                b.fps(),
+                b.ms_per_frame(),
+                b.frames,
+                &b.hash[..16]
+            );
+            (b.frames, b.hash.clone(), b.fps())
+        });
+        for &t in &thread_counts {
+            if sweep_mode && t == 0 {
+                continue;
+            }
+            let rust = measure_stream(&units, iters, t);
+            let (base_frames, base_hash, base_fps) = match &base {
+                Some((f, h, fps)) => (*f, h.as_str(), *fps),
+                None => {
+                    base = Some((rust.frames, rust.hash.clone(), rust.fps()));
+                    (rust.frames, rust.hash.as_str(), rust.fps())
+                }
+            };
+            assert_eq!(
+                rust.frames, base_frames,
+                "{}: frame count mismatch at threads={t}",
+                spec.slug
+            );
+            assert_eq!(
+                rust.hash, base_hash,
+                "{}: plane SHA-1 mismatch at threads={t}",
+                spec.slug
+            );
+            if sweep_mode {
+                let speedup = if base_fps > 0.0 {
+                    rust.fps() / base_fps
+                } else {
+                    0.0
+                };
+                println!(
+                    "   Rust (t={t}, eff={}): {:8.2} fps   {:8.3} ms/frame   ({speedup:4.2}x)   {} frames   SHA-1 {}",
+                    rust.effective_threads,
+                    rust.fps(),
+                    rust.ms_per_frame(),
+                    rust.frames,
+                    &rust.hash[..16]
+                );
+            } else {
+                println!(
+                    "   Rust : {:8.2} fps   {:8.3} ms/frame   {} frames   SHA-1 {}",
+                    rust.fps(),
+                    rust.ms_per_frame(),
+                    rust.frames,
+                    &rust.hash[..16]
+                );
+            }
+        }
     }
 
     println!("{rule}");

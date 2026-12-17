@@ -1858,9 +1858,7 @@ mod with_vpp_tests {
             .as_ref()
             .expect("just installed")
             .m_pSpatialPicPool
-            .ids()
-            .next()
-            .expect("one slot");
+            .at(0);
 
         with_vpp(&mut ctx, |pVpp, _pCtx| {
             let p = pVpp.m_pSpatialPicPool.get(id);

@@ -644,7 +644,7 @@ pub fn WriteSliceBs(
 
 /// Queries the operating system for the number of active logical CPU processing cores.
 pub fn DynamicDetectCpuCores() -> i32 {
-    crate::decoder::decoder_core::GetCPUCount()
+    crate::common::cpu_core::GetCPUCount()
 }
 
 /// Evaluates load balance and dynamically adjusts slicing for the base spatial dependency layer.
@@ -2338,19 +2338,17 @@ mod tests {
             // The pool is reached through the same shared borrow of the owner
             // the workers hold.
             let pSmtShared: &SSliceThreading = &pSmt;
-            pSmtShared.pool.scope(|s| {
-                for (k, buf) in vTakenBsBufs.iter_mut().enumerate() {
-                    s.spawn(move || {
-                        // A shared borrow of the owner held beside this worker's
-                        // `&mut` slot, both live across the writes.
-                        assert_eq!(pSmtShared.uiThreadBsBufferNum, WORKERS);
-                        for (i, b) in buf.iter_mut().enumerate() {
-                            *b = (k as u8) ^ (i as u8);
-                        }
-                        assert_eq!(pSmtShared.uiThreadBsBufferNum, WORKERS);
-                    });
+            let mut indexed: Vec<(usize, &mut Vec<u8>)> =
+                vTakenBsBufs.iter_mut().enumerate().collect();
+            assert!(pSmtShared.pool.for_each_mut(&mut indexed, |(k, buf)| {
+                // A shared borrow of the owner held beside this worker's
+                // `&mut` slot, both live across the writes.
+                assert_eq!(pSmtShared.uiThreadBsBufferNum, WORKERS);
+                for (i, b) in buf.iter_mut().enumerate() {
+                    *b = (*k as u8) ^ (i as u8);
                 }
-            });
+                assert_eq!(pSmtShared.uiThreadBsBufferNum, WORKERS);
+            }));
         }
 
         // The restore — buffer `k` to slot `k`.

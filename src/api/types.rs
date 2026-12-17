@@ -285,6 +285,9 @@ pub enum DECODER_OPTION {
     DECODER_OPTION_STATISTICS_LOG_INTERVAL = 16,
     DECODER_OPTION_IS_REF_PIC = 17,
     DECODER_OPTION_NUM_OF_FRAMES_REMAINING_IN_BUFFER = 18,
+    /// Configures decoder thread count (`<= 1`: synchronous ST; `>= 2`: frame-pipelined
+    /// MT clamped to `min(GetCPUCount(), 8)`, introducing up to `N - 1` frames of pipeline
+    /// latency across both `decode` and `decode_no_delay`, drained at EOS via `flush`).
     DECODER_OPTION_NUM_OF_THREADS = 19,
 }
 
@@ -1300,6 +1303,10 @@ impl SBufferInfoUsrData {
 }
 
 /// Decoded frame destination buffer metadata (`SBufferInfo`).
+///
+/// The referenced YUV plane memory belongs to the decoder and is **read-only**:
+/// callers must not modify output pixels in place (in multithreaded mode workers
+/// concurrently read finalized DPB reference frames).
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct SBufferInfo {
@@ -1307,7 +1314,7 @@ pub struct SBufferInfo {
     pub uiInBsTimeStamp: u64,
     pub uiOutYuvTimeStamp: u64,
     pub UsrData: SBufferInfoUsrData,
-    pub(crate) pDst: [*mut u8; 3],
+    pub(crate) pDst: [*const u8; 3],
 }
 
 impl Default for SBufferInfo {
@@ -1319,7 +1326,7 @@ impl Default for SBufferInfo {
             UsrData: SBufferInfoUsrData {
                 sSystemBuffer: SSysMEMBuffer::default(),
             },
-            pDst: [ptr::null_mut(); 3],
+            pDst: [ptr::null(); 3],
         }
     }
 }

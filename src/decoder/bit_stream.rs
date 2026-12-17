@@ -112,16 +112,31 @@ impl RawDataBuffer {
         self.cur = 0;
     }
 
+    /// Rewinds the write position to an earlier cursor `pos` (`<= cur`),
+    /// reclaiming bytes appended for discarded or unretained NAL units.
+    #[inline]
+    pub fn rewind_to(&mut self, pos: usize) {
+        debug_assert!(pos <= self.cur);
+        self.cur = pos.min(self.cur);
+    }
+
     /// Grows the buffer, keeping its contents and zero-filling the new tail.
     ///
-    /// `ExpandBsBuffer`'s growth policy: the new size is
-    /// `max(src_len * MAX_BUFFERED_NUM, len << 1)`. Returns `Err` on allocation
-    /// failure.
+    /// `ExpandBsBuffer`'s growth policy: `max(src_len * MAX_BUFFERED_NUM, len << 1)`,
+    /// clamped to [`crate::decoder::decoder_core::MAX_AU_RAW_BYTES`] so single-threaded
+    /// and multithreaded ingest share the same upper bound. Returns `Err` if the
+    /// required payload + [`RESERVED_NAL_BYTES`] exceeds that cap or allocation fails.
     pub fn grow(&mut self, src_len: usize) -> Result<(), ()> {
-        let new_len = std::cmp::max(
-            src_len * crate::decoder::decoder_core::MAX_BUFFERED_NUM,
-            self.buf.len() << 1,
+        let max_bytes = crate::decoder::decoder_core::MAX_AU_RAW_BYTES;
+        let required = src_len.checked_add(RESERVED_NAL_BYTES).ok_or(())?;
+        if required > max_bytes {
+            return Err(());
+        }
+        let target = std::cmp::max(
+            src_len.saturating_mul(crate::decoder::decoder_core::MAX_BUFFERED_NUM),
+            self.buf.len().saturating_mul(2),
         );
+        let new_len = target.min(max_bytes);
         self.grow_to(new_len)
     }
 
@@ -136,6 +151,31 @@ impl RawDataBuffer {
             .map_err(|_| ())?;
         self.buf.resize(new_len, 0);
         Ok(())
+    }
+
+    /// Ensures at least `need_bytes` remain writable after [`cur`](Self::cur)
+    /// using power-of-two single-AU growth (`>= MIN_ACCESS_UNIT_CAPACITY`),
+    /// capped at `max_bytes` so unbounded multi-NAL growth is rejected.
+    pub fn ensure_remaining_single_au(
+        &mut self,
+        need_bytes: usize,
+        max_bytes: usize,
+    ) -> Result<(), ()> {
+        if self.remaining() >= need_bytes {
+            return Ok(());
+        }
+        let required = self.cur.checked_add(need_bytes).ok_or(())?;
+        if required > max_bytes {
+            return Err(());
+        }
+        let target = required
+            .max(self.buf.len().saturating_mul(2))
+            .max(crate::decoder::decoder_core::MIN_ACCESS_UNIT_CAPACITY);
+        let new_len = target
+            .checked_next_power_of_two()
+            .unwrap_or(target)
+            .min(max_bytes);
+        self.grow_to(new_len)
     }
 
     /// Appends one NAL payload at the write position, stripping emulation-prevention
@@ -410,6 +450,19 @@ impl TestBitWriter {
     pub(crate) fn write_se(&mut self, value: i32) {
         self.reserve(16);
         self.writer.write_se(&mut self.buf, value);
+    }
+
+    pub(crate) fn byte_align_zero(&mut self) {
+        self.reserve(8);
+        self.writer.flush(&mut self.buf);
+    }
+
+    pub(crate) fn write_bytes(&mut self, data: &[u8]) {
+        self.byte_align_zero();
+        self.reserve(data.len() + 8);
+        for &b in data {
+            self.writer.write_bits(&mut self.buf, 8, u32::from(b));
+        }
     }
 
     /// Appends `rbsp_stop_one_bit`, byte-aligns, escapes `00 00 {00..=03}`, and
