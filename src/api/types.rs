@@ -1641,16 +1641,6 @@ impl TraceUserCtx {
     }
 }
 
-/// The default trace sink — `welsCodecTrace.cpp`'s `welsStderrTrace`.
-#[allow(unsafe_code)]
-pub unsafe extern "C" fn welsStderrTrace(_ctx: *mut c_void, _level: i32, string: *const c_char) {
-    if string.is_null() {
-        return;
-    }
-    let s = unsafe { std::ffi::CStr::from_ptr(string) }.to_string_lossy();
-    eprintln!("{s}");
-}
-
 // ===========================================================================
 // Raw FFI struct sanitizers
 // ===========================================================================

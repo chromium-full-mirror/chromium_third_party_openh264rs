@@ -43,8 +43,9 @@
 //! level to filter at. A later `SetOption` reaches a codec context's copy by
 //! re-stamping that copy, one line at each of the six option arms.
 //!
-//! The default sink is `welsStderrTrace` at `WELS_LOG_WARNING`; a caller who wants
-//! silence installs a quiet callback.
+//! No trace callback is installed by default (`pfLog` is `None`), so codecs are
+//! silent unless a caller installs one via `SetTraceCallback` /
+//! `*_OPTION_TRACE_CALLBACK`.
 
 use std::ffi::CString;
 
@@ -167,20 +168,13 @@ pub struct welsCodecTrace {
     pub m_sLogCtx: SLogContext,
 }
 
-/// `welsStderrTrace` — `welsCodecTrace.cpp:49`, one `fprintf`.
-///
-/// The default trace sink installed by the constructor below (re-exported from
-/// [`crate::api::codec_api::welsStderrTrace`]). Replaced via `SetTraceCallback`.
-pub use crate::api::codec_api::welsStderrTrace;
-
 impl Default for welsCodecTrace {
-    /// `welsCodecTrace::welsCodecTrace()` — `welsCodecTrace.cpp:53`, both statements:
-    /// the level is `WELS_LOG_DEFAULT` and the sink is [`welsStderrTrace`].
+    /// Sets the default level to `WELS_LOG_DEFAULT` with no trace callback installed.
     fn default() -> Self {
         Self {
             m_sLogCtx: SLogContext {
                 iTraceLevel: WELS_LOG_DEFAULT,
-                pfLog: Some(welsStderrTrace),
+                pfLog: None,
                 ..SLogContext::default()
             },
         }

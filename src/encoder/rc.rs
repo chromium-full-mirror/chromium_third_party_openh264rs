@@ -1483,13 +1483,6 @@ pub extern "C" fn UpdateBufferWhenFrameSkipped(pEncCtx: &mut sWelsEncCtx, iCurDi
     pWelsSvcRc.iRemainingBits += kiOutputBits;
     pWelsSvcRc.iSkipFrameNum += 1;
     pWelsSvcRc.iSkipFrameInVGop += 1;
-    if crate::encoder::dump_enabled(&RC_DUMP, "OH264_RCDUMP") {
-        let r = &*pWelsSvcRc;
-        eprintln!(
-            "RCS rem={} bfs={} skip={} csf={}",
-            r.iRemainingBits, r.iBufferFullnessSkip, r.iSkipFrameNum, r.iContinualSkipFrames
-        );
-    }
 }
 
 /// Advances the 5000 ms sliding check window for maximum bitrate monitoring.
@@ -1783,50 +1776,7 @@ pub extern "C" fn WelsRcPictureInitGom(pEncCtx: &mut sWelsEncCtx, uiTimeStamp: i
     }
     RcInitSliceInformation(pEncCtx);
     RcInitGomParameters(pEncCtx);
-    if crate::encoder::dump_enabled(&RC_DUMP, "OH264_RCDUMP") {
-        let r = pEncCtx.rc_at(did);
-        eprintln!(
-            "RCF st={} gqp={} tgt={} rem={} bpf={} maxbpf={} bpmb={} remw={} \
-             idr={} gomqp={} minfq={} maxfq={} minq={} maxq={} nmbf={} nmbg={} gsz={} \
-             gidx={} gnum={} fcv={} iq={} qs={} lcq={} icx={} icm={} imc={} skip={} bfs={} cbl={}",
-            eSliceType as i32,
-            pEncCtx.iGlobalQp,
-            r.iTargetBits,
-            r.iRemainingBits,
-            r.iBitsPerFrame,
-            r.iMaxBitsPerFrame,
-            r.iBitsPerMb,
-            r.iRemainingWeights,
-            r.iIdrNum,
-            r.bEnableGomQp,
-            r.iMinFrameQp,
-            r.iMaxFrameQp,
-            r.iMinQp,
-            r.iMaxQp,
-            r.iNumberMbFrame,
-            r.iNumberMbGom,
-            r.iGomSize,
-            r.iGopIndexInVGop,
-            r.iGopNumberInVGop,
-            r.iFrameCodedInVGop,
-            r.iInitialQp,
-            r.iQStep,
-            r.iLastCalculatedQScale,
-            r.iIntraComplexity,
-            r.iIntraComplxMean,
-            r.iIntraMbCount,
-            r.iSkipFrameNum,
-            r.iBufferFullnessSkip,
-            r.iCurrentBitsLevel
-        );
-    }
 }
-
-/// Gate for the RC dump; see `encoder::dump_enabled`.
-static RC_DUMP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-
-/// Gate for the RC dump; see `encoder::dump_enabled`.
-static RC_MB_DUMP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 pub extern "C" fn WelsRcPictureInfoUpdateGom(pEncCtx: &mut sWelsEncCtx, iLayerSize: i32) {
     let did = pEncCtx.uiDependencyId as usize;
@@ -1851,21 +1801,6 @@ pub extern "C" fn WelsRcPictureInfoUpdateGom(pEncCtx: &mut sWelsEncCtx, iLayerSi
         RcVBufferCalculationPadding(pEncCtx);
     }
     pEncCtx.rc_at_mut(did).iFrameCodedInVGop += 1;
-    if crate::encoder::dump_enabled(&RC_DUMP, "OH264_RCDUMP") {
-        let r = pEncCtx.rc_at(did);
-        eprintln!(
-            "RCU dq={} rem={} bfs={} skip={} sivg={} fcv={} gidx={} sf={} lab={}",
-            r.iFrameDqBits,
-            r.iRemainingBits,
-            r.iBufferFullnessSkip,
-            r.iSkipFrameNum,
-            r.iSkipFrameInVGop,
-            r.iFrameCodedInVGop,
-            r.iGopIndexInVGop,
-            r.bSkipFlag as i32,
-            r.iLastAllocatedBits
-        );
-    }
 }
 
 pub extern "C" fn WelsRcMbInitGom(
@@ -1899,23 +1834,6 @@ pub extern "C" fn WelsRcMbInitGom(
         pCurMb.uiLumaQp = pEncCtx.iGlobalQp as u8;
         pCurMb.uiChromaQp = g_kuiChromaQpTable
             [CLIP3_QP_0_51(pCurMb.uiLumaQp as i32 + kuiChromaQpIndexOffset as i32)];
-    }
-    if crate::encoder::dump_enabled(&RC_MB_DUMP, "OH264_RCMBDUMP") {
-        eprintln!(
-            "RCMB xy={} lq={} cq={} cqs={} cis={} gtb={} tbs={} fbs={} gbs={} bps={} minfq={} maxfq={}",
-            pCurMb.iMbXY,
-            pCurMb.uiLumaQp,
-            pCurMb.uiChromaQp,
-            pSOverRc.iCalculatedQpSlice,
-            pSOverRc.iComplexityIndexSlice,
-            pSOverRc.iGomTargetBits,
-            pSOverRc.iTargetBitsSlice,
-            pSOverRc.iFrameBitsSlice,
-            pSOverRc.iGomBitsSlice,
-            pSOverRc.iBsPosSlice,
-            pWelsSvcRc.iMinFrameQp,
-            pWelsSvcRc.iMaxFrameQp
-        );
     }
 }
 

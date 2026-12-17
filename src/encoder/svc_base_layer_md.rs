@@ -1347,14 +1347,6 @@ pub fn WelsMdInterFinePartitionVaa<'a>(
         &pEncCtx.vaa_expect().sVaaCalcInfo.pSad8x8[pCurMb.iMbXY as usize],
     );
 
-    if crate::encoder::dump_enabled(&FP_DUMP, "OH264_FPDUMP") {
-        let sad = (&pEncCtx.vaa_expect().sVaaCalcInfo.pSad8x8)[pCurMb.iMbXY as usize];
-        eprintln!(
-            "FP mb={:3} sign={:2} best={:7} sad8x8={},{},{},{}",
-            pCurMb.iMbXY, uiMbSign, iBestCost, sad[0], sad[1], sad[2], sad[3]
-        );
-    }
-
     if uiMbSign == 15 {
         return;
     }
@@ -2115,9 +2107,6 @@ pub fn WelsMdInterSaveSadAndRefMbType(rec: &mut RecPicBand<'_>, pCurMb: &SMB, pM
     //uiMbType
     rec.set_ref_mb_type(kiMbXY, kmtCurMbtype);
 }
-
-/// Cached gate for the debug dump; see `encoder::dump_enabled`.
-static FP_DUMP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 #[cfg(test)]
 mod tests {

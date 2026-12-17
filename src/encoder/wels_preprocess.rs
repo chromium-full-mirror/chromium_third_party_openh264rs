@@ -1264,61 +1264,6 @@ impl CWelsPreProcess {
                     self.AdaptiveQuantCalculation(pVaa, pLast1, pLast0);
                 }
             }
-            VP_DUMP_SQD.store(bCalculateSQDiff, std::sync::atomic::Ordering::Relaxed);
-        }
-
-        if crate::encoder::dump_enabled(&VP_DUMP, "OH264_VPDUMP")
-            && pCtx.eSliceType == EWelsSliceType::P_SLICE
-            && !pCtx.vaa_expect().pVaaBackgroundMbFlag.is_empty()
-            && !pCtx.vaa_expect().sVaaCalcInfo.pSad8x8.is_empty()
-            && !pCtx.vaa_expect().sVaaCalcInfo.pSumOfDiff8x8.is_empty()
-            && !pCtx.vaa_expect().sVaaCalcInfo.pMad8x8.is_empty()
-            && !pCtx.vaa_expect().sVaaCalcInfo.pSsd16x16.is_empty()
-            && !pCtx.vaa_expect().sVaaCalcInfo.pSum16x16.is_empty()
-            && !pCtx.vaa_expect().sVaaCalcInfo.pSumOfSquare16x16.is_empty()
-        {
-            let Some(idCur) = pCurPic else {
-                return 0;
-            };
-            let v = pCtx.vaa_expect();
-            let sCurGeom = self.m_pSpatialPicPool.get_mut(idCur).planes();
-            let iMbNum =
-                ((sCurGeom.iWidthInPixel + 15) >> 4) * ((sCurGeom.iHeightInPixel + 15) >> 4);
-            let (aq, mut bg, mut sad, mut ssd, mut sd, mut mad, mut sum, mut sqsum) =
-                (0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64);
-            for i in 0..iMbNum as isize {
-                let w = i as i64 + 1;
-                bg += w * v.pVaaBackgroundMbFlag[i as usize] as i64;
-                let s8 = &v.sVaaCalcInfo.pSad8x8[i as usize];
-                let d8 = &v.sVaaCalcInfo.pSumOfDiff8x8[i as usize];
-                let m8 = &v.sVaaCalcInfo.pMad8x8[i as usize];
-                for k in 0..4 {
-                    sad += w * s8[k] as i64;
-                    sd += w * d8[k] as i64;
-                    mad += w * m8[k] as i64;
-                }
-                ssd += w * v.sVaaCalcInfo.pSsd16x16[i as usize] as i64;
-                sum += w * v.sVaaCalcInfo.pSum16x16[i as usize] as i64;
-                sqsum += w * v.sVaaCalcInfo.pSumOfSquare16x16[i as usize] as i64;
-            }
-            eprintln!(
-                "VP st={} sqd={} var={} bgd={} frmsad={} aqavg={} aq={} bg={} sad={} sd={} mad={} ssd={} sum={} sqsum={} scd={}",
-                pCtx.eSliceType as i32,
-                VP_DUMP_SQD.load(std::sync::atomic::Ordering::Relaxed) as i32,
-                bCalculateVar as i32,
-                bCalculateBGD as i32,
-                v.sVaaCalcInfo.iFrameSad,
-                v.sAdaptiveQuantParam.iAverMotionTextureIndexToDeltaQp,
-                aq,
-                bg,
-                sad,
-                sd,
-                mad,
-                ssd,
-                sum,
-                sqsum,
-                v.bSceneChangeFlag as i32
-            );
         }
 
         0
@@ -3001,10 +2946,6 @@ impl CWelsPreProcess {
         }
     }
 }
-
-/// Gate for the debug dump; see `encoder::dump_enabled`.
-static VP_DUMP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-static VP_DUMP_SQD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(test)]
 mod tests {

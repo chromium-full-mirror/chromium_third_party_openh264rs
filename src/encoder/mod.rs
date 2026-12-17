@@ -34,13 +34,3 @@ pub mod wels_encoder_ext;
 pub mod wels_func_ptr_def;
 pub mod wels_preprocess;
 pub mod worker_pool;
-
-/// Whether an `OH264_*DUMP` debugging dump is switched on, cached so callers pay one
-/// relaxed load rather than an environment scan.
-///
-/// Recognised variables: `OH264_MBDUMP` (per macroblock, after the mode decision),
-/// `OH264_MEDUMP` (per motion search), `OH264_FPDUMP` (per fine-partition macroblock),
-/// `OH264_RECDUMP` (per frame, a checksum of each reconstructed plane).
-pub fn dump_enabled(cell: &std::sync::OnceLock<bool>, var: &str) -> bool {
-    *cell.get_or_init(|| std::env::var_os(var).is_some())
-}

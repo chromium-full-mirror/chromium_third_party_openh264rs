@@ -18,6 +18,13 @@
     unsafe_op_in_unsafe_fn,
     unused_unsafe
 )]
+// Avoid `eprint!`/`eprintln!`/`print!`/`println!`/`dbg!` in library code: Rust's print
+// macros panic on stderr/stdout I/O errors such as EPIPE, which aborts across FFI / with
+// `panic = "abort"`.
+#![cfg_attr(
+    not(test),
+    deny(clippy::print_stderr, clippy::print_stdout, clippy::dbg_macro)
+)]
 
 pub mod api;
 #[cfg(not(feature = "bench-internals"))]

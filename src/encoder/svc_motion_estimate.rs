@@ -445,51 +445,6 @@ pub fn WelsMotionEstimateSearch(
     pEncPlane: &PlaneBand<'_>,
     pRefPlane: &PaddedPlane,
 ) {
-    if crate::encoder::dump_enabled(&ME_DUMP, "OH264_MEDUMP") {
-        let mut mvc = String::new();
-        for di in 0..pSlice.uiMvcNum as usize {
-            mvc.push_str(&format!(
-                "{}/{},",
-                pSlice.sMvc[di].iMvX, pSlice.sMvc[di].iMvY
-            ));
-        }
-        let kiX = pMe.iCurMeBlockPixX as isize;
-        let kiY = pMe.iCurMeBlockPixY as isize;
-        let cEnc = pEncPlane.cursor(kiX, kiY);
-        // Entry state: the reference position is colocated (mv not yet searched).
-        let cRef = pRefPlane.cursor(kiX, kiY);
-        let mut enc = String::new();
-        let mut rf = String::new();
-        let mut rfup = String::new();
-        for di in 0..8isize {
-            enc.push_str(&format!("{},", cEnc.at(di, 0)));
-            rf.push_str(&format!("{},", cRef.at(di, 0)));
-            rfup.push_str(&format!("{},", cRef.at(di, -1)));
-        }
-        eprintln!(
-            "ME bs={} px={},{} mvp={},{} base={},{} sadpred={} mvcn={} min={},{} max={},{} mvc={} enc={} ref={} refup={} mvdc={},{}",
-            pMe.uiBlockSize,
-            pMe.iCurMeBlockPixX,
-            pMe.iCurMeBlockPixY,
-            pMe.sMvp.iMvX,
-            pMe.sMvp.iMvY,
-            pMe.sMvBase.iMvX,
-            pMe.sMvBase.iMvY,
-            pMe.uSadPredISatd.uiValue,
-            pSlice.uiMvcNum,
-            pSlice.sMvStartMin.iMvX,
-            pSlice.sMvStartMin.iMvY,
-            pSlice.sMvStartMax.iMvX,
-            pSlice.sMvStartMax.iMvY,
-            mvc,
-            enc,
-            rf,
-            rfup,
-            pMe.pMvdCost.at(0),
-            pMe.pMvdCost.at(4),
-        );
-    }
-
     // Step 1: Initial point prediction
     if !WelsMotionEstimateInitialPoint(pMeFuncs, sdf, pMe, pSlice, pEncPlane, pRefPlane) {
         let block_size = pMe.uiBlockSize as usize;
@@ -502,12 +457,6 @@ pub fn WelsMotionEstimateSearch(
     let block_size = pMe.uiBlockSize as usize;
     if let Some(calc_satd) = pMeFuncs.pfCalculateSatd {
         calc_satd(sdf.pfSampleSatd[block_size], pMe, pEncPlane, pRefPlane);
-    }
-    if crate::encoder::dump_enabled(&ME_DUMP, "OH264_MEDUMP") {
-        eprintln!(
-            "ME> mv={},{} sad={} satd={}",
-            pMe.sMv.iMvX, pMe.sMv.iMvY, pMe.uiSadCost, pMe.uiSatdCost
-        );
     }
 }
 
@@ -2060,9 +2009,6 @@ impl SFeatureSearchPreparation {
 }
 
 // Unit Tests
-
-/// Gate for the differential-bisection dump; see `encoder::dump_enabled`.
-static ME_DUMP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 // WELS_CPU_* flags: one definition, in `common/cpu_core.rs`.
 pub use crate::common::cpu_core::{WELS_CPU_NEON, WELS_CPU_SSE2};

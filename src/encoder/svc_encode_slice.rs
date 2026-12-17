@@ -1878,42 +1878,6 @@ fn WelsMdWriteIntraMbWithReencoding<const DYNAMIC: bool>(
     }
 }
 
-/// Debug hook matching the C++'s `OH264_MBDUMP` block in `WelsMdInterMbLoop`. Prints
-/// the per-macroblock mode-decision state. Off unless `OH264_MBDUMP` is set.
-fn mb_dump(pCurMb: &SMB, pMd: &SWelsMD<'_>, pSlice: &SSlice) {
-    if !crate::encoder::dump_enabled(&MB_DUMP, "OH264_MBDUMP") {
-        return;
-    }
-    let mut nzc = String::new();
-    for di in 0..24 {
-        nzc.push_str(&format!("{},", pCurMb.iNonZeroCount[di]));
-    }
-    eprintln!(
-        "MB {:3} type={:08x} cbp={:02x} qp={:2} cqp={:2} sub={},{},{},{} \
-         cl={:7} cc={:7} skip={:7} sad={:7} mv={},{} ri={} nzc={} mv0={},{} skiprun={}",
-        pCurMb.iMbXY,
-        pCurMb.uiMbType,
-        pCurMb.uiCbp,
-        pCurMb.uiLumaQp,
-        pCurMb.uiChromaQp,
-        pCurMb.uiSubMbType[0],
-        pCurMb.uiSubMbType[1],
-        pCurMb.uiSubMbType[2],
-        pCurMb.uiSubMbType[3],
-        pMd.iCostLuma,
-        pMd.iCostChroma,
-        pMd.iCostSkipMb,
-        pCurMb.iSadCost,
-        pCurMb.sP16x16Mv.iMvX,
-        pCurMb.sP16x16Mv.iMvY,
-        pCurMb.iRefIndex[0],
-        nzc,
-        (pCurMb.sMv[0]).iMvX,
-        (pCurMb.sMv[0]).iMvY,
-        pSlice.iMbSkipRun,
-    );
-}
-
 /// `pfStashMBStatus` on the slice's own writer — the snapshot every macroblock
 /// loop takes before coding a macroblock, so an overflow (or, on the dynamic
 /// path, a slice-boundary step-back) can re-encode it.
@@ -2039,7 +2003,6 @@ fn WelsMdWriteMbWithReencoding<'a, const DYNAMIC: bool>(
                 kiCtxRefPicType,
                 pMd.mbi.ref_qp,
             );
-            mb_dump(&*pCurMb, pMd, pSlice);
             //step (5): update cache
             UpdateNonZeroCountCache(&*pCurMb, &mut pSlice.sMbCacheInfo);
         }
@@ -3355,9 +3318,6 @@ pub fn SliceLayerInfoUpdate(
 
     ENC_RETURN_SUCCESS
 }
-
-/// Gate for the differential-bisection dump; see `encoder::dump_enabled`.
-static MB_DUMP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 #[cfg(test)]
 mod tests {

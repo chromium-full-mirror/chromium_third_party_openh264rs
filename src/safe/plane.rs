@@ -248,13 +248,14 @@ impl PaddedPlane {
     }
 
     /// `len` samples of row `y` starting at logical `x0`.
+    #[cfg(any(test, feature = "bench-internals"))]
     #[inline]
     pub fn row(&self, y: isize, x0: isize, len: usize) -> &[u8] {
         let start = idx(self.origin, x0, y, self.stride);
         &self.buf[start..][..len]
     }
 
-    /// Mutable form of [`row`](Self::row).
+    /// Mutable slice of `len` samples of row `y` starting at logical `x0`.
     #[inline]
     pub fn row_mut(&mut self, y: isize, x0: isize, len: usize) -> &mut [u8] {
         let start = idx(self.origin, x0, y, self.stride);

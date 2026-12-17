@@ -170,5 +170,4 @@ openh264rs_integration_tests = [
   "tests/multithread_encoder_test.rs",
   "tests/simple_test.rs",
   "tests/trace_callback_test.rs",
-  "tests/trace_default_sink_test.rs",
 ]

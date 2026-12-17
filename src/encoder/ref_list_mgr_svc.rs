@@ -669,22 +669,6 @@ pub fn WelsUpdateRefList(pCtx: &mut sWelsEncCtx) -> bool {
             pDecPic.expand_as_reference();
         }
 
-        if encoder::dump_enabled(&REC_DUMP, "OH264_RECDUMP") {
-            let (kiW, kiH) = (pDecPic.iWidthInPixel, pDecPic.iHeightInPixel);
-            for pl in 0..3usize {
-                let w = if pl != 0 { kiW >> 1 } else { kiW };
-                let h = if pl != 0 { kiH >> 1 } else { kiH };
-                let (mut sum, mut x) = (0u32, 1u32);
-                for y in 0..h {
-                    for &b in pDecPic.plane(pl).row(y as isize, 0, w as usize) {
-                        x = x.wrapping_mul(31).wrapping_add(b as u32);
-                        sum = sum.wrapping_add(x);
-                    }
-                }
-                eprintln!("REC plane={} poc={} sum={}", pl, kiPOC, sum);
-            }
-        }
-
         pDecPic.uiTemporalId = kuiTid;
         pDecPic.uiSpatialId = kuiDid;
         pDecPic.iFrameNum = kiFrameNum;
@@ -1816,9 +1800,6 @@ impl RefStrategyKind {
         }
     }
 }
-
-/// Gate for the reconstruction dump; see `encoder::dump_enabled`.
-static REC_DUMP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 #[cfg(test)]
 mod tests {
