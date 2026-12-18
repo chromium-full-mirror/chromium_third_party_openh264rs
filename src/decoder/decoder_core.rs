@@ -144,7 +144,7 @@ use crate::decoder::frame_job::{
     SliceRefBindings, WorkerState, compute_frame_qp_stats,
 };
 pub use crate::decoder::nalu::SAccessUnit;
-use crate::decoder::pic_queue::{DpbEntry, ProgressivePicPool};
+use crate::decoder::pic_queue::{AcquireError, DpbEntry, ProgressivePicPool};
 use crate::decoder::reorder_queue::{FrameDpbSnapshot, stamp_dst_planes_reader};
 
 #[repr(C)]
@@ -4396,15 +4396,29 @@ pub fn DecodeCurrentAccessUnit(
                 };
 
             let has_reorder_queued = !pCtx.reorder_queue.is_empty();
-            let Some((pic_writer, pic_reader)) = pCtx.pPicBuff.as_deref_mut().and_then(|pool| {
-                pool.acquire(true).or_else(|| {
-                    has_reorder_queued
-                        .then(|| pool.alloc_detached(true))
-                        .flatten()
-                })
-            }) else {
-                pCtx.iErrorCode |= dsOutOfMemory;
-                return ERR_INFO_REF_COUNT_OVERFLOW;
+            let (pic_writer, pic_reader) = match pCtx.pPicBuff.as_deref_mut() {
+                Some(pool) => match pool.acquire(true) {
+                    Ok(pair) => pair,
+                    Err(AcquireError::Full) if has_reorder_queued => {
+                        let Some(pair) = pool.alloc_detached(true) else {
+                            pCtx.iErrorCode |= dsOutOfMemory;
+                            return ERR_INFO_OUT_OF_MEMORY;
+                        };
+                        pair
+                    }
+                    Err(AcquireError::Full) => {
+                        pCtx.iErrorCode |= dsOutOfMemory;
+                        return ERR_INFO_REF_COUNT_OVERFLOW;
+                    }
+                    Err(AcquireError::OutOfMemory) => {
+                        pCtx.iErrorCode |= dsOutOfMemory;
+                        return ERR_INFO_OUT_OF_MEMORY;
+                    }
+                },
+                None => {
+                    pCtx.iErrorCode |= dsOutOfMemory;
+                    return ERR_INFO_REF_COUNT_OVERFLOW;
+                }
             };
 
             let mut entry = DpbEntry::from_reader(pic_reader);

@@ -2373,6 +2373,14 @@ pub fn mc_luma<S: RefSamples + Copy>(
     mc_luma_frac(src, dst, mv_x, mv_y, width, height)
 }
 
+/// Whether [`prefetch_rows`] emits hardware prefetch instructions on this target.
+pub const HAS_PREFETCH: bool = false;
+
+/// Hints the CPU to prefetch `ROWS` cache lines starting at `buf[offset]` with
+/// row step `stride` (no-op on AArch64 while `stdarch_aarch64_prefetch` is unstable).
+#[inline(always)]
+pub fn prefetch_rows<const ROWS: usize>(_buf: &[u8], _offset: usize, _stride: usize) {}
+
 // ============================================================================
 // Unit Tests: Differential Parity Against Scalar Kernels
 // ============================================================================

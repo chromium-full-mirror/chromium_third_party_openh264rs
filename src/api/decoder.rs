@@ -1540,7 +1540,7 @@ fn ReorderPicturesInDisplay(
 mod tests {
     use super::*;
     use crate::decoder::bit_stream::TestBitWriter;
-    use crate::decoder::pic_queue::{DpbEntry, ProgressivePicPool};
+    use crate::decoder::pic_queue::{AcquireError, DpbEntry, ProgressivePicPool};
     use crate::decoder::reorder_queue::FrameDpbSnapshot;
 
     fn push_ipcm_mb(w: &mut TestBitWriter, mb_type: u32, y_val: u8) {
@@ -1859,7 +1859,7 @@ mod tests {
             pw1.finish();
 
             // Pool capacity is 2 and both slots are held -> exhausted.
-            assert!(pool.acquire(true).is_none());
+            assert_eq!(pool.acquire(true).err(), Some(AcquireError::Full));
 
             // Pin second slot in DPB as short-term ref while first is only held by ReorderQueue.
             let mut e1 = DpbEntry::from_reader(r1.clone());
@@ -1919,8 +1919,9 @@ mod tests {
         let pool = ctx.pPicBuff.as_deref_mut().unwrap();
         let (pw_recycled, _r_recycled) =
             pool.acquire(true).expect("slot 0 must be free after flush");
-        assert!(
-            pool.acquire(true).is_none(),
+        assert_eq!(
+            pool.acquire(true).err(),
+            Some(AcquireError::Full),
             "slot 1 must still be pinned by DPB and last_output"
         );
         pw_recycled.abort();

@@ -32,7 +32,7 @@
 //!
 //! C++: `codec/decoder/core/inc/pic_queue.h`, `codec/decoder/core/src/pic_queue.cpp`.
 //!
-//! The pre-allocated progressive picture pool ([`ProgressivePicPool`]) and
+//! The lazy progressive picture pool ([`ProgressivePicPool`]) and
 //! frontend DPB metadata entries ([`DpbEntry`]) for the H.264 / AVC decoder.
 
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
@@ -57,12 +57,33 @@ pub const PADDING_LENGTH: i32 = 32;
 // Progressive Picture Pool & DPB Entry
 // ============================================================================
 
-/// Progressive picture pool backed by `Arc<ProgressivePic>` slots, allowing
-/// `PicWriter` / `PicReader` recycling whenever `Arc::strong_count == 1`.
+/// Reason [`ProgressivePicPool::acquire`] could not return a picture slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcquireError {
+    /// Every slot up to `max_capacity` is currently pinned by an external handle.
+    Full,
+    /// Allocating a new backing picture while below `max_capacity` failed.
+    OutOfMemory,
+}
+
+/// Progressive picture pool backed by lazily allocated `Arc<ProgressivePic>`
+/// slots, recycling `PicWriter` / `PicReader` in LIFO reclaim order (with ties
+/// between slots unpinned in the same check broken by acquire order) whenever
+/// `Arc::strong_count == 1`.
 #[derive(Debug)]
 pub struct ProgressivePicPool {
+    /// Lazily allocated backing slots (`slots.len() <= max_capacity`).
     slots: Vec<Arc<ProgressivePic>>,
-    cursor: usize,
+    /// Indices into `slots` that were pinned (`strong_count > 1`) when last
+    /// checked, maintained in acquire order (oldest first, newest last) so that
+    /// when multiple slots become free between two `acquire()` calls, the more
+    /// recently acquired one lands on top of `free`.
+    pinned: Vec<usize>,
+    /// LIFO stack of indices into `slots` known to be free (`strong_count == 1`).
+    /// The top (`free.last()`) is the most recently reclaimed slot.
+    free: Vec<usize>,
+    /// Logical maximum slot capacity (reported by [`Self::capacity`]).
+    max_capacity: usize,
     width_px: i32,
     height_px: i32,
     parse_only: bool,
@@ -70,7 +91,9 @@ pub struct ProgressivePicPool {
 }
 
 impl ProgressivePicPool {
-    /// Allocates `capacity` progressive pictures (empty planes when `parse_only`).
+    /// Creates a lazy pool with logical capacity `capacity`, eagerly allocating
+    /// only the first slot (empty planes when `parse_only`) to validate
+    /// geometry and reserve the initial buffer.
     pub fn try_new(
         parse_only: bool,
         capacity: usize,
@@ -82,14 +105,20 @@ impl ProgressivePicPool {
         }
         let mut slots = Vec::new();
         slots.try_reserve_exact(capacity).ok()?;
-        for _ in 0..capacity {
-            slots.push(ProgressivePic::try_new_with_mode(
-                width_px, height_px, parse_only,
-            )?);
-        }
+        let mut pinned = Vec::new();
+        pinned.try_reserve_exact(capacity).ok()?;
+        let mut free = Vec::new();
+        free.try_reserve_exact(capacity).ok()?;
+
+        let first = ProgressivePic::try_new_with_mode(width_px, height_px, parse_only)?;
+        slots.push(first);
+        free.push(0);
+
         Some(Self {
             slots,
-            cursor: 0,
+            pinned,
+            free,
+            max_capacity: capacity,
             width_px,
             height_px,
             parse_only,
@@ -99,7 +128,7 @@ impl ProgressivePicPool {
 
     #[inline]
     pub fn capacity(&self) -> usize {
-        self.slots.len()
+        self.max_capacity
     }
 
     /// Allocates a monotonic non-zero frame identifier for a decoded/gap frame.
@@ -123,27 +152,52 @@ impl ProgressivePicPool {
         self.next_frame_id = id.max(1);
     }
 
-    /// Round-robin scans from `cursor` for an unpinned slot (`strong_count == 1`),
-    /// resets it for the next frame, and returns `(PicWriter, PicReader)`.
-    pub fn acquire(&mut self, inline: bool) -> Option<(PicWriter, PicReader)> {
-        let len = self.slots.len();
-        if len == 0 {
-            return None;
-        }
-        let start = self.cursor % len;
-        for offset in 0..len {
-            let idx = (start + offset) % len;
-            if Arc::strong_count(&self.slots[idx]) == 1 {
-                let frame_id = self.alloc_frame_id();
-                let pair = ProgressivePic::open(&mut self.slots[idx], frame_id, inline)?;
-                self.cursor = (idx + 1) % len;
-                return Some(pair);
+    /// Moves any pinned slots whose external readers have all dropped
+    /// (`strong_count == 1`) onto the top of the LIFO `free` stack.
+    fn reclaim_free(&mut self) {
+        let slots = &self.slots;
+        let free = &mut self.free;
+        self.pinned.retain(|&idx| {
+            if Arc::strong_count(&slots[idx]) == 1 {
+                free.push(idx);
+                false
+            } else {
+                true
             }
-        }
-        None
+        });
     }
 
-    /// Allocates a standalone picture outside the fixed slot ring when all pooled
+    /// Reclaims any newly unpinned slots (`strong_count == 1`), pops the most
+    /// recently reclaimed slot in LIFO order (or lazily allocates a new slot while
+    /// below `max_capacity`), resets it for the next frame, and returns
+    /// `(PicWriter, PicReader)`.
+    pub fn acquire(&mut self, inline: bool) -> Result<(PicWriter, PicReader), AcquireError> {
+        self.reclaim_free();
+        if let Some(idx) = self.free.pop() {
+            let frame_id = self.alloc_frame_id();
+            let Some(pair) = ProgressivePic::open(&mut self.slots[idx], frame_id, inline) else {
+                self.free.push(idx);
+                return Err(AcquireError::Full);
+            };
+            self.pinned.push(idx);
+            return Ok(pair);
+        }
+        if self.slots.len() < self.max_capacity {
+            let mut pic =
+                ProgressivePic::try_new_with_mode(self.width_px, self.height_px, self.parse_only)
+                    .ok_or(AcquireError::OutOfMemory)?;
+            let frame_id = self.alloc_frame_id();
+            let pair = ProgressivePic::open(&mut pic, frame_id, inline)
+                .ok_or(AcquireError::OutOfMemory)?;
+            let idx = self.slots.len();
+            self.slots.push(pic);
+            self.pinned.push(idx);
+            return Ok(pair);
+        }
+        Err(AcquireError::Full)
+    }
+
+    /// Allocates a standalone picture outside the lazy slot pool when all pooled
     /// slots are temporarily pinned (e.g., buffered in `ReorderQueue` during a
     /// multi-AU call). Dropping the returned handles frees the picture automatically.
     pub fn alloc_detached(&mut self, inline: bool) -> Option<(PicWriter, PicReader)> {
@@ -153,63 +207,56 @@ impl ProgressivePicPool {
         ProgressivePic::open(&mut pic, frame_id, inline)
     }
 
-    /// Expands the pool to `new_capacity` without invalidating existing slots.
+    /// Expands the pool's logical capacity to `new_capacity` without eagerly
+    /// allocating new backing pictures or invalidating existing slots.
     pub fn grow(&mut self, new_capacity: usize) -> bool {
-        if new_capacity <= self.slots.len() {
+        if new_capacity <= self.max_capacity {
             return true;
         }
-        let add = new_capacity - self.slots.len();
-        let mut extra = Vec::new();
-        if extra.try_reserve_exact(add).is_err() {
+        if self
+            .slots
+            .try_reserve(new_capacity - self.slots.len())
+            .is_err()
+            || self
+                .pinned
+                .try_reserve(new_capacity - self.pinned.len())
+                .is_err()
+            || self
+                .free
+                .try_reserve(new_capacity - self.free.len())
+                .is_err()
+        {
             return false;
         }
-        for _ in 0..add {
-            let Some(pic) =
-                ProgressivePic::try_new_with_mode(self.width_px, self.height_px, self.parse_only)
-            else {
-                return false;
-            };
-            extra.push(pic);
-        }
-        self.slots.extend(extra);
+        self.max_capacity = new_capacity;
         true
     }
 
-    /// Shrinks the pool to `new_capacity.max(1)` while letting external
-    /// `PicReader`s keep their `Arc` handles alive until dropped.
+    /// Shrinks the pool to `new_capacity.max(1).min(self.max_capacity)` while
+    /// letting external `PicReader`s keep their `Arc` handles alive until dropped.
     ///
-    /// Free slots (`Arc::strong_count == 1`) are partitioned to the front
-    /// before truncation, and any remaining pinned slots inside the kept prefix
-    /// are replaced with fresh allocations so all `target` slots are free.
+    /// Retains up to `target` most-recently-reclaimed slots in LIFO order and
+    /// releases pinned or excess free slots so the new sequence can acquire up
+    /// to `target` fresh slots (reusing retained free slots first and lazily
+    /// allocating any shortfall).
     pub fn shrink(&mut self, new_capacity: usize) -> bool {
-        let target = new_capacity.max(1);
-        let mut free_slots = Vec::new();
-        let mut pinned_slots = Vec::new();
-        for slot in self.slots.drain(..) {
-            if Arc::strong_count(&slot) == 1 {
-                free_slots.push(slot);
-            } else {
-                pinned_slots.push(slot);
+        let target = new_capacity.max(1).min(self.max_capacity);
+        self.reclaim_free();
+        let mut old_slots: Vec<Option<Arc<ProgressivePic>>> = Vec::new();
+        if old_slots.try_reserve_exact(self.slots.len()).is_err() {
+            return false;
+        }
+        old_slots.extend(self.slots.drain(..).map(Some));
+        let keep_start = self.free.len().saturating_sub(target);
+        for &old_idx in &self.free[keep_start..] {
+            if let Some(pic) = old_slots[old_idx].take() {
+                self.slots.push(pic);
             }
         }
-        free_slots.extend(pinned_slots);
-        free_slots.truncate(target);
-        for slot in &mut free_slots {
-            if Arc::strong_count(slot) > 1 {
-                let Some(fresh) = ProgressivePic::try_new_with_mode(
-                    self.width_px,
-                    self.height_px,
-                    self.parse_only,
-                ) else {
-                    self.slots = free_slots;
-                    self.cursor = 0;
-                    return false;
-                };
-                *slot = fresh;
-            }
-        }
-        self.slots = free_slots;
-        self.cursor = 0;
+        self.pinned.clear();
+        self.free.clear();
+        self.free.extend(0..self.slots.len());
+        self.max_capacity = target;
         true
     }
 }
@@ -292,29 +339,34 @@ mod miri_tests {
     fn progressive_pool_acquire_pin_recycle_grow_shrink_and_parse_only() {
         let mut pool = ProgressivePicPool::try_new(false, 2, 32, 32).expect("pool");
         assert_eq!(pool.capacity(), 2);
+        assert_eq!(pool.slots.len(), 1);
         assert_eq!((pool.width_px, pool.height_px), (32, 32));
         assert!(!pool.parse_only);
         assert!(ProgressivePicPool::try_new(false, 0, 32, 32).is_none());
 
         let (w1, r1) = pool.acquire(true).expect("slot 0");
         assert_eq!(r1.frame_id(), 1);
+        assert_eq!(pool.slots.len(), 1);
         let r1_addr = std::ptr::from_ref(r1.pic()).addr();
         w1.finish();
 
-        // While `r1` is pinned, acquire wraps past slot 0 and picks slot 1.
+        // While `r1` is pinned, acquire lazily allocates slot 1.
         let (w2, r2) = pool.acquire(true).expect("slot 1");
         assert_eq!(r2.frame_id(), 2);
+        assert_eq!(pool.slots.len(), 2);
         assert_ne!(std::ptr::from_ref(r2.pic()).addr(), r1_addr);
         w2.finish();
 
-        // Both slots pinned: acquire returns None.
-        assert!(pool.acquire(true).is_none());
+        // Both slots pinned: acquire returns `AcquireError::Full`.
+        assert_eq!(pool.acquire(true).err(), Some(AcquireError::Full));
 
-        // Growing the pool adds free slots while preserving existing pinned handles.
+        // Growing expands logical capacity lazily without preallocating slots.
         assert!(pool.grow(4));
         assert_eq!(pool.capacity(), 4);
+        assert_eq!(pool.slots.len(), 2);
         let (w3, r3) = pool.acquire(true).expect("slot 2");
         assert_eq!(r3.frame_id(), 3);
+        assert_eq!(pool.slots.len(), 3);
         w3.finish();
 
         let entry = DpbEntry::from_reader(r3.clone());
@@ -327,29 +379,34 @@ mod miri_tests {
         // Exhaust slot 3 too, verify exhaustion, then drop `r1` so slot 0 recycles cleanly.
         let (w3b, _r3b) = pool.acquire(true).expect("slot 3");
         assert_eq!(_r3b.frame_id(), 4);
+        assert_eq!(pool.slots.len(), 4);
         w3b.finish();
-        assert!(pool.acquire(true).is_none());
+        assert_eq!(pool.acquire(true).err(), Some(AcquireError::Full));
 
         drop(r1);
         let (w4, r4) = pool.acquire(true).expect("recycle slot 0");
         assert_eq!(r4.frame_id(), 5);
+        assert_eq!(pool.slots.len(), 4);
         assert_eq!(std::ptr::from_ref(r4.pic()).addr(), r1_addr);
         w4.finish();
 
-        // Shrinking below `r3`'s index keeps pinned readers (`r2`, `r3`, `_r3b`, `r4`)
-        // valid and readable while replacing any pinned slots so the new sequence
-        // always has `target` free slots for acquiring.
+        // Shrinking when all 4 slots are pinned (`r2`, `r3`, `_r3b`, `r4`) keeps those
+        // external readers valid and readable, drops the pool's pinned refs, and lets
+        // the new sequence lazily allocate up to `target`.
         assert!(pool.shrink(2));
         assert_eq!(pool.capacity(), 2);
+        assert_eq!(pool.slots.len(), 0);
         assert!(r2.is_finalized());
         assert!(r3.is_finalized());
         assert_eq!(r3.frame_id(), 3);
         assert_eq!(entry.pic.width_px(), 32);
         let (w5, _r5) = pool.acquire(true).expect("post-shrink slot 0");
+        assert_eq!(pool.slots.len(), 1);
         w5.finish();
         let (w6, _r6) = pool.acquire(true).expect("post-shrink slot 1");
+        assert_eq!(pool.slots.len(), 2);
         w6.finish();
-        assert!(pool.acquire(true).is_none());
+        assert_eq!(pool.acquire(true).err(), Some(AcquireError::Full));
 
         let mut parse_pool = ProgressivePicPool::try_new(true, 1, 32, 32).expect("parse pool");
         assert!(parse_pool.parse_only);
@@ -360,7 +417,7 @@ mod miri_tests {
 
         // When the pool is full, `alloc_detached` allocates an independent picture
         // with monotonic `frame_id` without modifying `pool.capacity()` or pooled slots.
-        assert!(pool.acquire(true).is_none());
+        assert_eq!(pool.acquire(true).err(), Some(AcquireError::Full));
         let cap_before = pool.capacity();
         let (dw, dr) = pool
             .alloc_detached(true)
@@ -370,6 +427,93 @@ mod miri_tests {
         assert!(!dr.same_pic(&r2) && !dr.same_pic(&r3) && !dr.same_pic(&r4));
         dw.finish();
         assert!(dr.is_finalized());
-        assert!(pool.acquire(true).is_none());
+        assert_eq!(pool.acquire(true).err(), Some(AcquireError::Full));
+    }
+
+    #[test]
+    fn progressive_pool_lifo_reuse_and_lazy_cap() {
+        let mut pool = ProgressivePicPool::try_new(false, 6, 32, 32).expect("pool");
+        assert_eq!(pool.capacity(), 6);
+        assert_eq!(pool.slots.len(), 1);
+
+        let (w0, r0) = pool.acquire(true).expect("slot 0");
+        w0.finish();
+        let (w1, r1) = pool.acquire(true).expect("slot 1");
+        w1.finish();
+        let (w2, r2) = pool.acquire(true).expect("slot 2");
+        w2.finish();
+        assert_eq!(pool.slots.len(), 3);
+
+        let addr0 = std::ptr::from_ref(r0.pic()).addr();
+        let addr1 = std::ptr::from_ref(r1.pic()).addr();
+        let addr2 = std::ptr::from_ref(r2.pic()).addr();
+        assert_ne!(addr0, addr1);
+        assert_ne!(addr1, addr2);
+        assert_ne!(addr0, addr2);
+
+        // Drop `r0` and `r1` together; the more recently acquired `r1` lands on top
+        // of `free` and is reused first while `r0` remains free without extra allocs.
+        drop(r0);
+        drop(r1);
+        let (w3, r3) = pool.acquire(true).expect("reuse r1");
+        w3.finish();
+        assert_eq!(std::ptr::from_ref(r3.pic()).addr(), addr1);
+        assert_eq!(pool.slots.len(), 3);
+
+        // Drop `r2` while `addr0` is still sitting in `free`: LIFO picks `addr2` next.
+        drop(r2);
+        let (w4, r4) = pool.acquire(true).expect("reuse r2 (LIFO)");
+        w4.finish();
+        assert_eq!(std::ptr::from_ref(r4.pic()).addr(), addr2);
+        assert_eq!(pool.slots.len(), 3);
+
+        // Dropping `r3` then `r4` with `addr0` already in `free` gives LIFO stack
+        // bottom-to-top `[addr0, addr1, addr2]`.
+        drop(r3);
+        drop(r4);
+        assert!(pool.shrink(2));
+        assert_eq!(pool.capacity(), 2);
+        assert_eq!(pool.slots.len(), 2);
+
+        // `shrink(2)` retained the 2 most-recently-freed slots (`addr1`, `addr2`) in
+        // LIFO order (`addr2` popped first, then `addr1`) and dropped oldest `addr0`.
+        let (w5, r5) = pool.acquire(true).expect("post-shrink newest");
+        w5.finish();
+        assert_eq!(std::ptr::from_ref(r5.pic()).addr(), addr2);
+
+        let (w6, r6) = pool.acquire(true).expect("post-shrink second newest");
+        w6.finish();
+        assert_eq!(std::ptr::from_ref(r6.pic()).addr(), addr1);
+        assert_eq!(pool.acquire(true).err(), Some(AcquireError::Full));
+    }
+
+    #[test]
+    fn progressive_pool_acquire_distinguishes_oom_from_full() {
+        let mut pool = ProgressivePicPool::try_new(false, 2, 32, 32).expect("pool");
+        let (w0, r0) = pool.acquire(true).expect("slot 0");
+        w0.finish();
+        assert_eq!(pool.slots.len(), 1);
+
+        // Force lazy allocation of slot 1 to fail in `try_new_with_mode` without
+        // exhausting process memory.
+        let saved_width = pool.width_px;
+        let saved_frame_id = pool.next_frame_id();
+        pool.width_px = 0;
+        assert_eq!(pool.acquire(true).err(), Some(AcquireError::OutOfMemory));
+        assert_eq!(pool.slots.len(), 1);
+        assert_eq!(pool.next_frame_id(), saved_frame_id);
+
+        // Reclaiming slot 0 still succeeds without allocating.
+        drop(r0);
+        let (w0b, _r0b) = pool.acquire(true).expect("recycle slot 0");
+        w0b.finish();
+        assert_eq!(pool.slots.len(), 1);
+
+        // Restoring allocation fills capacity and then reports `Full`.
+        pool.width_px = saved_width;
+        let (w1, _r1) = pool.acquire(true).expect("slot 1");
+        w1.finish();
+        assert_eq!(pool.slots.len(), 2);
+        assert_eq!(pool.acquire(true).err(), Some(AcquireError::Full));
     }
 }

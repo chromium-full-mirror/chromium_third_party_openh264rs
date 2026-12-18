@@ -78,7 +78,7 @@ use crate::decoder::nalu::{
     ParseNonVclNal, SAccessUnit, SNalUnit,
 };
 use crate::decoder::parameter_sets::SPosOffset;
-use crate::decoder::pic_queue::DpbEntry;
+use crate::decoder::pic_queue::{AcquireError, DpbEntry};
 use crate::decoder::reorder_queue::FrameDpbSnapshot;
 use crate::decoder::slice::SSliceHeader;
 use crate::split_annexb_units;
@@ -1584,36 +1584,44 @@ impl MtPipeline {
 
             let has_reorder_queued = !ctx.reorder_queue.is_empty();
             let in_flight_empty = self.in_flight.is_empty();
-            let Some((pic_writer, pic_reader)) = ctx.pPicBuff.as_deref_mut().and_then(|pool| {
-                pool.acquire(false).or_else(|| {
-                    (in_flight_empty && has_reorder_queued)
-                        .then(|| pool.alloc_detached(false))
-                        .flatten()
-                })
-            }) else {
-                rollback_dispatch(ctx, ckpt, saved_au_counters);
-                if !self.in_flight.is_empty() {
-                    let retire_out = self.retire_oldest(ctx, true);
-                    total_err |= retire_out.error_code;
-                    if let Some(fatal) = retire_out.fatal_reset {
-                        if let Ok((old_raw, old_au)) = self.take_ctx_au_pair(ctx, trailing_opt) {
-                            self.recycle_au_pair(old_raw, old_au);
-                        }
-                        return MtCallOutcome {
-                            error_code: total_err,
-                            fatal_reset: Some(fatal),
-                        };
+            let acquire_res = match ctx.pPicBuff.as_deref_mut() {
+                Some(pool) => match pool.acquire(false) {
+                    Ok(pair) => Ok(pair),
+                    Err(AcquireError::Full) if in_flight_empty && has_reorder_queued => {
+                        pool.alloc_detached(false).ok_or(AcquireError::OutOfMemory)
                     }
-                    continue;
+                    Err(err) => Err(err),
+                },
+                None => Err(AcquireError::Full),
+            };
+            let (pic_writer, pic_reader) = match acquire_res {
+                Ok(pair) => pair,
+                Err(_) => {
+                    rollback_dispatch(ctx, ckpt, saved_au_counters);
+                    if !self.in_flight.is_empty() {
+                        let retire_out = self.retire_oldest(ctx, true);
+                        total_err |= retire_out.error_code;
+                        if let Some(fatal) = retire_out.fatal_reset {
+                            if let Ok((old_raw, old_au)) = self.take_ctx_au_pair(ctx, trailing_opt)
+                            {
+                                self.recycle_au_pair(old_raw, old_au);
+                            }
+                            return MtCallOutcome {
+                                error_code: total_err,
+                                fatal_reset: Some(fatal),
+                            };
+                        }
+                        continue;
+                    }
+                    ctx.iErrorCode |= dsOutOfMemory;
+                    if let Ok((old_raw, old_au)) = self.take_ctx_au_pair(ctx, trailing_opt) {
+                        self.recycle_au_pair(old_raw, old_au);
+                    }
+                    return MtCallOutcome {
+                        error_code: dsOutOfMemory,
+                        fatal_reset: Some(dsOutOfMemory),
+                    };
                 }
-                ctx.iErrorCode |= dsOutOfMemory;
-                if let Ok((old_raw, old_au)) = self.take_ctx_au_pair(ctx, trailing_opt) {
-                    self.recycle_au_pair(old_raw, old_au);
-                }
-                return MtCallOutcome {
-                    error_code: dsOutOfMemory,
-                    fatal_reset: Some(dsOutOfMemory),
-                };
             };
 
             let frame_id = pic_reader.frame_id();
@@ -1734,11 +1742,13 @@ impl MtPipeline {
                         pSh.iPicOrderCnt,
                     );
                     if ref_ret != ERR_NONE {
-                        if ref_ret == ERR_INFO_REF_COUNT_OVERFLOW && !self.in_flight.is_empty() {
-                            need_retry_after_retire = true;
-                            break;
-                        }
-                        if ref_ret == ERR_INFO_REF_COUNT_OVERFLOW {
+                        if ref_ret == ERR_INFO_REF_COUNT_OVERFLOW
+                            || ref_ret == ERR_INFO_OUT_OF_MEMORY
+                        {
+                            if !self.in_flight.is_empty() {
+                                need_retry_after_retire = true;
+                                break;
+                            }
                             pic_writer.abort();
                             drop(entry);
                             self.recycle_slice_jobs(slices);

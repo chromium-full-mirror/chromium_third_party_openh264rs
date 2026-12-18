@@ -2992,6 +2992,40 @@ fn mc_luma_frac<S: RefSamples + Copy>(
     }
 }
 
+simd_entry! {
+    #[target_feature(enable = "sse2")]
+    fn prefetch_rows_sse2<const ROWS: usize>(
+        buf: &[u8],
+        offset: usize,
+        stride: usize,
+        _token: Sse2Token,
+    ) {
+        if ROWS == 0 || offset >= buf.len() {
+            return;
+        }
+        if ROWS > 1
+            && (stride > usize::MAX / (ROWS - 1).max(1)
+                || (ROWS - 1) * stride > buf.len() - 1 - offset)
+        {
+            return;
+        }
+        let base = buf.as_ptr().wrapping_add(offset);
+        for r in 0..ROWS {
+            _mm_prefetch(base.wrapping_add(r * stride).cast(), _MM_HINT_T0);
+        }
+    }
+}
+
+/// Whether [`prefetch_rows`] emits hardware prefetch instructions on this target.
+pub const HAS_PREFETCH: bool = true;
+
+/// Hints the CPU to prefetch `ROWS` cache lines starting at `buf[offset]` with
+/// row step `stride` into L1/L2 cache (`T0`). Silently no-ops if out of bounds.
+#[inline(always)]
+pub fn prefetch_rows<const ROWS: usize>(buf: &[u8], offset: usize, stride: usize) {
+    prefetch_rows_sse2::<ROWS>(buf, offset, stride, sse2_token());
+}
+
 // ============================================================================
 // Unit Tests: Differential Parity Against Scalar Kernels
 // ============================================================================

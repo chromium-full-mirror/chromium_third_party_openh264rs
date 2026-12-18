@@ -519,6 +519,32 @@ impl<'a> YuvPlaneBands<'a> {
         };
         (src_y, src_u, src_v)
     }
+
+    /// Returns `(y_buf, y_off, y_stride)` and `(u_buf, v_buf, c_off, c_stride)` for
+    /// cache prefetching without constructing `PlaneCursor`s. Wrapping arithmetic is
+    /// safe because `prefetch_rows` checks bounds against slice lengths.
+    #[inline(always)]
+    pub(crate) fn prefetch_parts(
+        &self,
+        lx: isize,
+        ly: isize,
+        cx: isize,
+        cy: isize,
+    ) -> ((&'a [u8], usize, usize), (&'a [u8], &'a [u8], usize, usize)) {
+        let y_off = self
+            .y
+            .biased_origin
+            .wrapping_add(ly.wrapping_mul(self.y.stride as isize))
+            .wrapping_add(lx) as usize;
+        let c_off = self
+            .c_biased_origin
+            .wrapping_add(cy.wrapping_mul(self.c_stride as isize))
+            .wrapping_add(cx) as usize;
+        (
+            (self.y.buf, y_off, self.y.stride),
+            (self.u_buf, self.v_buf, c_off, self.c_stride),
+        )
+    }
 }
 
 /// An exclusive, mutable horizontal band of a [`PaddedPlane`] covering logical rows
@@ -571,6 +597,16 @@ impl<'a> PlaneBandMut<'a> {
     #[inline(always)]
     pub(crate) fn buf_mut(&mut self) -> &mut [u8] {
         self.buf
+    }
+
+    /// Returns `(buf, off, stride)` for cache prefetching at logical `(x, y)`.
+    #[inline(always)]
+    pub(crate) fn prefetch_part(&self, x: isize, y: isize) -> (&[u8], usize, usize) {
+        let off = self
+            .biased_origin
+            .wrapping_add(y.wrapping_mul(self.stride as isize))
+            .wrapping_add(x) as usize;
+        (self.buf, off, self.stride)
     }
 
     #[inline(always)]

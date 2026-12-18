@@ -161,18 +161,6 @@ pub fn set_rect_mv(block: &mut [[i16; 2]; 16], origin: usize, val: [i16; 2]) {
 
 pub use crate::common::macros::WelsMedian;
 
-/// Returns the minimum positive reference index (>= 0), or the other value if negative.
-#[inline(always)]
-pub fn WELS_MIN_POSITIVE(a: i8, b: i8) -> i8 {
-    if a < 0 {
-        b
-    } else if b < 0 {
-        a
-    } else {
-        std::cmp::min(a, b)
-    }
-}
-
 // ============================================================================
 // Motion Vector Predictor Implementations
 // ============================================================================
@@ -652,6 +640,210 @@ pub(crate) fn get_colocated_mb_progressive(
     )
 }
 
+#[inline(always)]
+fn mv_is_near_zero(mv: [i16; 2]) -> bool {
+    (mv[0] as i32 + 1) as u32 <= 2 && (mv[1] as i32 + 1) as u32 <= 2
+}
+
+#[inline(always)]
+fn coloc_is_zero(
+    coloc_ref0: &[i8; 16],
+    coloc_mv0: &[[i16; 2]; 16],
+    coloc_l1: Option<(&[i8; 16], &[[i16; 2]; 16])>,
+    idx: usize,
+) -> bool {
+    let r0 = coloc_ref0[idx];
+    if r0 == 0 {
+        mv_is_near_zero(coloc_mv0[idx])
+    } else if r0 < 0
+        && let Some((ref1, mv1)) = coloc_l1
+        && ref1[idx] == 0
+    {
+        mv_is_near_zero(mv1[idx])
+    } else {
+        false
+    }
+}
+
+#[inline(always)]
+fn zero_ref0_mvp(mvp: &mut [[i16; 2]; 2], ridx: &[i8; 2]) {
+    if ridx[LIST_0] == 0 {
+        mvp[LIST_0] = [0, 0];
+    }
+    if ridx[LIST_1] == 0 {
+        mvp[LIST_1] = [0, 0];
+    }
+}
+
+/// Returns the unused list flag (`MB_TYPE_L1`, `MB_TYPE_L0`, or `0`) when one
+/// reference list is absent (callers ensure both indices are not negative).
+#[inline(always)]
+fn direct_unused_dir(ridx: &[i8; 2]) -> u32 {
+    if ridx[LIST_1] < 0 {
+        MB_TYPE_L1
+    } else if ridx[LIST_0] < 0 {
+        MB_TYPE_L0
+    } else {
+        0
+    }
+}
+
+#[inline(always)]
+fn write_direct_16x16(
+    pCurDqLayer: &mut DqLayerState,
+    pDec: &mut PicWriter,
+    iMbXy: usize,
+    mb_type: MbType,
+    mvp: &[[i16; 2]; 2],
+    ridx: &[i8; 2],
+) {
+    *pDec.mb_type_mut(iMbXy) = mb_type;
+    UpdateP16x16DirectCabac(pCurDqLayer);
+    let zero_mvd = [0i16; 2];
+    for listIdx in 0..2 {
+        UpdateP16x16MotionInfo(pCurDqLayer, pDec, listIdx, ridx[listIdx], &mvp[listIdx]);
+        UpdateP16x16MvdCabac(pCurDqLayer, &zero_mvd, listIdx as i32);
+    }
+}
+
+#[inline(never)]
+fn write_direct_8x8_mixed(
+    pCurDqLayer: &mut DqLayerState,
+    pDec: &mut PicWriter,
+    iMbXy: usize,
+    mb_type: MbType,
+    sub_mb_type: SubMbType,
+    mask: u8,
+    mvp: &[[i16; 2]; 2],
+    ridx: &[i8; 2],
+) {
+    *pDec.mb_type_mut(iMbXy) = mb_type;
+    *pCurDqLayer.grid.sub_mb_type.get_mut(iMbXy) = [sub_mb_type; 4];
+    UpdateP16x16DirectCabac(pCurDqLayer);
+    let zero_mvd = [0i16; 2];
+    for listIdx in 0..2 {
+        UpdateP16x16RefIdx(pCurDqLayer, pDec, listIdx as i32, ridx[listIdx]);
+        UpdateP16x16MvdCabac(pCurDqLayer, &zero_mvd, listIdx as i32);
+        if ridx[listIdx] == 0 && mvp[listIdx] != [0, 0] {
+            let mv_dst = pDec.mv_mut(listIdx, iMbXy);
+            let mv = mvp[listIdx];
+            for (bit, origin) in [(0u8, 0usize), (1, 2), (2, 8), (3, 10)] {
+                set_rect_mv(
+                    mv_dst,
+                    origin,
+                    if (mask & (1 << bit)) != 0 { [0, 0] } else { mv },
+                );
+            }
+        } else {
+            *pDec.mv_mut(listIdx, iMbXy) = [mvp[listIdx]; 16];
+        }
+    }
+}
+
+/// Staged per-4x4 / per-8x8 fallback when `direct_8x8_inference_flag == 0` and the
+/// co-located MB is non-16x16 inter (kept out of line to keep `PredMvBDirectSpatial` compact).
+#[inline(never)]
+fn finish_direct_no_inference(
+    pCurDqLayer: &mut DqLayerState,
+    pDec: &mut PicWriter,
+    curMbType: MbType,
+    meta: &MbMetaRef<'_>,
+    iMbXy: usize,
+    bIsLongRef: bool,
+    mvp: [[i16; 2]; 2],
+    ridx: [i8; 2],
+    iMvp: &mut [[i16; 2]; 2],
+    ref_idx: &mut [i8; 2],
+    subMbType: &mut SubMbType,
+) -> i32 {
+    let mut mbType: MbType = 0;
+    let mut sub_mb_type = *subMbType;
+    get_colocated_mb_from_ref(
+        false,
+        pCurDqLayer,
+        curMbType,
+        meta,
+        iMbXy,
+        &mut mbType,
+        &mut sub_mb_type,
+    );
+    let unused_dir = direct_unused_dir(&ridx);
+    mbType &= !unused_dir;
+    sub_mb_type &= !unused_dir;
+    *pDec.mb_type_mut(iMbXy) = mbType;
+
+    let (part_count, part_w) = if IS_SUB_4x4(sub_mb_type) {
+        (4i8, 1i8)
+    } else {
+        (
+            g_ksInterBSubMbTypeInfo[0].iPartCount,
+            g_ksInterBSubMbTypeInfo[0].iPartWidth,
+        )
+    };
+    for i in 0..4 {
+        let iIdx8 = (i << 2) as i16;
+        pCurDqLayer.grid.sub_mb_type.get_mut(iMbXy)[i as usize] = sub_mb_type;
+        UpdateP8x8RefIdxCabac(pCurDqLayer, pDec, iIdx8 as i32, ridx[LIST_0], LIST_0 as i8);
+        UpdateP8x8RefIdxCabac(pCurDqLayer, pDec, iIdx8 as i32, ridx[LIST_1], LIST_1 as i8);
+        UpdateP8x8DirectCabac(pCurDqLayer, iIdx8 as i32);
+        FillSpatialDirect8x8Mv(
+            pCurDqLayer,
+            pDec,
+            iIdx8,
+            part_count,
+            part_w,
+            sub_mb_type,
+            bIsLongRef,
+            &mvp,
+            &ridx,
+            None,
+            None,
+        );
+    }
+
+    *iMvp = mvp;
+    *ref_idx = ridx;
+    *subMbType = sub_mb_type;
+    ERR_NONE
+}
+
+/// `B_8x8` with at least one `B_Direct_8x8` sub-block: stages `iColoc*` for the
+/// caller's `FillSpatialDirect8x8Mv` loop while keeping the macroblock-level L0/L1
+/// union flags (`g_ksInterBMbTypeInfo[22]: MB_TYPE_8x8 | P0L0 | P0L1 | P1L0 | P1L1`)
+/// intact because an explicit `B_L1_8x8` beside an L0-only direct sub-block still uses
+/// list 1, and `get_colocated_mb_from_ref` trusts that word when this picture is later
+/// used as another picture's co-located reference (8.4.1.2.1).
+#[inline(never)]
+fn finish_direct_b8x8(
+    pCtx: &mut SliceCtx<'_>,
+    pCurDqLayer: &mut DqLayerState,
+    pDec: &mut PicWriter,
+    curMbType: MbType,
+    iMbXy: usize,
+    mvp: [[i16; 2]; 2],
+    ridx: [i8; 2],
+    iMvp: &mut [[i16; 2]; 2],
+    ref_idx: &mut [i8; 2],
+    subMbType: &mut SubMbType,
+) -> i32 {
+    debug_assert!(IS_Inter_8x8(curMbType));
+    let mut mbType: MbType = 0;
+    let mut sub_mb_type = *subMbType;
+    let ret =
+        get_colocated_mb_progressive(pCtx, pCurDqLayer, curMbType, &mut mbType, &mut sub_mb_type);
+    if ret != ERR_NONE {
+        *subMbType = sub_mb_type;
+        return ret;
+    }
+    sub_mb_type &= !direct_unused_dir(&ridx);
+    *pDec.mb_type_mut(iMbXy) = mbType;
+
+    *iMvp = mvp;
+    *ref_idx = ridx;
+    *subMbType = sub_mb_type;
+    ERR_NONE
+}
+
 /// Derives motion predictors and reference indices for B-slice spatial direct mode.
 pub fn PredMvBDirectSpatial(
     pCtx: &mut SliceCtx<'_>,
@@ -664,21 +856,6 @@ pub fn PredMvBDirectSpatial(
     let iMbXy = pCurDqLayer.iMbXyIndex as usize;
     let curMbType = pDec.mb_type(iMbXy);
     let bSkipOrDirect = IS_SKIP(curMbType) || IS_DIRECT(curMbType);
-
-    let mut mbType: MbType = 0;
-    let mut sub_mb_type = *subMbType;
-    let bIsLongRef = pCurDqLayer.coloc_is_long_ref;
-    let ret = get_colocated_mb_progressive(
-        pCtx,
-        pCurDqLayer,
-        curMbType,
-        &mut mbType,
-        &mut sub_mb_type,
-    );
-    if ret != ERR_NONE {
-        *subMbType = sub_mb_type;
-        return ret;
-    }
 
     let (mut mvp, mut ridx) = {
         let slice_idc = pCurDqLayer.grid.slice_idc.as_slice();
@@ -702,7 +879,18 @@ pub fn PredMvBDirectSpatial(
 
         let left_inter = bLeftAvail && IS_INTER(mb_types[iLeftXy]);
         let top_inter = bTopAvail && IS_INTER(mb_types[iTopXy]);
-        let rt_inter = bRightTopAvail && IS_INTER(mb_types[iRightTopXy]);
+        // `bRightTopAvail` is list-independent and `pDec.ref_index` never stores
+        // `REF_NOT_AVAIL` (-2), so resolve the top-left diagonal fallback once.
+        let (diag_xy, diag_sub, diag_inter) = if bRightTopAvail {
+            (iRightTopXy, 12usize, IS_INTER(mb_types[iRightTopXy]))
+        } else {
+            let bLeftTopAvail = iCurY != 0 && iCurX != 0 && slice_idc[iLeftTopXy] == iCurSliceIdc;
+            (
+                iLeftTopXy,
+                15usize,
+                bLeftTopAvail && IS_INTER(mb_types[iLeftTopXy]),
+            )
+        };
 
         let mut mvp = [[0i16; 2]; 2];
         let mut ridx = [0i8; 2];
@@ -714,60 +902,24 @@ pub fn PredMvBDirectSpatial(
             let (iMvA, iLeftRef) = if left_inter {
                 (mv_slice[iLeftXy][3], ref_slice[iLeftXy][3])
             } else {
-                (
-                    [0, 0],
-                    if !bLeftAvail {
-                        REF_NOT_AVAIL
-                    } else {
-                        REF_NOT_IN_LIST
-                    },
-                )
+                ([0, 0], REF_NOT_IN_LIST)
             };
 
             let (iMvB, iTopRef) = if top_inter {
                 (mv_slice[iTopXy][12], ref_slice[iTopXy][12])
             } else {
-                (
-                    [0, 0],
-                    if !bTopAvail {
-                        REF_NOT_AVAIL
-                    } else {
-                        REF_NOT_IN_LIST
-                    },
-                )
+                ([0, 0], REF_NOT_IN_LIST)
             };
 
-            let (mut iMvC, mut iDiagonalRef) = if rt_inter {
-                (mv_slice[iRightTopXy][12], ref_slice[iRightTopXy][12])
+            let (iMvC, iDiagonalRef) = if diag_inter {
+                (mv_slice[diag_xy][diag_sub], ref_slice[diag_xy][diag_sub])
             } else {
-                (
-                    [0, 0],
-                    if !bRightTopAvail {
-                        REF_NOT_AVAIL
-                    } else {
-                        REF_NOT_IN_LIST
-                    },
-                )
+                ([0, 0], REF_NOT_IN_LIST)
             };
 
-            if REF_NOT_AVAIL == iDiagonalRef {
-                let bLeftTopAvail =
-                    iCurY != 0 && iCurX != 0 && slice_idc[iLeftTopXy] == iCurSliceIdc;
-                if bLeftTopAvail && IS_INTER(mb_types[iLeftTopXy]) {
-                    iMvC = mv_slice[iLeftTopXy][15];
-                    iDiagonalRef = ref_slice[iLeftTopXy][15];
-                } else {
-                    iMvC = [0, 0];
-                    iDiagonalRef = if !bLeftTopAvail {
-                        REF_NOT_AVAIL
-                    } else {
-                        REF_NOT_IN_LIST
-                    };
-                }
-            }
-
-            let ref_temp = WELS_MIN_POSITIVE(iTopRef, iDiagonalRef);
-            let r = WELS_MIN_POSITIVE(iLeftRef, ref_temp);
+            // Unsigned min selects the smallest non-negative ref index; if all three are
+            // negative the result remains negative (only `r >= 0` is inspected below).
+            let r = (iLeftRef as u8).min(iTopRef as u8).min(iDiagonalRef as u8) as i8;
 
             if r >= 0 {
                 ridx[listIdx] = r;
@@ -795,119 +947,104 @@ pub fn PredMvBDirectSpatial(
         (mvp, ridx)
     };
 
-    // The macroblock-level flags are cleared only under bSkipOrDirect. For B_Skip and
-    // B_Direct_16x16 every sub-block is direct, so the macroblock word is the direct result.
-    // This function also runs for a B_8x8 with at least one B_Direct_8x8 sub-block, where it
-    // derives those sub-blocks only and the macroblock word (g_ksInterBMbTypeInfo[22]:
-    // MB_TYPE_8x8 | P0L0 | P0L1 | P1L0 | P1L1) is the union over all four - an explicit
-    // B_L1_8x8 beside an L0-only direct sub-block still uses list 1 - and GetColocatedMb()
-    // trusts that word when this picture is later some other picture's co-located picture
-    // (8.4.1.2.1), where the colZero test of 8.4.1.2.2 and the fallback of 8.4.1.2.3 read it.
-    // The per-4x4 reference indices still decide per block: the parsers write REF_NOT_IN_LIST
-    // into the unused list of every explicit sub-block. IS_Inter_8x8(mbType) cannot serve as
-    // the discriminator, because GetColocatedMb() ORs the direct shape into mbType, so a
-    // B_Direct_16x16 over an 8x8-partitioned co-located macroblock carries MB_TYPE_8x8 here
-    // too. The subMbType clears are unconditional: that word is what the direct sub-blocks
-    // themselves get.
     if ridx[LIST_0] <= REF_NOT_IN_LIST && ridx[LIST_1] <= REF_NOT_IN_LIST {
         ridx[LIST_0] = 0;
         ridx[LIST_1] = 0;
-    } else if ridx[LIST_1] < 0 {
-        if bSkipOrDirect {
-            mbType &= !MB_TYPE_L1;
-        }
-        sub_mb_type &= !MB_TYPE_L1;
-    } else if ridx[LIST_0] < 0 {
-        if bSkipOrDirect {
-            mbType &= !MB_TYPE_L0;
-        }
-        sub_mb_type &= !MB_TYPE_L0;
     }
-    *pDec.mb_type_mut(iMbXy) = mbType;
 
-    let pMvd = [0i16; 2];
+    if !bSkipOrDirect {
+        return finish_direct_b8x8(
+            pCtx,
+            pCurDqLayer,
+            pDec,
+            curMbType,
+            iMbXy,
+            mvp,
+            ridx,
+            iMvp,
+            ref_idx,
+            subMbType,
+        );
+    }
 
-    if IS_INTER_16x16(mbType) {
-        if mvp[LIST_0] != [0, 0] || mvp[LIST_1] != [0, 0] {
-            if 0 == pCurDqLayer.iColocIntra[0]
-                && !bIsLongRef
-                && ((pCurDqLayer.iColocRefIndex[LIST_0][0] == 0
-                    && (pCurDqLayer.iColocMv[LIST_0][0][0] as i32 + 1) as u32 <= 2
-                    && (pCurDqLayer.iColocMv[LIST_0][0][1] as i32 + 1) as u32 <= 2)
-                    || (pCurDqLayer.iColocRefIndex[LIST_0][0] < 0
-                        && pCurDqLayer.iColocRefIndex[LIST_1][0] == 0
-                        && (pCurDqLayer.iColocMv[LIST_1][0][0] as i32 + 1) as u32 <= 2
-                        && (pCurDqLayer.iColocMv[LIST_1][0][1] as i32 + 1) as u32 <= 2))
-            {
-                if 0 >= ridx[0] {
-                    mvp[LIST_0] = [0, 0];
+    debug_assert!(!IS_Inter_8x8(curMbType));
+    let dir_mask = (MB_TYPE_L0 | MB_TYPE_L1) & !direct_unused_dir(&ridx);
+    let sub_8x8 = SUB_MB_TYPE_8x8 | MB_TYPE_DIRECT | ((MB_TYPE_P0L0 | MB_TYPE_P0L1) & dir_mask);
+    let needed_rows = (pCurDqLayer.iMbY as usize).saturating_add(1);
+    let bIsLongRef = pCurDqLayer.coloc_is_long_ref;
+    let col_zero_can_change = !bIsLongRef
+        && ((ridx[LIST_0] == 0 && mvp[LIST_0] != [0, 0])
+            || (ridx[LIST_1] == 0 && mvp[LIST_1] != [0, 0]));
+
+    let Ok(meta) = pCtx.coloc_cache.ensure_meta(needed_rows, iMbXy) else {
+        return GENERATE_ERROR_NO(ERR_LEVEL_SLICE_DATA, ERR_INFO_REFERENCE_PIC_LOST);
+    };
+
+    if col_zero_can_change {
+        let coloc_mbType = meta.mb_type[iMbXy];
+        if !IS_INTRA(coloc_mbType) {
+            let coloc_ref0 = &meta.ref_index[LIST_0][iMbXy];
+            let coloc_mv0 = &meta.mv[LIST_0][iMbXy];
+            let coloc_l1 = IS_TYPE_L1(coloc_mbType)
+                .then(|| (&meta.ref_index[LIST_1][iMbXy], &meta.mv[LIST_1][iMbXy]));
+
+            if IS_INTER_16x16(coloc_mbType) || coloc_mbType == MB_TYPE_SKIP {
+                if coloc_is_zero(coloc_ref0, coloc_mv0, coloc_l1, 0) {
+                    zero_ref0_mvp(&mut mvp, &ridx);
                 }
-                if 0 >= ridx[1] {
-                    mvp[LIST_1] = [0, 0];
+            } else if pCtx.sps.bDirect8x8InferenceFlag {
+                let mask = (coloc_is_zero(coloc_ref0, coloc_mv0, coloc_l1, 0) as u8)
+                    | ((coloc_is_zero(coloc_ref0, coloc_mv0, coloc_l1, 3) as u8) << 1)
+                    | ((coloc_is_zero(coloc_ref0, coloc_mv0, coloc_l1, 12) as u8) << 2)
+                    | ((coloc_is_zero(coloc_ref0, coloc_mv0, coloc_l1, 15) as u8) << 3);
+                if mask == 0b1111 {
+                    zero_ref0_mvp(&mut mvp, &ridx);
+                } else if mask != 0 {
+                    write_direct_8x8_mixed(
+                        pCurDqLayer,
+                        pDec,
+                        iMbXy,
+                        curMbType | MB_TYPE_8x8 | dir_mask,
+                        sub_8x8,
+                        mask,
+                        &mvp,
+                        &ridx,
+                    );
+                    *iMvp = mvp;
+                    *ref_idx = ridx;
+                    *subMbType = sub_8x8;
+                    return ERR_NONE;
                 }
+            } else {
+                return finish_direct_no_inference(
+                    pCurDqLayer,
+                    pDec,
+                    curMbType,
+                    &meta,
+                    iMbXy,
+                    bIsLongRef,
+                    mvp,
+                    ridx,
+                    iMvp,
+                    ref_idx,
+                    subMbType,
+                );
             }
-        }
-        UpdateP16x16DirectCabac(pCurDqLayer);
-        for listIdx in 0..2 {
-            UpdateP16x16MotionInfo(
-                pCurDqLayer,
-                &mut *pDec,
-                listIdx,
-                ridx[listIdx],
-                &mvp[listIdx],
-            );
-            UpdateP16x16MvdCabac(pCurDqLayer, &pMvd, listIdx as i32);
-        }
-    } else if bSkipOrDirect {
-        let mut pSubPartCount = [0i8; 4];
-        let mut pPartW = [0i8; 4];
-        for i in 0..4 {
-            let iIdx8 = (i << 2) as i16;
-            pCurDqLayer.grid.sub_mb_type.get_mut(iMbXy)[i as usize] = sub_mb_type;
-            UpdateP8x8RefIdxCabac(
-                pCurDqLayer,
-                &mut *pDec,
-                iIdx8 as i32,
-                ridx[LIST_0],
-                LIST_0 as i8,
-            );
-            UpdateP8x8RefIdxCabac(
-                pCurDqLayer,
-                &mut *pDec,
-                iIdx8 as i32,
-                ridx[LIST_1],
-                LIST_1 as i8,
-            );
-            UpdateP8x8DirectCabac(pCurDqLayer, iIdx8 as i32);
-
-            pSubPartCount[i as usize] = g_ksInterBSubMbTypeInfo[0].iPartCount;
-            pPartW[i as usize] = g_ksInterBSubMbTypeInfo[0].iPartWidth;
-
-            if IS_SUB_4x4(sub_mb_type) {
-                pSubPartCount[i as usize] = 4;
-                pPartW[i as usize] = 1;
-            }
-            FillSpatialDirect8x8Mv(
-                pCurDqLayer,
-                &mut *pDec,
-                iIdx8,
-                pSubPartCount[i as usize],
-                pPartW[i as usize],
-                sub_mb_type,
-                bIsLongRef,
-                &mvp,
-                &ridx,
-                None,
-                None,
-            );
         }
     }
 
+    write_direct_16x16(
+        pCurDqLayer,
+        pDec,
+        iMbXy,
+        curMbType | MB_TYPE_16x16 | dir_mask,
+        &mvp,
+        &ridx,
+    );
     *iMvp = mvp;
     *ref_idx = ridx;
-    *subMbType = sub_mb_type;
-
-    ret
+    *subMbType = sub_8x8;
+    ERR_NONE
 }
 
 /// Derives motion predictors for B-slice temporal direct mode using POC distance scaling.
@@ -924,13 +1061,7 @@ pub fn PredBDirectTemporal(
     let bSkipOrDirect = IS_SKIP(curMbType) || IS_DIRECT(curMbType);
 
     let mut mbType: MbType = 0;
-    let ret = get_colocated_mb_progressive(
-        pCtx,
-        pCurDqLayer,
-        curMbType,
-        &mut mbType,
-        subMbType,
-    );
+    let ret = get_colocated_mb_progressive(pCtx, pCurDqLayer, curMbType, &mut mbType, subMbType);
     if ret != ERR_NONE {
         return ret;
     }

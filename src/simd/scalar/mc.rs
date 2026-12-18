@@ -141,3 +141,10 @@ pub fn mc_luma<S: RefSamples + Copy>(
 ) {
     mc_luma_c(src, dst, mv_x, mv_y, width, height)
 }
+
+/// Whether [`prefetch_rows`] emits hardware prefetch instructions on this target.
+pub const HAS_PREFETCH: bool = false;
+
+/// Cache-line prefetch hint (no-op in scalar builds).
+#[inline(always)]
+pub fn prefetch_rows<const ROWS: usize>(_buf: &[u8], _offset: usize, _stride: usize) {}

@@ -64,6 +64,7 @@ pub use crate::decoder::decoder_context::SWelsDecoderContext;
 use crate::decoder::decoder_context::{
     SNalUnitHeaderExt, SpsRef, active_sps, cur_au, ec_active_idc, pic_pool_mut, sps_of,
 };
+use crate::decoder::pic_queue::AcquireError;
 pub use crate::decoder::pic_queue::DpbEntry;
 pub use crate::decoder::slice::SRefPicMarking;
 pub use crate::decoder::slice::SSliceHeader;
@@ -369,20 +370,31 @@ pub fn WelsCheckAndRecoverForFutureDecoding(pCtx: &mut SWelsDecoderContext) -> i
         if ec_mode != ERROR_CON_DISABLE {
             let sps_id = active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps).map(|s| s.iSpsId);
             let has_reorder_queued = !pCtx.reorder_queue.is_empty();
-            let Some((mut writer, reader)) = pic_pool_mut(pCtx).and_then(|pool| {
-                pool.acquire(true).or_else(|| {
-                    has_reorder_queued
-                        .then(|| pool.alloc_detached(true))
-                        .flatten()
-                })
-            }) else {
-                WelsLog(
-                    pCtx.sLogCtx,
-                    WELS_LOG_ERROR,
-                    "WelsInitRefList()::PrefetchPic for EC errors.",
-                );
-                pCtx.iErrorCode |= dsOutOfMemory;
-                return ERR_INFO_REF_COUNT_OVERFLOW;
+            let acquire_res = match pic_pool_mut(pCtx) {
+                Some(pool) => match pool.acquire(true) {
+                    Ok(pair) => Ok(pair),
+                    Err(AcquireError::Full) if has_reorder_queued => {
+                        pool.alloc_detached(true).ok_or(AcquireError::OutOfMemory)
+                    }
+                    Err(err) => Err(err),
+                },
+                None => Err(AcquireError::Full),
+            };
+            let (mut writer, reader) = match acquire_res {
+                Ok(pair) => pair,
+                Err(AcquireError::OutOfMemory) => {
+                    pCtx.iErrorCode |= dsOutOfMemory;
+                    return ERR_INFO_OUT_OF_MEMORY;
+                }
+                Err(AcquireError::Full) => {
+                    WelsLog(
+                        pCtx.sLogCtx,
+                        WELS_LOG_ERROR,
+                        "WelsInitRefList()::PrefetchPic for EC errors.",
+                    );
+                    pCtx.iErrorCode |= dsOutOfMemory;
+                    return ERR_INFO_REF_COUNT_OVERFLOW;
+                }
             };
 
             pCtx.iErrorCode |= dsDataErrorConcealed;
@@ -692,13 +704,13 @@ pub fn WelsFillFrameNumGaps(
             0
         };
         let has_reorder_queued = !pCtx.reorder_queue.is_empty();
-        let Some((mut writer, reader)) = pic_pool_mut(pCtx).and_then(|pool| {
-            pool.acquire(true).or_else(|| {
-                has_reorder_queued
-                    .then(|| pool.alloc_detached(true))
-                    .flatten()
+        let Some((mut writer, reader)) =
+            pic_pool_mut(pCtx).and_then(|pool| match pool.acquire(true) {
+                Ok(pair) => Some(pair),
+                Err(AcquireError::Full) if has_reorder_queued => pool.alloc_detached(true),
+                Err(_) => None,
             })
-        }) else {
+        else {
             break;
         };
 

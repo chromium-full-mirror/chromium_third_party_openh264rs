@@ -5698,6 +5698,68 @@ pub(crate) fn decode_slice_worker<'a>(
         ref_lut1: &'a [u8; 256],
     }
 
+    // Kept out-of-line so prefetch logic is not duplicated across the prime and
+    // steady-state loops of `reconstruct_pending_batch` (keeps L1I footprint down).
+    #[inline(never)]
+    fn prefetch_mb(
+        batch_refs: &BatchRefPlanes<'_>,
+        dst_planes: &[PlaneBandMut<'_>; 3],
+        meta: &MbMetaRef<'_>,
+        pf: &PendingRecon,
+        is_b: bool,
+    ) {
+        // 64-byte cache-line stagger (matching FFmpeg's prefetch_motion):
+        // 4 MBs wide in luma (4 * 16 B) -> 4 rows per MB via (mb_x & 3) * 4;
+        // 8 MBs wide in chroma (8 * 8 B) -> 1 row per MB via (mb_x & 7).
+        let lx_base = (pf.mb_x << 4).wrapping_add(8);
+        let ly_base = (pf.mb_y << 4).wrapping_add((pf.mb_x & 3) << 2);
+        let cx_base = (pf.mb_x << 3).wrapping_add(4);
+        let cy_base = (pf.mb_y << 3).wrapping_add(pf.mb_x & 7);
+
+        let pf_xy = pf.mb_xy as usize;
+        if let Some(&pf_type) = meta.mb_type.get(pf_xy)
+            && IS_INTER(pf_type)
+        {
+            let mask = if is_b {
+                (IS_DIR(pf_type, 0, LIST_0) as u32) | ((IS_DIR(pf_type, 0, LIST_1) as u32) << 1)
+            } else {
+                1
+            };
+            for list in 0..LIST_A {
+                if (mask & (1 << list)) == 0 {
+                    continue;
+                }
+                if let (Some(rs), Some(mvs)) =
+                    (meta.ref_index[list].get(pf_xy), meta.mv[list].get(pf_xy))
+                    && let Some(BatchRef::Ready(bands)) =
+                        batch_refs.refs[list].get(rs[0] as u8 as usize)
+                {
+                    let mv = mvs[0];
+                    let ((y_buf, y_off, y_stride), (u_buf, v_buf, c_off, c_stride)) = bands
+                        .prefetch_parts(
+                            lx_base.wrapping_add((mv[0] >> 2) as i32) as isize,
+                            ly_base.wrapping_add((mv[1] >> 2) as i32) as isize,
+                            cx_base.wrapping_add((mv[0] >> 3) as i32) as isize,
+                            cy_base.wrapping_add((mv[1] >> 3) as i32) as isize,
+                        );
+                    kernels::mc::prefetch_rows::<4>(y_buf, y_off, y_stride);
+                    kernels::mc::prefetch_rows::<1>(u_buf, c_off, c_stride);
+                    kernels::mc::prefetch_rows::<1>(v_buf, c_off, c_stride);
+                }
+            }
+        }
+
+        let (y_buf, y_off, y_stride) =
+            dst_planes[0].prefetch_part(lx_base as isize, ly_base as isize);
+        let (u_buf, u_off, u_stride) =
+            dst_planes[1].prefetch_part(cx_base as isize, cy_base as isize);
+        let (v_buf, v_off, v_stride) =
+            dst_planes[2].prefetch_part(cx_base as isize, cy_base as isize);
+        kernels::mc::prefetch_rows::<4>(y_buf, y_off, y_stride);
+        kernels::mc::prefetch_rows::<1>(u_buf, u_off, u_stride);
+        kernels::mc::prefetch_rows::<1>(v_buf, v_off, v_stride);
+    }
+
     #[inline(never)]
     fn reconstruct_pending_batch(
         cfg: &BatchReconCfg<'_>,
@@ -5710,15 +5772,29 @@ pub(crate) fn decode_slice_worker<'a>(
         written_end: &mut usize,
         recon_end_mb: &mut usize,
     ) {
+        const PREFETCH_AHEAD: usize = 4;
         let (saved_xy, saved_x, saved_y) = (dq.iMbXyIndex, dq.iMbX, dq.iMbY);
         let has_planes = pDec.pic().has_planes();
         let (mut dst_planes, meta) = pDec.tail_planes_and_all_mb_meta();
+        let do_prefetch = kernels::mc::HAS_PREFETCH
+            && has_planes
+            && (cfg.is_p || cfg.is_b)
+            && cfg.recon_flags.ref_pics_ok
+            && !meta.mb_type.is_empty();
+        if do_prefetch {
+            for pf in batch.iter().take(PREFETCH_AHEAD) {
+                prefetch_mb(batch_refs, &dst_planes, &meta, pf, cfg.is_b);
+            }
+        }
         let mut done_len = 0usize;
         let start_xy = batch[0].mb_xy as usize;
         let mut contiguous = true;
         for (idx, &item) in batch.iter().enumerate() {
             if dq.sLayerInfo.sSliceInLayer.iReconFailMbCount >= 0 {
                 break;
+            }
+            if do_prefetch && let Some(pf) = batch.get(idx + PREFETCH_AHEAD) {
+                prefetch_mb(batch_refs, &dst_planes, &meta, pf, cfg.is_b);
             }
             dq.iMbXyIndex = item.mb_xy;
             dq.iMbX = item.mb_x;
