@@ -1025,3 +1025,184 @@ fn nonzero_count_duplicates_agree() {
         assert_eq!(a, c, "encoder copy disagrees with the safe kernel");
     }
 }
+
+/// `kernels::intra_pred::intra_4x4_sad9` and `i4x4_sad9_scalar` must agree with the nine
+/// individual C predictors + `sample_sad::<4, 4, _>` across strides and exact-reach
+/// buffers (only `rec` `(-1..8, -1)` and `(-1, 0..4)` and `enc` `(0..4, 0..4)`), and the
+/// seven non-top-right modes must be unaffected by `rec(4..8, -1)` or `rec(0.., 0..)`.
+#[test]
+fn intra_4x4_sad9_matches_individual_predictors_and_stays_in_reach() {
+    crate::simd::detect_cpu_features();
+    use crate::common::intra_pred_common::i4x4_sad9_scalar;
+    use crate::encoder::get_intra_predictor::{
+        WelsI4x4LumaPredDDL_c, WelsI4x4LumaPredDDR_c, WelsI4x4LumaPredDc_c, WelsI4x4LumaPredH_c,
+        WelsI4x4LumaPredHD_c, WelsI4x4LumaPredHU_c, WelsI4x4LumaPredV_c, WelsI4x4LumaPredVL_c,
+        WelsI4x4LumaPredVR_c,
+    };
+
+    let preds: [fn(&mut [u8; 16], &PlaneCursor<'_>); 9] = [
+        WelsI4x4LumaPredV_c,
+        WelsI4x4LumaPredH_c,
+        WelsI4x4LumaPredDc_c,
+        WelsI4x4LumaPredDDL_c,
+        WelsI4x4LumaPredDDR_c,
+        WelsI4x4LumaPredVR_c,
+        WelsI4x4LumaPredHD_c,
+        WelsI4x4LumaPredVL_c,
+        WelsI4x4LumaPredHU_c,
+    ];
+    let mut rng = Prng::new(0x1404_5AD9);
+
+    for &sr in &strides(9) {
+        for &se in &strides(4) {
+            for iter in 0..16 {
+                // Anchor `rec` at (1, 1) so (-1, -1) is index 0, (-1..8, -1) is 0..9,
+                // and (-1, 3) is 4 * sr — no extra bytes past (-1, 3).
+                let mut rec_exact = rng.bytes(4 * sr + 1);
+                let enc_exact = rng.bytes(3 * se + 4);
+                let rec = PlaneCursor::new(&rec_exact, sr + 1, sr);
+                let enc = PlaneCursor::new(&enc_exact, 0, se);
+
+                let mut want = [0i32; 9];
+                let mut want_preds = [[0u8; 16]; 9];
+                for (m, pred_fn) in preds.iter().enumerate() {
+                    pred_fn(&mut want_preds[m], &rec);
+                    want[m] =
+                        sad::sample_sad::<4, 4, _>(&PlaneCursor::new(&want_preds[m], 0, 4), &enc);
+                }
+                let mut scalar_preds = [[0u8; 16]; 9];
+                let mut kernel_preds = [[0u8; 16]; 9];
+                let got_scalar = i4x4_sad9_scalar(&mut scalar_preds, &rec, &enc);
+                let got_kernel =
+                    super::kernels::intra_pred::intra_4x4_sad9(&mut kernel_preds, &rec, &enc);
+                assert_eq!(got_scalar, want, "scalar sr={sr} se={se} iter={iter}");
+                assert_eq!(scalar_preds, want_preds, "scalar preds sr={sr} se={se}");
+                assert_eq!(got_kernel, want, "kernel sr={sr} se={se} iter={iter}");
+                assert_eq!(kernel_preds, want_preds, "kernel preds sr={sr} se={se}");
+
+                // Scramble top-right (4..8, -1) and unread interior bytes on rows 0..3.
+                for b in &mut rec_exact[5..9] {
+                    *b ^= 0xA5;
+                }
+                for y in 1..4 {
+                    for x in 1..sr {
+                        rec_exact[y * sr + x] ^= 0x5A;
+                    }
+                }
+                let rec2 = PlaneCursor::new(&rec_exact, sr + 1, sr);
+                let mut masked_preds = [[0u8; 16]; 9];
+                let got_masked =
+                    super::kernels::intra_pred::intra_4x4_sad9(&mut masked_preds, &rec2, &enc);
+                for m in [0usize, 1, 2, 4, 5, 6, 8] {
+                    assert_eq!(
+                        got_masked[m], want[m],
+                        "mode {m} read top-right or interior at sr={sr} se={se} iter={iter}"
+                    );
+                    assert_eq!(
+                        masked_preds[m], want_preds[m],
+                        "mode {m} pred read top-right or interior at sr={sr} se={se} iter={iter}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// `kernels::intra_pred::intra_4x4_satd9` and `i4x4_satd9_scalar` must agree with the
+/// nine individual C predictors + `encoder::sample::satd_4x4` across strides and
+/// exact-reach buffers, keep modes `[0, 1, 2, 4, 5, 6, 8]` independent of top-right
+/// `(4..8, -1)` (for 7-mode blocks), and keep modes `[0, 1, 2, 3, 7, 8]` independent of
+/// top-left `(-1, -1)` (for 6-mode `kiOffset == 11` blocks).
+#[test]
+fn intra_4x4_satd9_matches_individual_predictors_and_stays_in_reach() {
+    crate::simd::detect_cpu_features();
+    use crate::common::intra_pred_common::i4x4_satd9_scalar;
+    use crate::encoder::get_intra_predictor::{
+        WelsI4x4LumaPredDDL_c, WelsI4x4LumaPredDDR_c, WelsI4x4LumaPredDc_c, WelsI4x4LumaPredH_c,
+        WelsI4x4LumaPredHD_c, WelsI4x4LumaPredHU_c, WelsI4x4LumaPredV_c, WelsI4x4LumaPredVL_c,
+        WelsI4x4LumaPredVR_c,
+    };
+
+    let preds: [fn(&mut [u8; 16], &PlaneCursor<'_>); 9] = [
+        WelsI4x4LumaPredV_c,
+        WelsI4x4LumaPredH_c,
+        WelsI4x4LumaPredDc_c,
+        WelsI4x4LumaPredDDL_c,
+        WelsI4x4LumaPredDDR_c,
+        WelsI4x4LumaPredVR_c,
+        WelsI4x4LumaPredHD_c,
+        WelsI4x4LumaPredVL_c,
+        WelsI4x4LumaPredHU_c,
+    ];
+    let mut rng = Prng::new(0x1404_5A7D);
+
+    for &sr in &strides(9) {
+        for &se in &strides(4) {
+            for iter in 0..16 {
+                let rec_exact = rng.bytes(4 * sr + 1);
+                let enc_exact = rng.bytes(3 * se + 4);
+                let rec = PlaneCursor::new(&rec_exact, sr + 1, sr);
+                let enc = PlaneCursor::new(&enc_exact, 0, se);
+
+                let mut want = [0i32; 9];
+                let mut want_preds = [[0u8; 16]; 9];
+                for (m, pred_fn) in preds.iter().enumerate() {
+                    pred_fn(&mut want_preds[m], &rec);
+                    want[m] = crate::encoder::sample::satd_4x4(
+                        &PlaneCursor::new(&want_preds[m], 0, 4),
+                        &enc,
+                    );
+                }
+                let mut scalar_preds = [[0u8; 16]; 9];
+                let mut kernel_preds = [[0u8; 16]; 9];
+                let got_scalar = i4x4_satd9_scalar(&mut scalar_preds, &rec, &enc);
+                let got_kernel =
+                    super::kernels::intra_pred::intra_4x4_satd9(&mut kernel_preds, &rec, &enc);
+                assert_eq!(got_scalar, want, "scalar sr={sr} se={se} iter={iter}");
+                assert_eq!(scalar_preds, want_preds, "scalar preds sr={sr} se={se}");
+                assert_eq!(got_kernel, want, "kernel sr={sr} se={se} iter={iter}");
+                assert_eq!(kernel_preds, want_preds, "kernel preds sr={sr} se={se}");
+
+                // Scramble top-right (4..8, -1) and unread interior bytes on rows 0..3.
+                let mut rec_no_tr = rec_exact.clone();
+                for b in &mut rec_no_tr[5..9] {
+                    *b ^= 0xA5;
+                }
+                for y in 1..4 {
+                    for x in 1..sr {
+                        rec_no_tr[y * sr + x] ^= 0x5A;
+                    }
+                }
+                let mut masked_preds = [[0u8; 16]; 9];
+                let got_no_tr = super::kernels::intra_pred::intra_4x4_satd9(
+                    &mut masked_preds,
+                    &PlaneCursor::new(&rec_no_tr, sr + 1, sr),
+                    &enc,
+                );
+                for m in [0usize, 1, 2, 4, 5, 6, 8] {
+                    assert_eq!(
+                        got_no_tr[m], want[m],
+                        "mode {m} read top-right or interior at sr={sr} se={se} iter={iter}"
+                    );
+                    assert_eq!(masked_preds[m], want_preds[m]);
+                }
+
+                // Scramble top-left (-1, -1) only.
+                let mut rec_no_tl = rec_exact;
+                rec_no_tl[0] ^= 0xC3;
+                let got_no_tl = super::kernels::intra_pred::intra_4x4_satd9(
+                    &mut masked_preds,
+                    &PlaneCursor::new(&rec_no_tl, sr + 1, sr),
+                    &enc,
+                );
+                for m in [0usize, 1, 2, 3, 7, 8] {
+                    assert_eq!(
+                        got_no_tl[m], want[m],
+                        "mode {m} read top-left at sr={sr} se={se} iter={iter}"
+                    );
+                    assert_eq!(masked_preds[m], want_preds[m]);
+                }
+            }
+        }
+    }
+}

@@ -27,11 +27,11 @@
 
 use core::arch::aarch64::*;
 
-use super::lanes::{ld8, ld8_i16, ld16, low4, st16, to8, to16};
+use super::lanes::{ld8, ld8_i16, ld16, low4, pair4_arr, st16, to8, to16};
 use super::neon_token;
 use crate::common::intra_pred_common::{
     Packed, PredOut, chroma_dc_quads_from_sums, fill_chroma_dc_rows, fill_rows, hdm4_u8x4_scaled4,
-    pred_h, pred_h_in_place, pred_v, pred_v_in_place, put4,
+    pred_h, pred_h_in_place, pred_v, pred_v_in_place, put4, read_col1,
 };
 use crate::safe::plane::{BlockRows, PlaneCursor, PlaneCursorMut, RefSamples};
 use crate::simd::{simd_entry, tokens::NeonToken};
@@ -923,16 +923,49 @@ fn write_chroma_pred_neon(
     }
 }
 
+/// Shuffle tables for [`intra_4x4_sad9_neon`] and [`intra_4x4_satd9_neon`].
+///
+/// `edge = [l3, l3, l2, l1, l0, lt, t0, t1, t2, t3, t4, t5, t6, t7, t7, t7]`.
+/// `two[i] = (edge[i] + edge[i + 1] + 1) >> 1` and
+/// `three[i] = (edge[i] + 2 * edge[i + 1] + edge[i + 2] + 2) >> 2`.
+/// `tbl1` selects `H` from `edge` and `DDL`/`DDR` from `three`; `tbl2` over
+/// `(two, three)` selects `VR`, `HD`, `VL`, and `HU` directly.
+static I4_PRED9_NEON_H_IDX: [u8; 16] = [4, 4, 4, 4, 3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1];
+static I4_PRED9_NEON_DDL_IDX: [u8; 16] = [6, 7, 8, 9, 7, 8, 9, 10, 8, 9, 10, 11, 9, 10, 11, 12];
+static I4_PRED9_NEON_DDR_IDX: [u8; 16] = [4, 5, 6, 7, 3, 4, 5, 6, 2, 3, 4, 5, 1, 2, 3, 4];
+static I4_PRED9_NEON_VR_IDX: [u8; 16] = [5, 6, 7, 8, 20, 21, 22, 23, 19, 5, 6, 7, 18, 20, 21, 22];
+static I4_PRED9_NEON_HD_IDX: [u8; 16] = [4, 20, 21, 22, 3, 19, 4, 20, 2, 18, 3, 19, 1, 17, 2, 18];
+static I4_PRED9_NEON_VL_IDX: [u8; 16] = [6, 7, 8, 9, 22, 23, 24, 25, 7, 8, 9, 10, 23, 24, 25, 26];
+static I4_PRED9_NEON_HU_IDX: [u8; 16] = [3, 18, 2, 17, 2, 17, 1, 16, 1, 16, 0, 0, 0, 0, 0, 0];
+
+/// Computes all nine standard I4x4 luma prediction blocks and their raw 4x4 SADs
+/// (without lambda), indexed by mode (`V=0, H=1, DC=2, DDL=3, DDR=4, VR=5, HD=6, VL=7,
+/// HU=8`).
+///
+/// Writes each packed 4x4 prediction into `preds[mode]`. Reads `rec` at `(-1..8, -1)`
+/// and `(-1, 0..4)` and `enc` at `(0..4, 0..4)`.
 #[inline(always)]
-pub fn intra_4x4_combined3_satd(
-    pred: &mut [u8; 16],
+pub fn intra_4x4_sad9(
+    preds: &mut [[u8; 16]; 9],
     rec: &PlaneCursor<'_>,
     enc: &PlaneCursor<'_>,
-    lambda_dc: i32,
-    lambda_h: i32,
-    lambda_v: i32,
-) -> (i8, i32) {
-    intra_4x4_combined3_satd_neon(pred, rec, enc, lambda_dc, lambda_h, lambda_v, neon_token())
+) -> [i32; 9] {
+    intra_4x4_sad9_neon(preds, rec, enc, neon_token())
+}
+
+/// Computes all nine standard I4x4 luma prediction blocks and their raw 4x4 Hadamard
+/// SATDs (without lambda), indexed by mode (`V=0, H=1, DC=2, DDL=3, DDR=4, VR=5, HD=6,
+/// VL=7, HU=8`).
+///
+/// Writes each packed 4x4 prediction into `preds[mode]`. Reads `rec` at `(-1..8, -1)`
+/// and `(-1, 0..4)` and `enc` at `(0..4, 0..4)`.
+#[inline(always)]
+pub fn intra_4x4_satd9(
+    preds: &mut [[u8; 16]; 9],
+    rec: &PlaneCursor<'_>,
+    enc: &PlaneCursor<'_>,
+) -> [i32; 9] {
+    intra_4x4_satd9_neon(preds, rec, enc, neon_token())
 }
 
 #[inline(always)]
@@ -985,89 +1018,178 @@ pub fn intra_chroma_8x8_combined3_satd(
     )
 }
 
-simd_entry! {
+/// Expands the shared 13-neighbour load, padded `edge`, 2-tap (`urhadd`) and exact 3-tap
+/// (`urhadd(uhadd(e0, e2), e1)`) filter lines, and nine 16-byte shuffled predictions
+/// inline into a `#[target_feature(enable = "neon")]` kernel (a `fn` cannot carry
+/// `#[inline(always)]` with `#[target_feature]`, and returning 160 bytes by value would
+/// otherwise spill through an out-of-line `sret` call).
+macro_rules! i4x4_preds9_neon {
+    ($preds:expr, $rec:expr, $enc:expr) => {{
+        let preds: &mut [[u8; 16]; 9] = $preds;
+        let rec: &PlaneCursor<'_> = $rec;
+        let enc: &PlaneCursor<'_> = $enc;
+        let [lt, t0, t1, t2, t3, t4, t5, t6, t7] = rec.row_n::<9>(-1, -1);
+        let [l0, l1, l2, l3] = read_col1::<4, _>(rec, 0, -1);
+        let enc_span = enc.span::<4, 4>(0, 0);
+        let (q, st) = enc_span.all_1_quad::<4>();
+        let (e0, e1, e2, e3) = EncSpan::read_quad::<4>(q, st);
+        let src = vcombine_u8(pair4_arr(e0, e1), pair4_arr(e2, e3));
+
+        // Pack `t0..t3` and `t4..t7` as two 4-byte halves (matching `WelsEncRecI4x4Y`'s
+        // 4-byte stores) to discourage an 8-byte cross-block load; `row_n::<9>` is a
+        // value copy, and LLVM emits byte loads for `t0..t3` plus one 4-byte load for
+        // `t4..t7` because the scalar `dc` sum reads `t0..t3` individually.
+        let l_part = vcreate_u8(u64::from_ne_bytes([0, 0, l3, l3, l2, l1, l0, lt]));
+        let t_part = pair4_arr([t0, t1, t2, t3], [t4, t5, t6, t7]);
+        let edge = vextq_u8::<10>(
+            vcombine_u8(l_part, l_part),
+            vcombine_u8(t_part, vdup_n_u8(t7)),
+        );
+        let s1 = vextq_u8::<1>(edge, edge);
+        let s2 = vextq_u8::<2>(edge, edge);
+        let two = vrhaddq_u8(edge, s1);
+        // Exact: for even m = 2*(floor((a+c)/2) + b + 1) and r in {0, 1},
+        // floor(m / 4) == floor((m + r) / 4) == floor((a + 2b + c + 2) / 4).
+        let three = vrhaddq_u8(vhaddq_u8(edge, s2), s1);
+
+        let dc = ((t0 as u32
+            + t1 as u32
+            + t2 as u32
+            + t3 as u32
+            + l0 as u32
+            + l1 as u32
+            + l2 as u32
+            + l3 as u32
+            + 4)
+            >> 3) as u8;
+        let tbl = uint8x16x2_t(two, three);
+
+        let p = [
+            vreinterpretq_u8_u32(vdupq_lane_u32::<0>(vreinterpret_u32_u8(t_part))),
+            vqtbl1q_u8(edge, ld16(&I4_PRED9_NEON_H_IDX)),
+            vdupq_n_u8(dc),
+            vqtbl1q_u8(three, ld16(&I4_PRED9_NEON_DDL_IDX)),
+            vqtbl1q_u8(three, ld16(&I4_PRED9_NEON_DDR_IDX)),
+            vqtbl2q_u8(tbl, ld16(&I4_PRED9_NEON_VR_IDX)),
+            vqtbl2q_u8(tbl, ld16(&I4_PRED9_NEON_HD_IDX)),
+            vqtbl2q_u8(tbl, ld16(&I4_PRED9_NEON_VL_IDX)),
+            vqtbl2q_u8(tbl, ld16(&I4_PRED9_NEON_HU_IDX)),
+        ];
+        st16(&mut preds[0], p[0]);
+        st16(&mut preds[1], p[1]);
+        st16(&mut preds[2], p[2]);
+        st16(&mut preds[3], p[3]);
+        st16(&mut preds[4], p[4]);
+        st16(&mut preds[5], p[5]);
+        st16(&mut preds[6], p[6]);
+        st16(&mut preds[7], p[7]);
+        st16(&mut preds[8], p[8]);
+        (p, src)
+    }};
+}
+
+/// Reduces eight packed-4x4 per-mode 8-lane `u16` accumulators plus a ninth mode's
+/// scalar sum into `[i32; 9]`. Each lane sum must fit in `u16`.
+#[inline]
 #[target_feature(enable = "neon")]
-fn intra_4x4_combined3_satd_neon(
-    pred: &mut [u8; 16],
+fn reduce_8x8_u16_plus1(d: [uint16x8_t; 8], last: i32) -> [i32; 9] {
+    let p01 = vpaddq_u16(d[0], d[1]);
+    let p23 = vpaddq_u16(d[2], d[3]);
+    let p45 = vpaddq_u16(d[4], d[5]);
+    let p67 = vpaddq_u16(d[6], d[7]);
+    let s07 = vpaddq_u16(vpaddq_u16(p01, p23), vpaddq_u16(p45, p67));
+    [
+        vgetq_lane_u16::<0>(s07) as i32,
+        vgetq_lane_u16::<1>(s07) as i32,
+        vgetq_lane_u16::<2>(s07) as i32,
+        vgetq_lane_u16::<3>(s07) as i32,
+        vgetq_lane_u16::<4>(s07) as i32,
+        vgetq_lane_u16::<5>(s07) as i32,
+        vgetq_lane_u16::<6>(s07) as i32,
+        vgetq_lane_u16::<7>(s07) as i32,
+        last,
+    ]
+}
+
+/// 4x4 2D Hadamard SATD of two packed blocks, returning eight non-negative `u16` lanes
+/// (each `<= 2040`) whose sum is the exact `Σ|H·(pred - src)·H| / 2`.
+///
+/// The final horizontal butterfly stage is replaced with `|a + b| + |a - b| =
+/// 2 * max(|a|, |b|)` via `smaxp.8h`, avoiding both the final `trn.8h` pair and `>> 1`.
+#[inline]
+#[target_feature(enable = "neon")]
+fn satd4x4_neon_lanes(pred: uint8x16_t, src_lo: uint8x8_t, src: uint8x16_t) -> uint16x8_t {
+    let d01 = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(pred), src_lo));
+    let d23 = vreinterpretq_s16_u16(vsubl_high_u8(pred, src));
+
+    let s = vaddq_s16(d01, d23);
+    let d = vsubq_s16(d01, d23);
+    let (s64, d64) = (vreinterpretq_s64_s16(s), vreinterpretq_s64_s16(d));
+    let x = vreinterpretq_s16_s64(vzip1q_s64(s64, d64));
+    let y = vreinterpretq_s16_s64(vzip2q_s64(s64, d64));
+    let v4 = vaddq_s16(x, y);
+    let v5 = vsubq_s16(x, y);
+
+    let (v4s, v5s) = (vreinterpretq_s32_s16(v4), vreinterpretq_s32_s16(v5));
+    let t1 = vreinterpretq_s16_s32(vtrn1q_s32(v4s, v5s));
+    let t2 = vreinterpretq_s16_s32(vtrn2q_s32(v4s, v5s));
+    let p = vabsq_s16(vaddq_s16(t1, t2));
+    let q = vabsq_s16(vsubq_s16(t1, t2));
+    vreinterpretq_u16_s16(vpmaxq_s16(p, q))
+}
+
+simd_entry! {
+/// Fused 9-mode 4x4 intra SAD: shares [`i4x4_preds9_neon`] and reduces eight SADs in
+/// parallel via `uabd` -> `uaddlp` -> three `addp.8h` stages (plus one `uaddlv` for `HU`).
+#[target_feature(enable = "neon")]
+fn intra_4x4_sad9_neon(
+    preds: &mut [[u8; 16]; 9],
     rec: &PlaneCursor<'_>,
     enc: &PlaneCursor<'_>,
-    lambda_dc: i32,
-    lambda_h: i32,
-    lambda_v: i32,
     _t: NeonToken,
-) -> (i8, i32) {
-    let top = rec.row_n::<4>(-1, 0);
-    let left = [
-        rec.at(-1, 0),
-        rec.at(-1, 1),
-        rec.at(-1, 2),
-        rec.at(-1, 3),
-    ];
-    let enc_span = enc.span::<4, 4>(0, 0);
-    let (q, st) = enc_span.all_1_quad::<4>();
-    let (e0, e1, e2, e3) = EncSpan::read_quad::<4>(q, st);
+) -> [i32; 9] {
+    let (p, src) = i4x4_preds9_neon!(preds, rec, enc);
+    reduce_8x8_u16_plus1(
+        [
+            vpaddlq_u8(vabdq_u8(p[0], src)),
+            vpaddlq_u8(vabdq_u8(p[1], src)),
+            vpaddlq_u8(vabdq_u8(p[2], src)),
+            vpaddlq_u8(vabdq_u8(p[3], src)),
+            vpaddlq_u8(vabdq_u8(p[4], src)),
+            vpaddlq_u8(vabdq_u8(p[5], src)),
+            vpaddlq_u8(vabdq_u8(p[6], src)),
+            vpaddlq_u8(vabdq_u8(p[7], src)),
+        ],
+        vaddlvq_u8(vabdq_u8(p[8], src)) as i32,
+    )
+}
 
-    let r02 = vreinterpretq_s16_u16(vmovl_u8(ld8(&[
-        e0[0], e0[1], e0[2], e0[3], e2[0], e2[1], e2[2], e2[3],
-    ])));
-    let r13 = vreinterpretq_s16_u16(vmovl_u8(ld8(&[
-        e1[0], e1[1], e1[2], e1[3], e3[0], e3[1], e3[2], e3[3],
-    ])));
-
-    let s01 = vaddq_s16(r02, r13);
-    let d01 = vsubq_s16(r02, r13);
-    let vlo = vreinterpretq_s16_s64(vzip1q_s64(vreinterpretq_s64_s16(s01), vreinterpretq_s64_s16(d01)));
-    let vhi = vreinterpretq_s16_s64(vzip2q_s64(vreinterpretq_s64_s16(s01), vreinterpretq_s64_s16(d01)));
-    let v02 = vaddq_s16(vlo, vhi);
-    let v13 = vsubq_s16(vlo, vhi);
-
-    let t0 = vzip1q_s16(v02, v13);
-    let t1 = vzip2q_s16(v02, v13);
-    let col01 = vreinterpretq_s16_s32(vzip1q_s32(vreinterpretq_s32_s16(t0), vreinterpretq_s32_s16(t1)));
-    let col23 = vreinterpretq_s16_s32(vzip2q_s32(vreinterpretq_s32_s16(t0), vreinterpretq_s32_s16(t1)));
-
-    let cs = vaddq_s16(col01, col23);
-    let cd = vsubq_s16(col01, col23);
-    let clo = vreinterpretq_s16_s64(vzip1q_s64(vreinterpretq_s64_s16(cs), vreinterpretq_s64_s16(cd)));
-    let chi = vreinterpretq_s16_s64(vzip2q_s64(vreinterpretq_s64_s16(cs), vreinterpretq_s64_s16(cd)));
-    let f02 = vaddq_s16(clo, chi);
-    let f13 = vsubq_s16(clo, chi);
-
-    let (sum_t, ht) = hdm4_u8x4_scaled4(top);
-    let (sum_l, hl) = hdm4_u8x4_scaled4(left);
-    let dc_val = ((sum_t + sum_l + 4) >> 3) as u8;
-
-    let v_sub_02 = ld8_i16(&[ht[0], 0, 0, 0, ht[1], 0, 0, 0]);
-    let v_sub_13 = ld8_i16(&[ht[2], 0, 0, 0, ht[3], 0, 0, 0]);
-    let h_sub_02 = ld8_i16(&[hl[0], hl[1], hl[2], hl[3], 0, 0, 0, 0]);
-    let dc_sub_02 = ld8_i16(&[(dc_val as i16) << 4, 0, 0, 0, 0, 0, 0, 0]);
-
-    let abs_f13 = vreinterpretq_u16_s16(vabsq_s16(f13));
-    let vec_v = vaddq_u16(
-        vreinterpretq_u16_s16(vabsq_s16(vsubq_s16(f02, v_sub_02))),
-        vreinterpretq_u16_s16(vabsq_s16(vsubq_s16(f13, v_sub_13))),
-    );
-    let vec_h = vaddq_u16(vreinterpretq_u16_s16(vabsq_s16(vsubq_s16(f02, h_sub_02))), abs_f13);
-    let vec_dc = vaddq_u16(vreinterpretq_u16_s16(vabsq_s16(vsubq_s16(f02, dc_sub_02))), abs_f13);
-
-    let satd_v = (vaddlvq_u16(vec_v) >> 1) as i32;
-    let satd_h = (vaddlvq_u16(vec_h) >> 1) as i32;
-    let satd_dc = (vaddlvq_u16(vec_dc) >> 1) as i32;
-
-    let cost_dc = satd_dc + lambda_dc;
-    let cost_h = satd_h + lambda_h;
-    let cost_v = satd_v + lambda_v;
-
-    if cost_dc <= cost_h && cost_dc <= cost_v {
-        st16(pred, vdupq_n_u8(dc_val));
-        (2i8, cost_dc)
-    } else if cost_h <= cost_v {
-        *pred = pack4([left[0]; 4], [left[1]; 4], [left[2]; 4], [left[3]; 4]);
-        (1i8, cost_h)
-    } else {
-        st16(pred, vreinterpretq_u8_u32(vdupq_n_u32(u32::from_ne_bytes(top))));
-        (0i8, cost_v)
-    }
+/// Fused 9-mode 4x4 intra SATD: shares [`i4x4_preds9_neon`], runs nine independent
+/// [`satd4x4_neon_lanes`] transforms in registers, and reduces modes 0..8 via three
+/// `addp.8h` stages plus `addv.8h` for `HU`.
+#[target_feature(enable = "neon")]
+fn intra_4x4_satd9_neon(
+    preds: &mut [[u8; 16]; 9],
+    rec: &PlaneCursor<'_>,
+    enc: &PlaneCursor<'_>,
+    _t: NeonToken,
+) -> [i32; 9] {
+    let (p, src) = i4x4_preds9_neon!(preds, rec, enc);
+    let src_lo = vget_low_u8(src);
+    let last = vaddvq_u16(satd4x4_neon_lanes(p[8], src_lo, src)) as i32;
+    reduce_8x8_u16_plus1(
+        [
+            satd4x4_neon_lanes(p[0], src_lo, src),
+            satd4x4_neon_lanes(p[1], src_lo, src),
+            satd4x4_neon_lanes(p[2], src_lo, src),
+            satd4x4_neon_lanes(p[3], src_lo, src),
+            satd4x4_neon_lanes(p[4], src_lo, src),
+            satd4x4_neon_lanes(p[5], src_lo, src),
+            satd4x4_neon_lanes(p[6], src_lo, src),
+            satd4x4_neon_lanes(p[7], src_lo, src),
+        ],
+        last,
+    )
 }
 
 #[target_feature(enable = "neon")]
@@ -1553,6 +1675,88 @@ mod tests {
     }
 
     #[test]
+    fn test_intra_4x4_sad9_and_satd9_parity() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut pairs = vec![
+            (flat_plane(0), flat_plane(0)),
+            (flat_plane(128), flat_plane(138)),
+            (flat_plane(0), flat_plane(255)),
+            (flat_plane(255), flat_plane(0)),
+            (step_plane(true), step_plane(false)),
+        ];
+        // Include low-bit alternating patterns to catch any off-by-one in the
+        // 3-tap `urhadd(uhadd(a, c), b)` rounding identity.
+        for pat in [
+            [0u8, 1, 0, 1],
+            [0, 1, 1, 2],
+            [254, 255, 254, 255],
+            [0, 255, 1, 254],
+        ] {
+            let mut pr = PaddedPlane::new(32, 32, 16, 64);
+            let mut pe = PaddedPlane::new(32, 32, 16, 64);
+            for y in -16..48isize {
+                for x in -16..48isize {
+                    pr.set(x, y, pat[((x + y) & 3) as usize]);
+                    pe.set(x, y, pat[((x ^ y) & 3) as usize]);
+                }
+            }
+            pairs.push((pr, pe));
+        }
+        for _ in 0..32 {
+            pairs.push((noise_plane(&mut seed), noise_plane(&mut seed)));
+        }
+
+        let preds: [fn(&mut [u8; 16], &PlaneCursor<'_>); 9] = [
+            WelsI4x4LumaPredV_c,
+            WelsI4x4LumaPredH_c,
+            WelsI4x4LumaPredDc_c,
+            WelsI4x4LumaPredDDL_c,
+            WelsI4x4LumaPredDDR_c,
+            WelsI4x4LumaPredVR_c,
+            WelsI4x4LumaPredHD_c,
+            WelsI4x4LumaPredVL_c,
+            WelsI4x4LumaPredHU_c,
+        ];
+
+        for (case_idx, (p_rec, p_enc)) in pairs.into_iter().enumerate() {
+            for (ax, ay) in [(0isize, 0isize), (4, 8), (12, 12)] {
+                let rec = p_rec.cursor(ax, ay);
+                let enc = p_enc.cursor(ax, ay);
+                let mut want = [0i32; 9];
+                let mut want_preds = [[0u8; 16]; 9];
+                for (m, pred_fn) in preds.iter().enumerate() {
+                    pred_fn(&mut want_preds[m], &rec);
+                    want[m] = crate::common::sad_common::sample_sad::<4, 4, _>(
+                        &PlaneCursor::new(&want_preds[m], 0, 4),
+                        &enc,
+                    );
+                }
+                let mut got_preds = [[0u8; 16]; 9];
+                let got = intra_4x4_sad9(&mut got_preds, &rec, &enc);
+                assert_eq!(got, want, "sad9 case={case_idx} anchor=({ax},{ay})");
+                assert_eq!(
+                    got_preds, want_preds,
+                    "sad9 preds case={case_idx} anchor=({ax},{ay})"
+                );
+
+                let want_satd: [i32; 9] = core::array::from_fn(|m| {
+                    crate::encoder::sample::satd_4x4(&PlaneCursor::new(&want_preds[m], 0, 4), &enc)
+                });
+                let mut got_satd_preds = [[0u8; 16]; 9];
+                let got_satd = intra_4x4_satd9(&mut got_satd_preds, &rec, &enc);
+                assert_eq!(
+                    got_satd, want_satd,
+                    "satd9 case={case_idx} anchor=({ax},{ay})"
+                );
+                assert_eq!(
+                    got_satd_preds, want_preds,
+                    "satd9 preds case={case_idx} anchor=({ax},{ay})"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_combined3_parity() {
         let mut seed = 0x1357_9BDF_2468_ACE0u64;
         let mut pairs = vec![
@@ -1567,33 +1771,6 @@ mod tests {
         for (case_idx, (p_rec, p_enc)) in pairs.into_iter().enumerate() {
             let rec = p_rec.cursor(8, 8);
             let enc = p_enc.cursor(8, 8);
-
-            for (ldc, lh, lv) in [(0, 0, 0), (4, 16, 16), (16, 4, 16), (16, 16, 4)] {
-                let mut pred_dc = [0u8; 16];
-                let mut pred_h = [0u8; 16];
-                let mut pred_v = [0u8; 16];
-                WelsI4x4LumaPredDc_c(&mut pred_dc, &rec);
-                WelsI4x4LumaPredH_c(&mut pred_h, &rec);
-                WelsI4x4LumaPredV_c(&mut pred_v, &rec);
-                let cdc =
-                    crate::encoder::sample::satd_4x4(&PlaneCursor::new(&pred_dc, 0, 4), &enc) + ldc;
-                let ch =
-                    crate::encoder::sample::satd_4x4(&PlaneCursor::new(&pred_h, 0, 4), &enc) + lh;
-                let cv =
-                    crate::encoder::sample::satd_4x4(&PlaneCursor::new(&pred_v, 0, 4), &enc) + lv;
-                let (want_m, want_c, want_p) = if cdc <= ch && cdc <= cv {
-                    (2i8, cdc, pred_dc)
-                } else if ch <= cv {
-                    (1i8, ch, pred_h)
-                } else {
-                    (0i8, cv, pred_v)
-                };
-
-                let mut got_p = [0u8; 16];
-                let (got_m, got_c) = intra_4x4_combined3_satd(&mut got_p, &rec, &enc, ldc, lh, lv);
-                assert_eq!((got_m, got_c), (want_m, want_c), "4x4 case={case_idx}");
-                assert_eq!(got_p, want_p, "4x4 pred case={case_idx}");
-            }
 
             for lambda in [0, 5, 25] {
                 let mut pv = [0u8; 256];

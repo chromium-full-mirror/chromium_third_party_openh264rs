@@ -1113,34 +1113,6 @@ fn intra_rows(rows: &mut Vec<Row>) {
         }
     };
 
-    let scalar_4x4_combined3_satd = |pred: &mut [u8; 16],
-                                     rec: &PlaneCursor<'_>,
-                                     enc: &PlaneCursor<'_>,
-                                     ldc: i32,
-                                     lh: i32,
-                                     lv: i32|
-     -> (i8, i32) {
-        let mut pdc = [0u8; 16];
-        let mut ph = [0u8; 16];
-        let mut pv = [0u8; 16];
-        ipred::WelsI4x4LumaPredDc_c(&mut pdc, rec);
-        ipred::WelsI4x4LumaPredH_c(&mut ph, rec);
-        ipred::WelsI4x4LumaPredV_c(&mut pv, rec);
-        let cdc = satd_ref::satd_4x4(&PlaneCursor::new(&pdc, 0, 4), enc) + ldc;
-        let ch = satd_ref::satd_4x4(&PlaneCursor::new(&ph, 0, 4), enc) + lh;
-        let cv = satd_ref::satd_4x4(&PlaneCursor::new(&pv, 0, 4), enc) + lv;
-        if cdc <= ch && cdc <= cv {
-            *pred = pdc;
-            (2, cdc)
-        } else if ch <= cv {
-            *pred = ph;
-            (1, ch)
-        } else {
-            *pred = pv;
-            (0, cv)
-        }
-    };
-
     let scalar_chroma_combined3 = |pred: &mut [u8; 128],
                                    rec_cb: &PlaneCursor<'_>,
                                    enc_cb: &PlaneCursor<'_>,
@@ -1241,34 +1213,50 @@ fn intra_rows(rows: &mut Vec<Row>) {
             }
         }
     );
+    let score9_sum = |s: &[i32; 9], preds: &[[u8; 16]; 9], c: bool| -> u64 {
+        if c {
+            s.iter().fold(fnv(preds.as_flattened()), |h, &v| {
+                (h ^ (v as u32 as u64)).wrapping_mul(0x100000001b3)
+            })
+        } else {
+            let h = s.iter().fold(0i32, |acc, &v| acc ^ v);
+            (h as u32 as u64) ^ (preds[0][0] as u64)
+        }
+    };
     row!(
         *rows,
-        "intra 4x4 combined3 satd",
+        "intra 4x4 sad9",
         |c| {
-            let mut p = [0u8; 16];
-            let (mode, cost) =
-                scalar_4x4_combined3_satd(&mut p, black_box(&rec), black_box(&enc), 10, 40, 40);
-            if c {
-                fnv(&p) ^ (mode as u8 as u64) ^ ((cost as u64) << 16)
-            } else {
-                (cost as u64) ^ (p[0] as u64)
-            }
-        },
-        |c| {
-            let mut p = [0u8; 16];
-            let (mode, cost) = isa::intra_pred::intra_4x4_combined3_satd(
-                &mut p,
+            let mut preds = [[0u8; 16]; 9];
+            let s = openh264rs::common::intra_pred_common::i4x4_sad9_scalar(
+                &mut preds,
                 black_box(&rec),
                 black_box(&enc),
-                10,
-                40,
-                40,
             );
-            if c {
-                fnv(&p) ^ (mode as u8 as u64) ^ ((cost as u64) << 16)
-            } else {
-                (cost as u64) ^ (p[0] as u64)
-            }
+            score9_sum(&s, &preds, c)
+        },
+        |c| {
+            let mut preds = [[0u8; 16]; 9];
+            let s = isa::intra_pred::intra_4x4_sad9(&mut preds, black_box(&rec), black_box(&enc));
+            score9_sum(&s, &preds, c)
+        }
+    );
+    row!(
+        *rows,
+        "intra 4x4 satd9",
+        |c| {
+            let mut preds = [[0u8; 16]; 9];
+            let s = openh264rs::common::intra_pred_common::i4x4_satd9_scalar(
+                &mut preds,
+                black_box(&rec),
+                black_box(&enc),
+            );
+            score9_sum(&s, &preds, c)
+        },
+        |c| {
+            let mut preds = [[0u8; 16]; 9];
+            let s = isa::intra_pred::intra_4x4_satd9(&mut preds, black_box(&rec), black_box(&enc));
+            score9_sum(&s, &preds, c)
         }
     );
     row!(

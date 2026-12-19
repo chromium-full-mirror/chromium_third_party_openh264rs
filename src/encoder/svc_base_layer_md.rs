@@ -515,6 +515,118 @@ pub fn WelsMdIntraInit(mbs: &mut MbSplit<'_, SMB>, pMbCache: &mut SMbCache) {
     pMbCache.uiMemPredLumaHalf = 0;
 }
 
+/// Applies the predicted-mode lambda discount in place so the mode pickers avoid nine
+/// per-mode `iPredMode == m` selects and a stack copy of the `sret` array; callers add
+/// `lambda[0]` back to the winning cost.
+#[inline(always)]
+fn discount_i4x4_pred_mode(costs: &mut [i32; 9], iPredMode: i8, lambda: [i32; 2]) {
+    if let Some(slot) = costs.get_mut(iPredMode as usize) {
+        *slot -= lambda[0] - lambda[1];
+    }
+}
+
+/// Picks the minimum-cost mode branchlessly from precomputed raw 4x4 SATDs for the nine
+/// standard modes, reproducing `WelsMdI4x4`'s exact `g_kiIntra4AvailMode[kiOffset]` order
+/// and strict-`<` tie-breaks for offsets 15 (`tr=true, tl=true`: 9 modes), 7 (`tr=false,
+/// tl=true`: 7 modes, ignoring `DDL`/`VL`), and 11 (`tr=true, tl=false`: 6 modes,
+/// ignoring `DDR`/`VR`/`HD`).
+#[inline(always)]
+fn pick_i4x4_full_mode(
+    satds: &mut [i32; 9],
+    iPredMode: i8,
+    lambda: [i32; 2],
+    has_top_right: bool,
+    has_top_left: bool,
+) -> (i8, i32) {
+    use core::hint::select_unpredictable as sel;
+    // Matches `g_kiIntra4AvailMode[15][..9]` (and offsets 7/11 with their skipped slots).
+    // Packing the scan rank in bits 0..4 of a signed `i32` (signed because discounting
+    // can go negative) turns strict-`<` tie-breaks into a single commutative `min`.
+    const ORDER: [i8; 9] = [
+        I4_PRED_DC,
+        I4_PRED_H,
+        I4_PRED_V,
+        I4_PRED_HU,
+        I4_PRED_DDL,
+        I4_PRED_VL,
+        I4_PRED_DDR,
+        I4_PRED_VR,
+        I4_PRED_HD,
+    ];
+    discount_i4x4_pred_mode(satds, iPredMode, lambda);
+    let pack = |rank: usize| {
+        let cost = satds[ORDER[rank] as usize];
+        debug_assert!((-0x0800_0000..0x0800_0000).contains(&cost));
+        (cost << 4) | (rank as i32)
+    };
+    let min2 = |a: i32, b: i32| sel(b < a, b, a);
+
+    // Keep sequential rather than a balanced 4-way tree so LLVM doesn't SLP-vectorize
+    // `satds[0..4]` into a `movups` right after the 4-byte in-place discount (STLF stall).
+    let mut base = pack(0);
+    base = min2(base, pack(1));
+    base = min2(base, pack(2));
+    base = min2(base, pack(3));
+    let tr = sel(has_top_right, min2(pack(4), pack(5)), i32::MAX);
+    let tl = sel(
+        has_top_left,
+        min2(min2(pack(6), pack(7)), pack(8)),
+        i32::MAX,
+    );
+    let best = min2(min2(base, tr), tl);
+
+    (ORDER[(best & 0xF) as usize], (best >> 4) + lambda[0])
+}
+
+/// Out-of-line fallback for [`WelsMdI4x4`] when fewer than six modes are available
+/// (picture/slice edges).
+#[inline(never)]
+fn score_i4x4_slow(
+    pFunc: &SWelsFuncPtrList,
+    pCurDec: &PlaneCursor<'_>,
+    cEnc: &PlaneCursor<'_>,
+    iPredMode: i8,
+    lambda: [i32; 2],
+    kiOffset: usize,
+    sMemPredBlk4: &mut [u8; 32],
+    iBestPredBufferNum: &mut i32,
+) -> (i8, i32) {
+    let iAvailCount = g_kiIntra4AvailCount[kiOffset] as usize;
+    let kpAvailMode = &g_kiIntra4AvailMode[kiOffset];
+    let pfSampleSatd4x4 = pFunc.sSampleDealingFuncs.pfSampleSatd[BLOCK_4x4]
+        .unwrap_or(|a, b| crate::encoder::sample::satd_4x4(a, b));
+
+    let mut iBestCost = i32::MAX;
+    let mut iBestMode = kpAvailMode[0];
+    for &iCurMode in &kpAvailMode[..iAvailCount] {
+        debug_assert!((0..14).contains(&iCurMode));
+        let kiDstOff = ((1 - *iBestPredBufferNum) << 4) as usize;
+        if let (Some(pred_fn), Some(pDst)) = (
+            pFunc
+                .pfGetLumaI4x4Pred
+                .get(iCurMode as usize)
+                .copied()
+                .flatten(),
+            sMemPredBlk4
+                .get_mut(kiDstOff..)
+                .and_then(|s| s.first_chunk_mut::<16>()),
+        ) {
+            pred_fn(pDst, pCurDec);
+        }
+        let iCurCost = {
+            let cPred = PlaneCursor::new(&sMemPredBlk4[kiDstOff..][..16], 0, 4);
+            pfSampleSatd4x4(&cPred, cEnc)
+        } + lambda[(iPredMode == g_kiMapModeI4x4[iCurMode as usize]) as usize];
+
+        if iCurCost < iBestCost {
+            iBestMode = iCurMode;
+            iBestCost = iCurCost;
+            *iBestPredBufferNum = 1 - *iBestPredBufferNum;
+        }
+    }
+    (iBestMode, iBestCost)
+}
+
 /// The full 16-mode-per-block I4x4 search, used on the non-`LOW_COMPLEXITY` path via
 /// [`WelsMdIntraFinePartition`].
 pub fn WelsMdI4x4(
@@ -534,113 +646,74 @@ pub fn WelsMdI4x4(
     let mut iCosti4x4: i32 = 0;
 
     let (kiMbOrgX, kiMbOrgY) = pMbCache.SPicData.luma_origin();
+    let mut preds = [[0u8; 16]; 9];
 
     for i in 0..16usize {
         let kiOffset = kpNeighborIntraToI4x4[i] as usize;
 
         //step 1: locating current 4x4 block position in pEnc and pDecMb
-        let iCoordinateX = g_kiCoordinateIdx4x4X[i] as i32;
-        let iCoordinateY = g_kiCoordinateIdx4x4Y[i] as i32;
-
-        let pCurDec = bands.rec.plane(0).cursor(
-            kiMbOrgX + iCoordinateX as isize,
-            kiMbOrgY + iCoordinateY as isize,
-        );
+        let iBlockX = kiMbOrgX + g_kiCoordinateIdx4x4X[i] as isize;
+        let iBlockY = kiMbOrgY + g_kiCoordinateIdx4x4Y[i] as isize;
 
         //step 2: get predicted mode from neighbor
         let iPredMode = PredIntra4x4Mode(
             &pMbCache.iIntraPredMode,
             g_kuiCache48CountScan4Idx[i] as i32,
-        );
+        ) as i8;
 
-        //step 3: collect candidates of iPredMode
-        let iAvailCount = g_kiIntra4AvailCount[kiOffset] as usize;
-        let kpAvailMode = &g_kiIntra4AvailMode[kiOffset];
-
-        //step 4: gain the best pred mode
-        let mut iBestCost = i32::MAX;
-        let mut iBestMode = kpAvailMode[0] as i32;
-
-        let pfSampleSatd4x4 = pFunc.sSampleDealingFuncs.pfSampleSatd[BLOCK_4x4]
-            .unwrap_or(|a, b| crate::encoder::sample::satd_4x4(a, b));
-        let cEnc = bands.enc.plane(0).cursor(
-            kiMbOrgX + iCoordinateX as isize,
-            kiMbOrgY + iCoordinateY as isize,
-        );
-
-        let j_start = if iAvailCount >= 6 {
-            let kiBestOff = (iBestPredBufferNum << 4) as usize;
-            if let Some(pDst) = pMbCache
-                .sMemPredBlk4
-                .get_mut(kiBestOff..)
-                .and_then(|s| s.first_chunk_mut::<16>())
-            {
-                let (mode, cost) = kernels::intra_pred::intra_4x4_combined3_satd(
-                    pDst,
-                    &pCurDec,
-                    &cEnc,
-                    lambda[(iPredMode == 2) as usize],
-                    lambda[(iPredMode == 1) as usize],
-                    lambda[(iPredMode == 0) as usize],
-                );
-                iBestMode = mode as i32;
-                iBestCost = cost;
+        //step 3 & 4: score available modes and pick the best.
+        // In `g_kiIntra4AvailCount`, `iAvailCount >= 6` holds iff `kiOffset` is 15 (9
+        // modes), 7 (7 modes, no top-right), or 11 (6 modes, no top-left). All three
+        // keep `(-1..8, -1)` inside `bands.rec`'s padded stride.
+        let iBestMode: i8;
+        if kiOffset == 15 || kiOffset == 7 || kiOffset == 11 {
+            let pCurDec = bands.rec.plane(0).cursor(iBlockX, iBlockY);
+            let cEnc = bands.enc.plane(0).cursor(iBlockX, iBlockY);
+            let mut satds = kernels::intra_pred::intra_4x4_satd9(&mut preds, &pCurDec, &cEnc);
+            let iBestCost;
+            (iBestMode, iBestCost) = pick_i4x4_full_mode(
+                &mut satds,
+                iPredMode,
+                lambda,
+                (kiOffset & 8) != 0,
+                (kiOffset & 4) != 0,
+            );
+            iCosti4x4 += iBestCost;
+            // On early exit the caller discards I4x4 (strict `<`), so `sMemPredBlk4` and
+            // `uiBestPredI4x4Blk4Half` are intentionally left untouched.
+            if iCosti4x4 >= iBestCostLuma {
+                break;
             }
-            3
+            pMbCache.sMemPredBlk4[..16].copy_from_slice(&preds[iBestMode as usize]);
+            iBestPredBufferNum = 0;
         } else {
-            0
-        };
-
-        for j in j_start..iAvailCount {
-            let iCurMode = kpAvailMode[j] as i32;
-            debug_assert!((0..14).contains(&iCurMode));
-
-            let kiDstOff = ((1 - iBestPredBufferNum) << 4) as usize;
-            if let (Some(pred_fn), Some(pDst)) = (
-                pFunc
-                    .pfGetLumaI4x4Pred
-                    .get(iCurMode as usize)
-                    .copied()
-                    .flatten(),
-                pMbCache
-                    .sMemPredBlk4
-                    .get_mut(kiDstOff..)
-                    .and_then(|s| s.first_chunk_mut::<16>()),
-            ) {
-                pred_fn(pDst, &pCurDec);
-            }
-            let iCurCost = {
-                let cPred = PlaneCursor::new(&pMbCache.sMemPredBlk4[kiDstOff..][..16], 0, 4);
-                pfSampleSatd4x4(&cPred, &cEnc)
-            } + lambda
-                [(iPredMode == g_kiMapModeI4x4[iCurMode as usize] as i32) as usize];
-
-            if iCurCost < iBestCost {
-                iBestMode = iCurMode;
-                iBestCost = iCurCost;
-                iBestPredBufferNum = 1 - iBestPredBufferNum;
+            let pCurDec = bands.rec.plane(0).cursor(iBlockX, iBlockY);
+            let cEnc = bands.enc.plane(0).cursor(iBlockX, iBlockY);
+            let iBestCost;
+            (iBestMode, iBestCost) = score_i4x4_slow(
+                pFunc,
+                &pCurDec,
+                &cEnc,
+                iPredMode,
+                lambda,
+                kiOffset,
+                &mut pMbCache.sMemPredBlk4,
+                &mut iBestPredBufferNum,
+            );
+            iCosti4x4 += iBestCost;
+            if iCosti4x4 >= iBestCostLuma {
+                break;
             }
         }
-
         pMbCache.uiBestPredI4x4Blk4Half = iBestPredBufferNum as u8;
-        iCosti4x4 += iBestCost;
-        if iCosti4x4 >= iBestCostLuma {
-            break;
-        }
 
-        //step 5: update pred mode and sample avail cache
-        let iFinalMode = g_kiMapModeI4x4[iBestMode as usize] as i32;
-        if iPredMode == iFinalMode {
-            pMbCache.bPrevIntra4x4PredModeFlag[i] = true;
-        } else {
-            pMbCache.bPrevIntra4x4PredModeFlag[i] = false;
-            pMbCache.iRemIntra4x4PredModeFlag[i] = (if iFinalMode < iPredMode {
-                iFinalMode
-            } else {
-                iFinalMode - 1
-            }) as i8;
-        }
-        pMbCache.iIntraPredMode[g_kuiCache48CountScan4Idx[i] as usize] = iFinalMode as i8;
+        //step 5: update pred mode and sample avail cache (branchless; entropy coders
+        // only read `iRemIntra4x4PredModeFlag[i]` when `bPrevIntra4x4PredModeFlag[i]` is
+        // false).
+        let iFinalMode = g_kiMapModeI4x4[iBestMode as usize];
+        pMbCache.bPrevIntra4x4PredModeFlag[i] = iPredMode == iFinalMode;
+        pMbCache.iRemIntra4x4PredModeFlag[i] = iFinalMode - (iFinalMode > iPredMode) as i8;
+        pMbCache.iIntraPredMode[g_kuiCache48CountScan4Idx[i] as usize] = iFinalMode;
 
         //step 6: encoding I_4x4
         WelsEncRecI4x4Y(pEncCtx, pCurMb, pMbCache, i as u8, bands);
@@ -664,6 +737,192 @@ fn StoreIntra4x4PredModeToMb(pCurMb: &mut SMB, pMbCache: &mut SMbCache) {
     pCurMb.iIntra4x4PredMode[6] = pMbCache.iIntraPredMode[28];
 }
 
+/// Replays [`WelsMdI4x4Fast`]'s decision tree branchlessly on precomputed raw 4x4 SADs
+/// for the nine standard modes (`has_top_right` distinguishes 9-mode from 7-mode
+/// blocks). Uses the exact comparison order and strict `<` tie-breaks of the per-mode
+/// loop, and never lets `DDL` or `VL` affect the result when `!has_top_right`.
+#[inline(always)]
+fn pick_i4x4_fast_mode(
+    sads: &mut [i32; 9],
+    iPredMode: i8,
+    lambda: [i32; 2],
+    has_top_right: bool,
+) -> (i8, i32) {
+    use core::hint::select_unpredictable as sel;
+    discount_i4x4_pred_mode(sads, iPredMode, lambda);
+    let c = &*sads;
+    let c_v = c[I4_PRED_V as usize];
+    let c_h = c[I4_PRED_H as usize];
+    let c_dc = c[I4_PRED_DC as usize];
+    let c_ddl = c[I4_PRED_DDL as usize];
+    let c_ddr = c[I4_PRED_DDR as usize];
+    let c_vr = c[I4_PRED_VR as usize];
+    let c_hd = c[I4_PRED_HD as usize];
+    let c_vl = c[I4_PRED_VL as usize];
+    let c_hu = c[I4_PRED_HU as usize];
+
+    // Pack `(cost << 4) | mode` in signed `i32` (discounting can go negative) so each
+    // select lowers to one 32-bit `cmov`. Compare against `cur & !0xF` for strict-`<` on
+    // cost alone because `v9` tests `VR` before `DDR` while `v7` tests `DDR` before `VR`.
+    let pack = |cost: i32, mode: i8| {
+        debug_assert!((-0x0800_0000..0x0800_0000).contains(&cost));
+        (cost << 4) | (mode as i32)
+    };
+    let take = |cur: i32, cand: i32| sel(cand < (cur & !0xF), cand, cur);
+
+    let p_ddl = pack(c_ddl, I4_PRED_DDL);
+    let p_ddr = pack(c_ddr, I4_PRED_DDR);
+    let p_vr = pack(c_vr, I4_PRED_VR);
+
+    let base = take(
+        take(pack(c_dc, I4_PRED_DC), pack(c_h, I4_PRED_H)),
+        pack(c_v, I4_PRED_V),
+    );
+
+    // Vertical family (`iCostV < iCostH`).
+    let v9_mid = take(take(base, p_vr), pack(c_vl, I4_PRED_VL));
+    let v9_diag = sel(c_vr < c_vl, p_ddr, p_ddl);
+    let v9 = sel((c_vr < c_v) | (c_vl < c_v), take(v9_mid, v9_diag), v9_mid);
+    let v7 = take(take(base, p_ddr), p_vr);
+    let v_best = sel(has_top_right, v9, v7);
+
+    // Horizontal family (`iCostV >= iCostH`).
+    let h_mid = take(take(base, pack(c_hd, I4_PRED_HD)), pack(c_hu, I4_PRED_HU));
+    let h_diag_ddl = sel(has_top_right, take(h_mid, p_ddl), h_mid);
+    let h_diag = sel(c_hd < c_hu, take(h_mid, p_ddr), h_diag_ddl);
+    let h_best = sel((c_hd < c_h) | (c_hu < c_h), h_diag, h_mid);
+
+    let best = sel(c_v < c_h, v_best, h_best);
+    ((best & 0xF) as i8, (best >> 4) + lambda[0])
+}
+
+/// Out-of-line fallback for [`WelsMdI4x4Fast`] when either fewer than seven modes are
+/// available (picture/slice edges) or `pfMdCost` selects SATD. Keeping this separate
+/// stops its indirect-call plumbing from bloating the hot fused-SAD loop.
+#[inline(never)]
+fn score_i4x4_fast_slow(
+    pFunc: &SWelsFuncPtrList,
+    pCurDec: &PlaneCursor<'_>,
+    cEnc: &PlaneCursor<'_>,
+    iPredMode: i8,
+    lambda: [i32; 2],
+    kiOffset: usize,
+    sMemPredBlk4: &mut [u8; 32],
+    iBestPredBufferNum: &mut i32,
+) -> (i8, i32) {
+    let pfMdCost4x4 = pFunc
+        .sSampleDealingFuncs
+        .md_cost(BLOCK_4x4)
+        .unwrap_or(|a, b| crate::common::sad_common::sample_sad::<4, 4, _>(a, b));
+    let iAvailCount = g_kiIntra4AvailCount[kiOffset] as i32;
+    let kpAvailMode = &g_kiIntra4AvailMode[kiOffset];
+
+    macro_rules! score {
+        ($mode:expr, $dst_off:expr) => {{
+            let m: i8 = $mode;
+            let off: usize = $dst_off;
+            if let (Some(pred_fn), Some(dst)) = (
+                pFunc.pfGetLumaI4x4Pred.get(m as usize).copied().flatten(),
+                sMemPredBlk4
+                    .get_mut(off..)
+                    .and_then(|s| s.first_chunk_mut::<16>()),
+            ) {
+                pred_fn(dst, pCurDec);
+            }
+            pfMdCost4x4(&PlaneCursor::new(&sMemPredBlk4[off..][..16], 0, 4), cEnc)
+                + lambda[(iPredMode == g_kiMapModeI4x4[m as usize]) as usize]
+        }};
+    }
+    macro_rules! alt_buf {
+        () => {
+            ((1 - *iBestPredBufferNum) << 4) as usize
+        };
+    }
+
+    let mut iBestMode: i8;
+    let mut iBestCost: i32;
+    macro_rules! take_if_better {
+        ($mode:expr, $cost:expr) => {
+            if $cost < iBestCost {
+                iBestMode = $mode;
+                iBestCost = $cost;
+                *iBestPredBufferNum = 1 - *iBestPredBufferNum;
+            }
+        };
+    }
+
+    if iAvailCount == 9 || iAvailCount == 7 {
+        iBestMode = I4_PRED_DC;
+        iBestCost = score!(I4_PRED_DC, (*iBestPredBufferNum << 4) as usize);
+
+        let iCostH = score!(I4_PRED_H, alt_buf!());
+        take_if_better!(I4_PRED_H, iCostH);
+
+        let iCostV = score!(I4_PRED_V, alt_buf!());
+        take_if_better!(I4_PRED_V, iCostV);
+
+        if iCostV < iCostH {
+            if iAvailCount == 9 {
+                let mut iBestModeFake = true;
+                let iCostVR = score!(I4_PRED_VR, alt_buf!());
+                take_if_better!(I4_PRED_VR, iCostVR);
+                if iCostVR < iCostV {
+                    iBestModeFake = false;
+                }
+                let iCostVL = score!(I4_PRED_VL, alt_buf!());
+                take_if_better!(I4_PRED_VL, iCostVL);
+                if iCostVL < iCostV {
+                    iBestModeFake = false;
+                }
+                if !iBestModeFake {
+                    if iCostVR < iCostVL {
+                        let iCurCost = score!(I4_PRED_DDR, alt_buf!());
+                        take_if_better!(I4_PRED_DDR, iCurCost);
+                    } else {
+                        let iCurCost = score!(I4_PRED_DDL, alt_buf!());
+                        take_if_better!(I4_PRED_DDL, iCurCost);
+                    }
+                }
+            } else {
+                let iCurCost = score!(I4_PRED_DDR, alt_buf!());
+                take_if_better!(I4_PRED_DDR, iCurCost);
+                let iCurCost = score!(I4_PRED_VR, alt_buf!());
+                take_if_better!(I4_PRED_VR, iCurCost);
+            }
+        } else {
+            let mut iBestModeFake = true;
+            let iCostHD = score!(I4_PRED_HD, alt_buf!());
+            take_if_better!(I4_PRED_HD, iCostHD);
+            if iCostHD < iCostH {
+                iBestModeFake = false;
+            }
+            let iCostHU = score!(I4_PRED_HU, alt_buf!());
+            take_if_better!(I4_PRED_HU, iCostHU);
+            if iCostHU < iCostH {
+                iBestModeFake = false;
+            }
+            if !iBestModeFake {
+                if iCostHD < iCostHU {
+                    let iCurCost = score!(I4_PRED_DDR, alt_buf!());
+                    take_if_better!(I4_PRED_DDR, iCurCost);
+                } else if iAvailCount == 9 {
+                    let iCurCost = score!(I4_PRED_DDL, alt_buf!());
+                    take_if_better!(I4_PRED_DDL, iCurCost);
+                }
+            }
+        }
+    } else {
+        iBestCost = i32::MAX;
+        iBestMode = I4_PRED_INVALID;
+        for j in 0..iAvailCount as usize {
+            let iCurMode = kpAvailMode[j];
+            let iCurCost = score!(iCurMode, alt_buf!());
+            take_if_better!(iCurMode, iCurCost);
+        }
+    }
+    (iBestMode, iBestCost)
+}
+
 /// The `LOW_COMPLEXITY` I4x4 search: instead of scoring every available mode it scores
 /// DC/H/V, then follows whichever of the vertical or horizontal families won into at
 /// most four more modes.
@@ -683,187 +942,69 @@ pub fn WelsMdI4x4Fast(
     let mut iBestPredBufferNum: i32 = 0;
     let mut iCosti4x4: i32 = 0;
 
-    let pfMdCost4x4 = pFunc
-        .sSampleDealingFuncs
-        .md_cost(BLOCK_4x4)
-        .unwrap_or(|a, b| crate::common::sad_common::sample_sad::<4, 4, _>(a, b));
+    let bMdUsingSad = pFunc.sSampleDealingFuncs.pfMdCost != crate::encoder::md::CostFamily::Satd;
     let (kiMbOrgX, kiMbOrgY) = pMbCache.SPicData.luma_origin();
+    let mut preds = [[0u8; 16]; 9];
 
     for i in 0..16usize {
         let kiOffset = kpNeighborIntraToI4x4[i] as usize;
 
         //step 1: locating current 4x4 block position in pEnc and pDecMb
-        let iCoordinateX = g_kiCoordinateIdx4x4X[i] as i32;
-        let iCoordinateY = g_kiCoordinateIdx4x4Y[i] as i32;
-
-        let pCurDec = bands.rec.plane(0).cursor(
-            kiMbOrgX + iCoordinateX as isize,
-            kiMbOrgY + iCoordinateY as isize,
-        );
-        let cEnc = bands.enc.plane(0).cursor(
-            kiMbOrgX + iCoordinateX as isize,
-            kiMbOrgY + iCoordinateY as isize,
-        );
+        let iBlockX = kiMbOrgX + g_kiCoordinateIdx4x4X[i] as isize;
+        let iBlockY = kiMbOrgY + g_kiCoordinateIdx4x4Y[i] as isize;
 
         //step 2: get predicted mode from neighbor
         let iPredMode = PredIntra4x4Mode(
             &pMbCache.iIntraPredMode,
             g_kuiCache48CountScan4Idx[i] as i32,
         ) as i8;
-        //step 3: collect candidates of iPredMode
-        let iAvailCount = g_kiIntra4AvailCount[kiOffset] as i32;
-        let kpAvailMode = &g_kiIntra4AvailMode[kiOffset];
 
-        let mut iBestMode: i8;
-        let mut iBestCost: i32;
-
-        // Predicts `mode` into `dst_off` of `sMemPredBlk4` and returns its SATD plus
-        // `lambda[iPredMode == g_kiMapModeI4x4[mode]]`.
-        macro_rules! score {
-            ($mode:expr, $dst_off:expr) => {{
-                let m: i8 = $mode;
-                let off: usize = $dst_off;
-                if let (Some(pred_fn), Some(dst)) = (
-                    pFunc.pfGetLumaI4x4Pred.get(m as usize).copied().flatten(),
-                    pMbCache
-                        .sMemPredBlk4
-                        .get_mut(off..)
-                        .and_then(|s| s.first_chunk_mut::<16>()),
-                ) {
-                    pred_fn(dst, &pCurDec);
-                }
-                pfMdCost4x4(
-                    &PlaneCursor::new(&pMbCache.sMemPredBlk4[off..][..16], 0, 4),
-                    &cEnc,
-                ) + lambda[(iPredMode == g_kiMapModeI4x4[m as usize]) as usize]
-            }};
-        }
-        macro_rules! alt_buf {
-            () => {
-                ((1 - iBestPredBufferNum) << 4) as usize
-            };
-        }
-        macro_rules! take_if_better {
-            ($mode:expr, $cost:expr) => {
-                if $cost < iBestCost {
-                    iBestMode = $mode;
-                    iBestCost = $cost;
-                    iBestPredBufferNum = 1 - iBestPredBufferNum;
-                }
-            };
-        }
-
-        if iAvailCount == 9 || iAvailCount == 7 {
-            //I4_PRED_DC(2)
-            iBestMode = I4_PRED_DC;
-            iBestCost = score!(I4_PRED_DC, (iBestPredBufferNum << 4) as usize);
-
-            //I4_PRED_H(1)
-            let iCostH = score!(I4_PRED_H, alt_buf!());
-            take_if_better!(I4_PRED_H, iCostH);
-
-            //I4_PRED_V(0)
-            let iCostV = score!(I4_PRED_V, alt_buf!());
-            take_if_better!(I4_PRED_V, iCostV);
-
-            if iCostV < iCostH {
-                if iAvailCount == 9 {
-                    //indicating whether V is the best fake mode
-                    let mut iBestModeFake = true;
-
-                    //I4_PRED_VR(5) and I4_PRED_VL(7)
-                    let iCostVR = score!(I4_PRED_VR, alt_buf!());
-                    take_if_better!(I4_PRED_VR, iCostVR);
-                    if iCostVR < iCostV {
-                        iBestModeFake = false;
-                    }
-
-                    let iCostVL = score!(I4_PRED_VL, alt_buf!());
-                    take_if_better!(I4_PRED_VL, iCostVL);
-                    if iCostVL < iCostV {
-                        iBestModeFake = false;
-                    }
-
-                    //Vertical Early Determination
-                    if !iBestModeFake {
-                        //Vertical is not the best, go on checking...
-                        //select the best one from VL and VR
-                        if iCostVR < iCostVL {
-                            //I4_PRED_DDR(4)
-                            let iCurCost = score!(I4_PRED_DDR, alt_buf!());
-                            take_if_better!(I4_PRED_DDR, iCurCost);
-                        } else {
-                            //I4_PRED_DDL(3)
-                            let iCurCost = score!(I4_PRED_DDL, alt_buf!());
-                            take_if_better!(I4_PRED_DDL, iCurCost);
-                        }
-                    }
-                } else if iAvailCount == 7 {
-                    let iCurCost = score!(I4_PRED_DDR, alt_buf!());
-                    take_if_better!(I4_PRED_DDR, iCurCost);
-
-                    let iCurCost = score!(I4_PRED_VR, alt_buf!());
-                    take_if_better!(I4_PRED_VR, iCurCost);
-                }
-            } else {
-                //indicating whether H is the best fake mode
-                let mut iBestModeFake = true;
-
-                //I4_PRED_HD(6) and I4_PRED_HU(8)
-                let iCostHD = score!(I4_PRED_HD, alt_buf!());
-                take_if_better!(I4_PRED_HD, iCostHD);
-                if iCostHD < iCostH {
-                    iBestModeFake = false;
-                }
-
-                let iCostHU = score!(I4_PRED_HU, alt_buf!());
-                take_if_better!(I4_PRED_HU, iCostHU);
-                if iCostHU < iCostH {
-                    iBestModeFake = false;
-                }
-
-                if !iBestModeFake {
-                    //Horizontal is not the best, go on checking...
-                    //select the best one from HD and HU
-                    if iCostHD < iCostHU {
-                        //I4_PRED_DDR(4)
-                        let iCurCost = score!(I4_PRED_DDR, alt_buf!());
-                        take_if_better!(I4_PRED_DDR, iCurCost);
-                    } else if iAvailCount == 9 {
-                        //I4_PRED_DDL(3)
-                        let iCurCost = score!(I4_PRED_DDL, alt_buf!());
-                        take_if_better!(I4_PRED_DDL, iCurCost);
-                    }
-                }
+        //step 3 & 4: score available modes and pick the best
+        // In `g_kiIntra4AvailCount`, only offsets 7 (7 modes) and 15 (9 modes) have both
+        // left, top, and top-left neighbours available.
+        let iBestMode: i8;
+        if bMdUsingSad && (kiOffset == 15 || kiOffset == 7) {
+            let pCurDec = bands.rec.plane(0).cursor(iBlockX, iBlockY);
+            let cEnc = bands.enc.plane(0).cursor(iBlockX, iBlockY);
+            let mut sads = kernels::intra_pred::intra_4x4_sad9(&mut preds, &pCurDec, &cEnc);
+            let iBestCost;
+            (iBestMode, iBestCost) =
+                pick_i4x4_fast_mode(&mut sads, iPredMode, lambda, kiOffset == 15);
+            iCosti4x4 += iBestCost;
+            // On early exit the caller discards I4x4 (strict `<`), so `sMemPredBlk4` and
+            // `uiBestPredI4x4Blk4Half` are intentionally left untouched.
+            if iCosti4x4 >= iBestCostLuma {
+                break;
             }
+            pMbCache.sMemPredBlk4[..16].copy_from_slice(&preds[iBestMode as usize]);
+            iBestPredBufferNum = 0;
         } else {
-            iBestCost = i32::MAX;
-            iBestMode = I4_PRED_INVALID;
-            for j in 0..iAvailCount as usize {
-                let iCurMode = kpAvailMode[j];
-                let iCurCost = score!(iCurMode, alt_buf!());
-                take_if_better!(iCurMode, iCurCost);
+            let pCurDec = bands.rec.plane(0).cursor(iBlockX, iBlockY);
+            let cEnc = bands.enc.plane(0).cursor(iBlockX, iBlockY);
+            let iBestCost;
+            (iBestMode, iBestCost) = score_i4x4_fast_slow(
+                pFunc,
+                &pCurDec,
+                &cEnc,
+                iPredMode,
+                lambda,
+                kiOffset,
+                &mut pMbCache.sMemPredBlk4,
+                &mut iBestPredBufferNum,
+            );
+            iCosti4x4 += iBestCost;
+            if iCosti4x4 >= iBestCostLuma {
+                break;
             }
         }
-
         pMbCache.uiBestPredI4x4Blk4Half = iBestPredBufferNum as u8;
-        iCosti4x4 += iBestCost;
-        if iCosti4x4 >= iBestCostLuma {
-            break;
-        }
 
-        //step 5: update pred mode and sample avail cache
+        //step 5: update pred mode and sample avail cache (branchless; entropy coders
+        // only read `iRemIntra4x4PredModeFlag[i]` when `bPrevIntra4x4PredModeFlag[i]` is
+        // false).
         let iFinalMode = g_kiMapModeI4x4[iBestMode as usize];
-        if iPredMode == iFinalMode {
-            pMbCache.bPrevIntra4x4PredModeFlag[i] = true;
-        } else {
-            pMbCache.bPrevIntra4x4PredModeFlag[i] = false;
-            pMbCache.iRemIntra4x4PredModeFlag[i] = if iFinalMode < iPredMode {
-                iFinalMode
-            } else {
-                iFinalMode - 1
-            };
-        }
+        pMbCache.bPrevIntra4x4PredModeFlag[i] = iPredMode == iFinalMode;
+        pMbCache.iRemIntra4x4PredModeFlag[i] = iFinalMode - (iFinalMode > iPredMode) as i8;
         pMbCache.iIntraPredMode[g_kuiCache48CountScan4Idx[i] as usize] = iFinalMode;
         //step 6: encoding I_4x4
         WelsEncRecI4x4Y(pEncCtx, pCurMb, pMbCache, i as u8, bands);
@@ -2189,6 +2330,173 @@ mod tests {
                     (0..16).contains(&v),
                     "g_kiNeighborIntraToI4x4[{r}][{c}] = {v} out of range"
                 );
+            }
+        }
+    }
+
+    /// `pick_i4x4_fast_mode` must reproduce the literal per-mode decision tree's choice,
+    /// cost, and strict-`<` tie-breaks for both 7-mode and 9-mode blocks, and ignore
+    /// `DDL` and `VL` when `iAvailCount == 7`.
+    #[test]
+    fn pick_i4x4_fast_mode_matches_original_tree() {
+        let reference = |sads: &[i32; 9], pred_mode: i8, lambda: [i32; 2], avail: i32| {
+            let score = |m: i8| {
+                sads[m as usize] + lambda[(pred_mode == g_kiMapModeI4x4[m as usize]) as usize]
+            };
+            let mut best_mode = I4_PRED_DC;
+            let mut best_cost = score(I4_PRED_DC);
+            let mut take = |m: i8, c: i32| {
+                if c < best_cost {
+                    best_mode = m;
+                    best_cost = c;
+                }
+            };
+            let cost_h = score(I4_PRED_H);
+            take(I4_PRED_H, cost_h);
+            let cost_v = score(I4_PRED_V);
+            take(I4_PRED_V, cost_v);
+            if cost_v < cost_h {
+                if avail == 9 {
+                    let mut fake = true;
+                    let cost_vr = score(I4_PRED_VR);
+                    take(I4_PRED_VR, cost_vr);
+                    if cost_vr < cost_v {
+                        fake = false;
+                    }
+                    let cost_vl = score(I4_PRED_VL);
+                    take(I4_PRED_VL, cost_vl);
+                    if cost_vl < cost_v {
+                        fake = false;
+                    }
+                    if !fake {
+                        if cost_vr < cost_vl {
+                            take(I4_PRED_DDR, score(I4_PRED_DDR));
+                        } else {
+                            take(I4_PRED_DDL, score(I4_PRED_DDL));
+                        }
+                    }
+                } else {
+                    take(I4_PRED_DDR, score(I4_PRED_DDR));
+                    take(I4_PRED_VR, score(I4_PRED_VR));
+                }
+            } else {
+                let mut fake = true;
+                let cost_hd = score(I4_PRED_HD);
+                take(I4_PRED_HD, cost_hd);
+                if cost_hd < cost_h {
+                    fake = false;
+                }
+                let cost_hu = score(I4_PRED_HU);
+                take(I4_PRED_HU, cost_hu);
+                if cost_hu < cost_h {
+                    fake = false;
+                }
+                if !fake {
+                    if cost_hd < cost_hu {
+                        take(I4_PRED_DDR, score(I4_PRED_DDR));
+                    } else if avail == 9 {
+                        take(I4_PRED_DDL, score(I4_PRED_DDL));
+                    }
+                }
+            }
+            (best_mode, best_cost)
+        };
+
+        let mut s = 0x517C_C1B7_2722_0A95u64;
+        let mut next = || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (s >> 33) as i32
+        };
+        for range in [1i32, 2, 4, 16, 4081] {
+            for _ in 0..500 {
+                let mut sads = [0i32; 9];
+                for v in &mut sads {
+                    *v = next() % range;
+                }
+                let pred_mode = (next() % 9) as i8;
+                let l = next() % 32;
+                let lambda = [l << 2, l];
+                for avail in [7, 9] {
+                    let want = reference(&sads, pred_mode, lambda, avail);
+                    let mut copy = sads;
+                    let got = pick_i4x4_fast_mode(&mut copy, pred_mode, lambda, avail == 9);
+                    assert_eq!(got, want, "avail={avail} pred={pred_mode} sads={sads:?}");
+                    if avail == 7 {
+                        let mut poisoned = sads;
+                        poisoned[I4_PRED_DDL as usize] = -100_000;
+                        poisoned[I4_PRED_VL as usize] = -100_000;
+                        assert_eq!(
+                            pick_i4x4_fast_mode(&mut poisoned, pred_mode, lambda, false),
+                            want,
+                            "avail=7 consulted DDL or VL"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// `pick_i4x4_full_mode` must match `g_kiIntra4AvailMode[offset]` linear scan and
+    /// strict-`<` tie-breaks for offsets 7, 11, and 15 (the only offsets with count >= 6),
+    /// and never consult unavailable modes.
+    #[test]
+    fn pick_i4x4_full_mode_matches_avail_table() {
+        for (offset, &count) in g_kiIntra4AvailCount.iter().enumerate() {
+            assert_eq!(count >= 6, matches!(offset, 7 | 11 | 15), "offset={offset}");
+        }
+        let mut s = 0x243F_6A88_85A3_08D3u64;
+        let mut next = || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (s >> 33) as i32
+        };
+        for range in [1i32, 2, 4, 16, 16321] {
+            for _ in 0..500 {
+                let mut satds = [0i32; 9];
+                for v in &mut satds {
+                    *v = next() % range;
+                }
+                let pred_mode = (next() % 9) as i8;
+                let l = next() % 32;
+                let lambda = [l << 2, l];
+                for offset in [7usize, 11, 15] {
+                    let count = g_kiIntra4AvailCount[offset] as usize;
+                    let mut want_m = g_kiIntra4AvailMode[offset][0];
+                    let mut want_c = i32::MAX;
+                    for &m in &g_kiIntra4AvailMode[offset][..count] {
+                        let c = satds[m as usize] + lambda[(pred_mode == m) as usize];
+                        if c < want_c {
+                            want_m = m;
+                            want_c = c;
+                        }
+                    }
+                    let tr = (offset & 8) != 0;
+                    let tl = (offset & 4) != 0;
+                    let mut copy = satds;
+                    assert_eq!(
+                        pick_i4x4_full_mode(&mut copy, pred_mode, lambda, tr, tl),
+                        (want_m, want_c),
+                        "offset={offset} pred={pred_mode} satds={satds:?}"
+                    );
+                    let mut poisoned = satds;
+                    if !tr {
+                        poisoned[I4_PRED_DDL as usize] = -100_000;
+                        poisoned[I4_PRED_VL as usize] = -100_000;
+                    }
+                    if !tl {
+                        poisoned[I4_PRED_DDR as usize] = -100_000;
+                        poisoned[I4_PRED_VR as usize] = -100_000;
+                        poisoned[I4_PRED_HD as usize] = -100_000;
+                    }
+                    assert_eq!(
+                        pick_i4x4_full_mode(&mut poisoned, pred_mode, lambda, tr, tl),
+                        (want_m, want_c),
+                        "offset={offset} consulted unavailable mode"
+                    );
+                }
             }
         }
     }

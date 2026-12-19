@@ -333,44 +333,21 @@ fn satd_4x4_modes(
 }
 
 #[inline(always)]
-pub fn intra_4x4_combined3_satd(
-    pred: &mut [u8; 16],
+pub fn intra_4x4_sad9(
+    preds: &mut [[u8; 16]; 9],
     rec: &PlaneCursor<'_>,
     enc: &PlaneCursor<'_>,
-    lambda_dc: i32,
-    lambda_h: i32,
-    lambda_v: i32,
-) -> (i8, i32) {
-    let top = rec.row_n::<4>(-1, 0);
-    let left = [rec.at(-1, 0), rec.at(-1, 1), rec.at(-1, 2), rec.at(-1, 3)];
-    let ht = hdm4_1d(top[0] as i32, top[1] as i32, top[2] as i32, top[3] as i32);
-    let hl = hdm4_1d(
-        left[0] as i32,
-        left[1] as i32,
-        left[2] as i32,
-        left[3] as i32,
-    );
-    let dc_val = ((ht[0] + hl[0] + 4) >> 3) as u8;
+) -> [i32; 9] {
+    crate::common::intra_pred_common::i4x4_sad9_scalar(preds, rec, enc)
+}
 
-    let (satd_v, satd_h, satd_dc) = satd_4x4_modes(enc, 0, 0, &ht, &hl, (dc_val as i32) << 4);
-    let cost_dc = satd_dc + lambda_dc;
-    let cost_h = satd_h + lambda_h;
-    let cost_v = satd_v + lambda_v;
-
-    if cost_dc <= cost_h && cost_dc <= cost_v {
-        pred.fill(dc_val);
-        (2i8, cost_dc)
-    } else if cost_h <= cost_v {
-        for y in 0..4 {
-            pred[y * 4..(y + 1) * 4].fill(left[y]);
-        }
-        (1i8, cost_h)
-    } else {
-        for y in 0..4 {
-            pred[y * 4..(y + 1) * 4].copy_from_slice(&top);
-        }
-        (0i8, cost_v)
-    }
+#[inline(always)]
+pub fn intra_4x4_satd9(
+    preds: &mut [[u8; 16]; 9],
+    rec: &PlaneCursor<'_>,
+    enc: &PlaneCursor<'_>,
+) -> [i32; 9] {
+    crate::common::intra_pred_common::i4x4_satd9_scalar(preds, rec, enc)
 }
 
 #[inline(always)]

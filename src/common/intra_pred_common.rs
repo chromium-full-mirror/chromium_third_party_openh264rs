@@ -37,7 +37,7 @@
 #![forbid(unsafe_code)]
 
 use crate::common::macros::WelsClip1;
-use crate::safe::plane::{BlockRows, PlaneCursorMut, RefSamples};
+use crate::safe::plane::{BlockRows, PlaneCursor, PlaneCursorMut, RefSamples};
 
 // ============================================================================
 // Output seam (`PredOut`) and neighbour helpers
@@ -554,6 +554,247 @@ pub(crate) fn i4x4_hu<S: RefSamples>(src: &S) -> [u8; 16] {
     [
         hu0, hu1, hu2, hu3, hu2, hu3, hu4, hu5, hu4, hu5, l3, l3, l3, l3, l3, l3,
     ]
+}
+
+/// Loads the 13 boundary neighbours of `rec` (`(-1..8, -1)` and `(-1, 0..4)`) and the
+/// packed 4x4 source block `(0..4, 0..4)` of `enc`, writing all nine standard I4x4 luma
+/// prediction blocks into `preds`.
+#[allow(dead_code)] // Shared by `i4x4_sad9_scalar` and `i4x4_satd9_scalar`.
+#[inline(always)]
+fn i4x4_fill_preds9_and_src(
+    preds: &mut [[u8; 16]; 9],
+    rec: &PlaneCursor<'_>,
+    enc: &PlaneCursor<'_>,
+) -> [u8; 16] {
+    let [lt, t0, t1, t2, t3, t4, t5, t6, t7] = rec.row_n::<9>(-1, -1);
+    let [l0, l1, l2, l3] = read_col1::<4, _>(rec, 0, -1);
+    let enc_span = enc.span::<4, 4>(0, 0);
+    let (q, st) = enc_span.all_1_quad::<4>();
+    let (e0, e1, e2, e3) = <PlaneCursor<'_> as RefSamples>::Span::read_quad::<4>(q, st);
+    let src = [
+        e0[0], e0[1], e0[2], e0[3], e1[0], e1[1], e1[2], e1[3], e2[0], e2[1], e2[2], e2[3], e3[0],
+        e3[1], e3[2], e3[3],
+    ];
+    let e = [
+        l3, l3, l2, l1, l0, lt, t0, t1, t2, t3, t4, t5, t6, t7, t7, t7,
+    ];
+    let p = |i: usize| ((e[i] as i32 + e[i + 1] as i32 + 1) >> 1) as u8;
+    let f = |i: usize| ((e[i] as i32 + (e[i + 1] as i32) * 2 + e[i + 2] as i32 + 2) >> 2) as u8;
+    let dc = ((t0 as i32
+        + t1 as i32
+        + t2 as i32
+        + t3 as i32
+        + l0 as i32
+        + l1 as i32
+        + l2 as i32
+        + l3 as i32
+        + 4)
+        >> 3) as u8;
+    *preds = [
+        // 0: V
+        [
+            t0, t1, t2, t3, t0, t1, t2, t3, t0, t1, t2, t3, t0, t1, t2, t3,
+        ],
+        // 1: H
+        [
+            l0, l0, l0, l0, l1, l1, l1, l1, l2, l2, l2, l2, l3, l3, l3, l3,
+        ],
+        // 2: DC
+        [dc; 16],
+        // 3: DDL
+        [
+            f(6),
+            f(7),
+            f(8),
+            f(9),
+            f(7),
+            f(8),
+            f(9),
+            f(10),
+            f(8),
+            f(9),
+            f(10),
+            f(11),
+            f(9),
+            f(10),
+            f(11),
+            f(12),
+        ],
+        // 4: DDR
+        [
+            f(4),
+            f(5),
+            f(6),
+            f(7),
+            f(3),
+            f(4),
+            f(5),
+            f(6),
+            f(2),
+            f(3),
+            f(4),
+            f(5),
+            f(1),
+            f(2),
+            f(3),
+            f(4),
+        ],
+        // 5: VR
+        [
+            p(5),
+            p(6),
+            p(7),
+            p(8),
+            f(4),
+            f(5),
+            f(6),
+            f(7),
+            f(3),
+            p(5),
+            p(6),
+            p(7),
+            f(2),
+            f(4),
+            f(5),
+            f(6),
+        ],
+        // 6: HD
+        [
+            p(4),
+            f(4),
+            f(5),
+            f(6),
+            p(3),
+            f(3),
+            p(4),
+            f(4),
+            p(2),
+            f(2),
+            p(3),
+            f(3),
+            p(1),
+            f(1),
+            p(2),
+            f(2),
+        ],
+        // 7: VL
+        [
+            p(6),
+            p(7),
+            p(8),
+            p(9),
+            f(6),
+            f(7),
+            f(8),
+            f(9),
+            p(7),
+            p(8),
+            p(9),
+            p(10),
+            f(7),
+            f(8),
+            f(9),
+            f(10),
+        ],
+        // 8: HU
+        [
+            p(3),
+            f(2),
+            p(2),
+            f(1),
+            p(2),
+            f(1),
+            p(1),
+            f(0),
+            p(1),
+            f(0),
+            p(0),
+            p(0),
+            p(0),
+            p(0),
+            p(0),
+            p(0),
+        ],
+    ];
+    src
+}
+
+/// Computes all nine standard I4x4 luma prediction blocks and their raw 4x4 SADs
+/// (without lambda), indexed by mode (`V=0, H=1, DC=2, DDL=3, DDR=4, VR=5, HD=6, VL=7,
+/// HU=8`).
+///
+/// Writes each packed 4x4 prediction into `preds[mode]` so the caller can copy the
+/// winning block directly without an indirect predictor call or re-reading `rec`.
+///
+/// Reads the 13 boundary neighbours of `rec` — `(-1..8, -1)` (top-left corner plus eight
+/// top samples) and `(-1, 0..4)` (four left samples) — and the 4x4 source block `(0..4,
+/// 0..4)` of `enc`. For 7-mode blocks where top-right samples are logically unavailable,
+/// `DDL` and `VL` are still computed from `(4..8, -1)` (covered by the encoder plane's
+/// horizontal padding) and ignored by the caller.
+#[allow(dead_code)] // Scalar backend for `simd::scalar`, non-SSSE3 x86, and SIMD parity tests.
+#[inline(always)]
+pub fn i4x4_sad9_scalar(
+    preds: &mut [[u8; 16]; 9],
+    rec: &PlaneCursor<'_>,
+    enc: &PlaneCursor<'_>,
+) -> [i32; 9] {
+    let src = i4x4_fill_preds9_and_src(preds, rec, enc);
+    let mut out = [0i32; 9];
+    for m in 0..9 {
+        let mut s = 0i32;
+        for k in 0..16 {
+            s += (preds[m][k] as i32 - src[k] as i32).abs();
+        }
+        out[m] = s;
+    }
+    out
+}
+
+/// Computes all nine standard I4x4 luma prediction blocks and their raw 4x4 Hadamard
+/// SATDs (without lambda), indexed by mode (`V=0, H=1, DC=2, DDL=3, DDR=4, VR=5, HD=6,
+/// VL=7, HU=8`).
+///
+/// Matches [`crate::encoder::sample::satd_4x4`] on every mode and writes each packed 4x4
+/// prediction into `preds[mode]`. Reads the same 13 boundary neighbours of `rec`
+/// (`(-1..8, -1)` and `(-1, 0..4)`) and 4x4 block `(0..4, 0..4)` of `enc` as
+/// [`i4x4_sad9_scalar`]. For 6-mode (`kiOffset == 11`, top-left unavailable) and 7-mode
+/// (`kiOffset == 7`, top-right unavailable) blocks, the unavailable modes are still
+/// computed from in-bounds padding and ignored by the caller.
+#[allow(dead_code)] // Scalar backend for `simd::scalar`, non-SSSE3 x86, and SIMD parity tests.
+#[inline(always)]
+pub fn i4x4_satd9_scalar(
+    preds: &mut [[u8; 16]; 9],
+    rec: &PlaneCursor<'_>,
+    enc: &PlaneCursor<'_>,
+) -> [i32; 9] {
+    let src = i4x4_fill_preds9_and_src(preds, rec, enc);
+    let mut out = [0i32; 9];
+    for m in 0..9 {
+        let p = &preds[m];
+        let mut mix = [[0i32; 4]; 4];
+        for r in 0..4 {
+            let o = r * 4;
+            let d0 = p[o] as i32 - src[o] as i32;
+            let d1 = p[o + 1] as i32 - src[o + 1] as i32;
+            let d2 = p[o + 2] as i32 - src[o + 2] as i32;
+            let d3 = p[o + 3] as i32 - src[o + 3] as i32;
+            let s0 = d0 + d2;
+            let s1 = d1 + d3;
+            let s2 = d0 - d2;
+            let s3 = d1 - d3;
+            mix[r] = [s0 + s1, s2 + s3, s2 - s3, s0 - s1];
+        }
+        let mut satd = 0i32;
+        for c in 0..4 {
+            let s0 = mix[0][c] + mix[2][c];
+            let s1 = mix[1][c] + mix[3][c];
+            let s2 = mix[0][c] - mix[2][c];
+            let s3 = mix[1][c] - mix[3][c];
+            satd += (s0 + s1).abs() + (s2 + s3).abs() + (s2 - s3).abs() + (s0 - s1).abs();
+        }
+        out[m] = (satd + 1) >> 1;
+    }
+    out
 }
 
 // ============================================================================

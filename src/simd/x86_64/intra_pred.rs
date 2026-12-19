@@ -18,18 +18,18 @@
 
 use super::arch::*;
 
-use super::lanes::{ld8, ld16, st16, st32, to8, to16};
+use super::lanes::{ld4, ld8, ld16, st16, st32, to8, to16};
 use super::sse2_token;
 use crate::common::intra_pred_common::{
     Packed, PredOut, chroma_dc_quads_from_sums, chroma_dc_rows, chroma_plane_coeffs,
     fill_chroma_dc_rows, fill_rows, hdm4_u8x4_scaled4, i4x4_dc_mean, i4x4_ddl_from_top, i4x4_ddr,
-    i4x4_hd, i4x4_hu, i4x4_vl_from_top, i4x4_vr, i16x16_plane_coeffs, pred_h, pred_h_in_place,
-    pred_v, pred_v_in_place, put4, read_col1,
+    i4x4_hd, i4x4_hu, i4x4_sad9_scalar, i4x4_satd9_scalar, i4x4_vl_from_top, i4x4_vr,
+    i16x16_plane_coeffs, pred_h, pred_h_in_place, pred_v, pred_v_in_place, put4, read_col1,
 };
 use crate::safe::plane::{BlockRows, PlaneCursor, PlaneCursorMut, RefSamples};
 use crate::simd::{
     simd_entry,
-    tokens::{Avx2Token, Sse2Token},
+    tokens::{Avx2Token, Sse2Token, Ssse3Token},
 };
 
 // ============================================================================
@@ -1018,86 +1018,6 @@ fn write_chroma_pred_avx2(
 }
 
 simd_entry! {
-    #[target_feature(enable = "sse2")]
-    fn intra_4x4_combined3_satd_sse2(
-        pred: &mut [u8; 16],
-        rec: &PlaneCursor<'_>,
-        enc: &PlaneCursor<'_>,
-        lambda_dc: i32,
-        lambda_h: i32,
-        lambda_v: i32,
-        _token: Sse2Token,
-    ) -> (i8, i32) {
-        let top = rec.row_n::<4>(-1, 0);
-        let left = read_col1::<4, _>(rec, 0, -1);
-        let enc_span = enc.span::<4, 4>(0, 0);
-        let (q, st) = enc_span.all_1_quad::<4>();
-        let (e0, e1, e2, e3) = EncSpan::read_quad::<4>(q, st);
-
-        let zero = _mm_setzero_si128();
-        let p02 = _mm_set_epi32(0, 0, i32::from_ne_bytes(e2), i32::from_ne_bytes(e0));
-        let p13 = _mm_set_epi32(0, 0, i32::from_ne_bytes(e3), i32::from_ne_bytes(e1));
-        let r02 = _mm_unpacklo_epi8(p02, zero);
-        let r13 = _mm_unpacklo_epi8(p13, zero);
-
-        let s01 = _mm_add_epi16(r02, r13);
-        let d01 = _mm_sub_epi16(r02, r13);
-        let vlo = _mm_unpacklo_epi64(s01, d01);
-        let vhi = _mm_unpackhi_epi64(s01, d01);
-        let v02 = _mm_add_epi16(vlo, vhi);
-        let v13 = _mm_sub_epi16(vlo, vhi);
-
-        let t0 = _mm_unpacklo_epi16(v02, v13);
-        let t1 = _mm_unpackhi_epi16(v02, v13);
-        let col01 = _mm_unpacklo_epi32(t0, t1);
-        let col23 = _mm_unpackhi_epi32(t0, t1);
-
-        let cs = _mm_add_epi16(col01, col23);
-        let cd = _mm_sub_epi16(col01, col23);
-        let clo = _mm_unpacklo_epi64(cs, cd);
-        let chi = _mm_unpackhi_epi64(cs, cd);
-        let f02 = _mm_add_epi16(clo, chi);
-        let f13 = _mm_sub_epi16(clo, chi);
-
-        let (sum_t, ht) = hdm4_u8x4_scaled4(top);
-        let (sum_l, hl) = hdm4_u8x4_scaled4(left);
-        let dc_val = ((sum_t + sum_l + 4) >> 3) as u8;
-
-        let v_sub_02 = _mm_setr_epi16(ht[0], 0, 0, 0, ht[1], 0, 0, 0);
-        let v_sub_13 = _mm_setr_epi16(ht[2], 0, 0, 0, ht[3], 0, 0, 0);
-        let h_sub_02 = _mm_setr_epi16(hl[0], hl[1], hl[2], hl[3], 0, 0, 0, 0);
-        let dc_sub_02 = _mm_cvtsi32_si128((dc_val as i32) << 4);
-
-        let abs_f13 = abs_epi16_sse2(f13, zero);
-        let vec_v = _mm_add_epi16(
-            abs_epi16_sse2(_mm_sub_epi16(f02, v_sub_02), zero),
-            abs_epi16_sse2(_mm_sub_epi16(f13, v_sub_13), zero),
-        );
-        let vec_h = _mm_add_epi16(abs_epi16_sse2(_mm_sub_epi16(f02, h_sub_02), zero), abs_f13);
-        let vec_dc = _mm_add_epi16(abs_epi16_sse2(_mm_sub_epi16(f02, dc_sub_02), zero), abs_f13);
-
-        let satd_v = sum_pos_i16_8(vec_v) >> 1;
-        let satd_h = sum_pos_i16_8(vec_h) >> 1;
-        let satd_dc = sum_pos_i16_8(vec_dc) >> 1;
-
-        let cost_dc = satd_dc + lambda_dc;
-        let cost_h = satd_h + lambda_h;
-        let cost_v = satd_v + lambda_v;
-
-        if cost_dc <= cost_h && cost_dc <= cost_v {
-            st16(pred, _mm_set1_epi8(dc_val as i8));
-            (2i8, cost_dc)
-        } else if cost_h <= cost_v {
-            let l_pack = _mm_cvtsi32_si128(i32::from_ne_bytes(left));
-            let l_16 = _mm_unpacklo_epi8(l_pack, l_pack);
-            st16(pred, _mm_unpacklo_epi16(l_16, l_16));
-            (1i8, cost_h)
-        } else {
-            st16(pred, _mm_set1_epi32(i32::from_ne_bytes(top)));
-            (0i8, cost_v)
-        }
-    }
-
     #[target_feature(enable = "avx2")]
     fn intra_16x16_combined3_satd_avx2(
         pred: &mut [u8; 256],
@@ -1816,20 +1736,258 @@ simd_entry! {
     }
 }
 
-/// Combined 3-mode (DC, Horizontal, Vertical) 4x4 Intra Prediction and SATD evaluation
-/// using SSE2.
+/// Shuffle tables for [`intra_4x4_sad9_ssse3`] and [`intra_4x4_satd9_ssse3`].
 ///
-/// Replaces upstream's `WelsSampleSatdThree4x4_sse2` (`codec/common/x86/satd_sad.asm`).
-#[inline(always)]
-pub fn intra_4x4_combined3_satd(
-    pred: &mut [u8; 16],
+/// `edge = [l3, l3, l2, l1, l0, lt, t0, t1, t2, t3, t4, t5, t6, t7, t7, t7]`.
+/// `two[i] = (edge[i] + edge[i + 1] + 1) >> 1` and
+/// `three[i] = (edge[i] + 2 * edge[i + 1] + edge[i + 2] + 2) >> 2`.
+/// `pshufb` masks select from `edge` (`H`), `three` (`DDL`, `DDR`),
+/// `[two[0..8], three[0..8]]` (`HD`, `HU`), `[two[5..13], three[2..10]]` (`VR`),
+/// and `[two[6..14], three[6..14]]` (`VL`).
+static I4_PRED9_SSSE3_EDGE_IDX: [u8; 16] = [0, 0, 1, 2, 3, 4, 8, 9, 10, 11, 12, 13, 14, 15, 15, 15];
+static I4_PRED9_SSSE3_H_IDX: [u8; 16] = [4, 4, 4, 4, 3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1];
+static I4_PRED9_SSSE3_DDL_IDX: [u8; 16] = [6, 7, 8, 9, 7, 8, 9, 10, 8, 9, 10, 11, 9, 10, 11, 12];
+static I4_PRED9_SSSE3_DDR_IDX: [u8; 16] = [4, 5, 6, 7, 3, 4, 5, 6, 2, 3, 4, 5, 1, 2, 3, 4];
+static I4_PRED9_SSSE3_VR_IDX: [u8; 16] = [0, 1, 2, 3, 10, 11, 12, 13, 9, 0, 1, 2, 8, 10, 11, 12];
+static I4_PRED9_SSSE3_HD_IDX: [u8; 16] = [4, 12, 13, 14, 3, 11, 4, 12, 2, 10, 3, 11, 1, 9, 2, 10];
+static I4_PRED9_SSSE3_VL_IDX: [u8; 16] = [0, 1, 2, 3, 8, 9, 10, 11, 1, 2, 3, 4, 9, 10, 11, 12];
+static I4_PRED9_SSSE3_HU_IDX: [u8; 16] = [3, 10, 2, 9, 2, 9, 1, 8, 1, 8, 0, 0, 0, 0, 0, 0];
+
+/// Expands the shared 13-neighbour load, filtered edges, and nine SSSE3 (`pshufb`)
+/// 16-byte predictions inline into a `#[target_feature(enable = "ssse3")]` kernel (a `fn`
+/// cannot carry `#[inline(always)]` with `#[target_feature]`, and returning 160 bytes by
+/// value would otherwise spill through an out-of-line `sret` call).
+macro_rules! i4x4_preds9_ssse3 {
+    ($preds:expr, $rec:expr, $enc:expr) => {{
+        let preds: &mut [[u8; 16]; 9] = $preds;
+        let rec: &PlaneCursor<'_> = $rec;
+        let enc: &PlaneCursor<'_> = $enc;
+        let top9 = rec.row_n::<9>(-1, -1);
+        let lt = top9[0];
+        // Read `t0..t3` and `t4..t7` as two 4-byte loads matching `WelsEncRecI4x4Y`'s
+        // 4-byte stores so LLVM doesn't split `row_n::<9>` across the `lt | t0` or
+        // `t3 | t4` block boundaries (STLF stall), and compute `dc` in SIMD via `psadbw`
+        // so `t0..t3` never drop back into GPRs.
+        let t03 = ld4(&top9[1..5]);
+        let t47 = ld4(&top9[5..9]);
+        let [l0, l1, l2, l3] = read_col1::<4, _>(rec, 0, -1);
+        let enc_span = enc.span::<4, 4>(0, 0);
+        let (q, st) = enc_span.all_1_quad::<4>();
+        let (e0, e1, e2, e3) = EncSpan::read_quad::<4>(q, st);
+        let src = _mm_setr_epi32(
+            i32::from_ne_bytes(e0),
+            i32::from_ne_bytes(e1),
+            i32::from_ne_bytes(e2),
+            i32::from_ne_bytes(e3),
+        );
+
+        let left_lo = ld8(&[l3, l2, l1, l0, lt, 0, 0, 0]);
+        let raw_edge = _mm_unpacklo_epi64(left_lo, _mm_unpacklo_epi32(t03, t47));
+        let edge = _mm_shuffle_epi8(raw_edge, ld16(&I4_PRED9_SSSE3_EDGE_IDX));
+        let s1 = _mm_srli_si128::<1>(edge);
+        let s2 = _mm_srli_si128::<2>(edge);
+        let two = _mm_avg_epu8(edge, s1);
+        // `floor((a + c) / 2) = pavgb(a, c) - ((a ^ c) & 1)`; then
+        // `pavgb(floor((a + c) / 2), b) == (a + 2b + c + 2) >> 2` exactly.
+        let ac_lo = _mm_sub_epi8(
+            _mm_avg_epu8(edge, s2),
+            _mm_and_si128(_mm_xor_si128(edge, s2), _mm_set1_epi8(1)),
+        );
+        let three = _mm_avg_epu8(ac_lo, s1);
+
+        let zero = _mm_setzero_si128();
+        let dc_sum = _mm_sad_epu8(_mm_unpacklo_epi32(t03, left_lo), zero);
+        let dc = _mm_shuffle_epi8(
+            _mm_srli_epi16::<3>(_mm_add_epi16(dc_sum, _mm_set1_epi16(4))),
+            zero,
+        );
+
+        let pf_lo = _mm_unpacklo_epi64(two, three);
+        let pf_vr = _mm_unpacklo_epi64(_mm_srli_si128::<5>(two), _mm_srli_si128::<2>(three));
+        let pf_vl = _mm_unpacklo_epi64(_mm_srli_si128::<6>(two), _mm_srli_si128::<6>(three));
+
+        let p = [
+            _mm_shuffle_epi32::<0>(t03),
+            _mm_shuffle_epi8(edge, ld16(&I4_PRED9_SSSE3_H_IDX)),
+            dc,
+            _mm_shuffle_epi8(three, ld16(&I4_PRED9_SSSE3_DDL_IDX)),
+            _mm_shuffle_epi8(three, ld16(&I4_PRED9_SSSE3_DDR_IDX)),
+            _mm_shuffle_epi8(pf_vr, ld16(&I4_PRED9_SSSE3_VR_IDX)),
+            _mm_shuffle_epi8(pf_lo, ld16(&I4_PRED9_SSSE3_HD_IDX)),
+            _mm_shuffle_epi8(pf_vl, ld16(&I4_PRED9_SSSE3_VL_IDX)),
+            _mm_shuffle_epi8(pf_lo, ld16(&I4_PRED9_SSSE3_HU_IDX)),
+        ];
+        st16(&mut preds[0], p[0]);
+        st16(&mut preds[1], p[1]);
+        st16(&mut preds[2], p[2]);
+        st16(&mut preds[3], p[3]);
+        st16(&mut preds[4], p[4]);
+        st16(&mut preds[5], p[5]);
+        st16(&mut preds[6], p[6]);
+        st16(&mut preds[7], p[7]);
+        st16(&mut preds[8], p[8]);
+        (p, src)
+    }};
+}
+
+/// Exact 4x4 2D Hadamard SATD of a packed `pred` block against unpacked `src_lo`/`src_hi`,
+/// replacing the final horizontal butterfly stage with `|a + b| + |a - b| = 2 max(|a|, |b|)`.
+#[inline]
+#[target_feature(enable = "ssse3")]
+fn satd4x4_ssse3(pred: __m128i, src_lo: __m128i, src_hi: __m128i, zero: __m128i) -> i32 {
+    let d01 = _mm_sub_epi16(_mm_unpacklo_epi8(pred, zero), src_lo);
+    let d23 = _mm_sub_epi16(_mm_unpackhi_epi8(pred, zero), src_hi);
+
+    let s = _mm_add_epi16(d01, d23);
+    let d = _mm_sub_epi16(d01, d23);
+    let x = _mm_unpacklo_epi64(s, d);
+    let y = _mm_unpackhi_epi64(s, d);
+    let v4 = _mm_add_epi16(x, y);
+    let v5 = _mm_sub_epi16(x, y);
+
+    let t1 = _mm_unpacklo_epi16(v4, v5);
+    let t2 = _mm_unpackhi_epi16(v4, v5);
+    let c01 = _mm_unpacklo_epi32(t1, t2);
+    let c23 = _mm_unpackhi_epi32(t1, t2);
+    let p = _mm_add_epi16(c01, c23);
+    let q = _mm_sub_epi16(c01, c23);
+
+    let ev = _mm_abs_epi16(_mm_unpacklo_epi64(p, q));
+    let od = _mm_abs_epi16(_mm_unpackhi_epi64(p, q));
+    sum_pos_i16_8(_mm_max_epi16(ev, od))
+}
+
+simd_entry! {
+    /// Fused 9-mode 4x4 intra SAD using SSSE3 (`pshufb`) and SSE2 (`psadbw`).
+    #[target_feature(enable = "ssse3")]
+    fn intra_4x4_sad9_ssse3(
+        preds: &mut [[u8; 16]; 9],
+        rec: &PlaneCursor<'_>,
+        enc: &PlaneCursor<'_>,
+        _token: Ssse3Token,
+    ) -> [i32; 9] {
+        let (p, src) = i4x4_preds9_ssse3!(preds, rec, enc);
+
+        // Each `psadbw` yields `[lo (u16), 0, 0, 0, hi (u16), 0, 0, 0]` with `lo, hi <= 2040`.
+        // Pack four modes into `[lo0..lo3, hi0..hi3]` and add the two halves to get `[sad0..sad3]`.
+        let d0 = _mm_sad_epu8(p[0], src);
+        let d1 = _mm_sad_epu8(p[1], src);
+        let d2 = _mm_sad_epu8(p[2], src);
+        let d3 = _mm_sad_epu8(p[3], src);
+        let p01 = _mm_or_si128(d0, _mm_slli_si128::<2>(d1));
+        let p23 = _mm_or_si128(d2, _mm_slli_si128::<2>(d3));
+        let p03 = _mm_or_si128(p01, _mm_slli_si128::<4>(p23));
+        let s03 = _mm_add_epi16(p03, _mm_srli_si128::<8>(p03));
+
+        let d4 = _mm_sad_epu8(p[4], src);
+        let d5 = _mm_sad_epu8(p[5], src);
+        let d6 = _mm_sad_epu8(p[6], src);
+        let d7 = _mm_sad_epu8(p[7], src);
+        let p45 = _mm_or_si128(d4, _mm_slli_si128::<2>(d5));
+        let p67 = _mm_or_si128(d6, _mm_slli_si128::<2>(d7));
+        let p47 = _mm_or_si128(p45, _mm_slli_si128::<4>(p67));
+        let s47 = _mm_add_epi16(p47, _mm_srli_si128::<8>(p47));
+
+        let d8 = _mm_sad_epu8(p[8], src);
+        let sad8 = _mm_cvtsi128_si32(_mm_add_epi32(d8, _mm_srli_si128::<8>(d8)));
+
+        [
+            _mm_extract_epi16(s03, 0),
+            _mm_extract_epi16(s03, 1),
+            _mm_extract_epi16(s03, 2),
+            _mm_extract_epi16(s03, 3),
+            _mm_extract_epi16(s47, 0),
+            _mm_extract_epi16(s47, 1),
+            _mm_extract_epi16(s47, 2),
+            _mm_extract_epi16(s47, 3),
+            sad8,
+        ]
+    }
+
+    /// Fused 9-mode 4x4 intra SATD using SSSE3 (`pshufb`, `pabsw`) and SSE2.
+    #[target_feature(enable = "ssse3")]
+    fn intra_4x4_satd9_ssse3(
+        preds: &mut [[u8; 16]; 9],
+        rec: &PlaneCursor<'_>,
+        enc: &PlaneCursor<'_>,
+        _token: Ssse3Token,
+    ) -> [i32; 9] {
+        let (p, src) = i4x4_preds9_ssse3!(preds, rec, enc);
+        let zero = _mm_setzero_si128();
+        let src_lo = _mm_unpacklo_epi8(src, zero);
+        let src_hi = _mm_unpackhi_epi8(src, zero);
+        [
+            satd4x4_ssse3(p[0], src_lo, src_hi, zero),
+            satd4x4_ssse3(p[1], src_lo, src_hi, zero),
+            satd4x4_ssse3(p[2], src_lo, src_hi, zero),
+            satd4x4_ssse3(p[3], src_lo, src_hi, zero),
+            satd4x4_ssse3(p[4], src_lo, src_hi, zero),
+            satd4x4_ssse3(p[5], src_lo, src_hi, zero),
+            satd4x4_ssse3(p[6], src_lo, src_hi, zero),
+            satd4x4_ssse3(p[7], src_lo, src_hi, zero),
+            satd4x4_ssse3(p[8], src_lo, src_hi, zero),
+        ]
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn i4x4_sad9_scalar_fallback(
+    preds: &mut [[u8; 16]; 9],
     rec: &PlaneCursor<'_>,
     enc: &PlaneCursor<'_>,
-    lambda_dc: i32,
-    lambda_h: i32,
-    lambda_v: i32,
-) -> (i8, i32) {
-    intra_4x4_combined3_satd_sse2(pred, rec, enc, lambda_dc, lambda_h, lambda_v, sse2_token())
+) -> [i32; 9] {
+    i4x4_sad9_scalar(preds, rec, enc)
+}
+
+#[cold]
+#[inline(never)]
+fn i4x4_satd9_scalar_fallback(
+    preds: &mut [[u8; 16]; 9],
+    rec: &PlaneCursor<'_>,
+    enc: &PlaneCursor<'_>,
+) -> [i32; 9] {
+    i4x4_satd9_scalar(preds, rec, enc)
+}
+
+/// Computes all nine standard I4x4 luma prediction blocks and their raw 4x4 SADs
+/// (without lambda), indexed by mode (`V=0, H=1, DC=2, DDL=3, DDR=4, VR=5, HD=6, VL=7,
+/// HU=8`).
+///
+/// Writes each packed 4x4 prediction into `preds[mode]`. Uses SSSE3 (`pshufb`) when
+/// available, falling back to [`i4x4_sad9_scalar`] otherwise. Reads `rec` at `(-1..8,
+/// -1)` and `(-1, 0..4)` and `enc` at `(0..4, 0..4)`.
+#[inline(always)]
+pub fn intra_4x4_sad9(
+    preds: &mut [[u8; 16]; 9],
+    rec: &PlaneCursor<'_>,
+    enc: &PlaneCursor<'_>,
+) -> [i32; 9] {
+    if let Some(token) = Ssse3Token::try_fast_enabled() {
+        intra_4x4_sad9_ssse3(preds, rec, enc, token)
+    } else {
+        i4x4_sad9_scalar_fallback(preds, rec, enc)
+    }
+}
+
+/// Computes all nine standard I4x4 luma prediction blocks and their raw 4x4 Hadamard
+/// SATDs (without lambda), indexed by mode (`V=0, H=1, DC=2, DDL=3, DDR=4, VR=5, HD=6,
+/// VL=7, HU=8`).
+///
+/// Writes each packed 4x4 prediction into `preds[mode]`. Uses SSSE3 (`pshufb`, `pabsw`)
+/// when available, falling back to [`i4x4_satd9_scalar`] otherwise. Reads `rec` at
+/// `(-1..8, -1)` and `(-1, 0..4)` and `enc` at `(0..4, 0..4)`.
+#[inline(always)]
+pub fn intra_4x4_satd9(
+    preds: &mut [[u8; 16]; 9],
+    rec: &PlaneCursor<'_>,
+    enc: &PlaneCursor<'_>,
+) -> [i32; 9] {
+    if let Some(token) = Ssse3Token::try_fast_enabled() {
+        intra_4x4_satd9_ssse3(preds, rec, enc, token)
+    } else {
+        i4x4_satd9_scalar_fallback(preds, rec, enc)
+    }
 }
 
 /// Combined 3-mode (Vertical, Horizontal, DC) 16x16 Intra Prediction and SATD evaluation.
@@ -2065,44 +2223,6 @@ mod tests {
         p
     }
 
-    fn reference_4x4_combined3_satd(
-        pred: &mut [u8; 16],
-        rec: &PlaneCursor<'_>,
-        enc: &PlaneCursor<'_>,
-        lambda_dc: i32,
-        lambda_h: i32,
-        lambda_v: i32,
-    ) -> (i8, i32) {
-        let mut pred_dc = [0u8; 16];
-        let mut pred_h = [0u8; 16];
-        let mut pred_v = [0u8; 16];
-        WelsI4x4LumaPredDc_c(&mut pred_dc, rec);
-        WelsI4x4LumaPredH_c(&mut pred_h, rec);
-        WelsI4x4LumaPredV_c(&mut pred_v, rec);
-
-        let cost_dc =
-            crate::encoder::sample::satd_4x4(&PlaneCursor::new(&pred_dc, 0, 4), enc) + lambda_dc;
-        let cost_h =
-            crate::encoder::sample::satd_4x4(&PlaneCursor::new(&pred_h, 0, 4), enc) + lambda_h;
-        let cost_v =
-            crate::encoder::sample::satd_4x4(&PlaneCursor::new(&pred_v, 0, 4), enc) + lambda_v;
-
-        let mut best_mode = 2i8;
-        let mut best_cost = cost_dc;
-        *pred = pred_dc;
-        if cost_h < best_cost {
-            best_mode = 1;
-            best_cost = cost_h;
-            *pred = pred_h;
-        }
-        if cost_v < best_cost {
-            best_mode = 0;
-            best_cost = cost_v;
-            *pred = pred_v;
-        }
-        (best_mode, best_cost)
-    }
-
     fn reference_16x16_combined3_satd(
         pred: &mut [u8; 256],
         rec: &PlaneCursor<'_>,
@@ -2188,38 +2308,111 @@ mod tests {
     }
 
     #[test]
-    fn test_intra_4x4_combined3_satd_parity() {
-        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+    fn test_intra_4x4_sad9_and_satd9_parity() {
+        crate::simd::detect_cpu_features();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
         let mut pairs = vec![
-            (constant_plane(128), constant_plane(128)),
-            (constant_plane(255), max_lane_enc_plane()),
+            (constant_plane(0), constant_plane(0)),
+            (constant_plane(128), constant_plane(138)),
             (constant_plane(0), constant_plane(255)),
+            (constant_plane(255), max_lane_enc_plane()),
             (test_plane(32, 32, 16, 64), test_plane(32, 32, 16, 64)),
         ];
-        for _ in 0..16 {
+        for pat in [
+            [0u8, 1, 0, 1],
+            [0, 1, 1, 2],
+            [254, 255, 254, 255],
+            [0, 255, 1, 254],
+        ] {
+            let mut pr = PaddedPlane::new(32, 32, 16, 64);
+            let mut pe = PaddedPlane::new(32, 32, 16, 64);
+            for y in -16..48isize {
+                for x in -16..48isize {
+                    pr.set(x, y, pat[((x + y) & 3) as usize]);
+                    pe.set(x, y, pat[((x ^ y) & 3) as usize]);
+                }
+            }
+            pairs.push((pr, pe));
+        }
+        for _ in 0..32 {
             pairs.push((random_plane(&mut seed), random_plane(&mut seed)));
         }
+
+        let preds: [fn(&mut [u8; 16], &PlaneCursor<'_>); 9] = [
+            WelsI4x4LumaPredV_c,
+            WelsI4x4LumaPredH_c,
+            WelsI4x4LumaPredDc_c,
+            WelsI4x4LumaPredDDL_c,
+            WelsI4x4LumaPredDDR_c,
+            WelsI4x4LumaPredVR_c,
+            WelsI4x4LumaPredHD_c,
+            WelsI4x4LumaPredVL_c,
+            WelsI4x4LumaPredHU_c,
+        ];
+        let ssse3 = Ssse3Token::try_new();
 
         for (case_idx, (p_rec, p_enc)) in pairs.into_iter().enumerate() {
             for (ax, ay) in [(0isize, 0isize), (4, 0), (8, 12), (12, 12)] {
                 let rec = p_rec.cursor(ax, ay);
                 let enc = p_enc.cursor(ax, ay);
-                for (ldc, lh, lv) in [
-                    (0, 0, 0),
-                    (4, 16, 16),
-                    (16, 4, 16),
-                    (16, 16, 4),
-                    (40, 10, 40),
-                ] {
-                    let mut pred_simd = [0u8; 16];
-                    let mut pred_ref = [0u8; 16];
-                    let got = intra_4x4_combined3_satd(&mut pred_simd, &rec, &enc, ldc, lh, lv);
-                    let want = reference_4x4_combined3_satd(&mut pred_ref, &rec, &enc, ldc, lh, lv);
-                    assert_eq!(
-                        got, want,
-                        "4x4 case={case_idx} anchor=({ax},{ay}) l=({ldc},{lh},{lv})"
+                let mut want = [0i32; 9];
+                let mut want_preds = [[0u8; 16]; 9];
+                for (m, pred_fn) in preds.iter().enumerate() {
+                    pred_fn(&mut want_preds[m], &rec);
+                    want[m] = crate::common::sad_common::sample_sad::<4, 4, _>(
+                        &PlaneCursor::new(&want_preds[m], 0, 4),
+                        &enc,
                     );
-                    assert_eq!(pred_simd, pred_ref, "4x4 pred case={case_idx}");
+                }
+                let mut scalar_preds = [[0u8; 16]; 9];
+                assert_eq!(
+                    i4x4_sad9_scalar(&mut scalar_preds, &rec, &enc),
+                    want,
+                    "sad9 scalar case={case_idx} anchor=({ax},{ay})"
+                );
+                assert_eq!(scalar_preds, want_preds);
+                let mut dispatch_preds = [[0u8; 16]; 9];
+                assert_eq!(
+                    intra_4x4_sad9(&mut dispatch_preds, &rec, &enc),
+                    want,
+                    "sad9 dispatch case={case_idx} anchor=({ax},{ay})"
+                );
+                assert_eq!(dispatch_preds, want_preds);
+                if let Some(tok) = ssse3 {
+                    let mut ssse3_preds = [[0u8; 16]; 9];
+                    assert_eq!(
+                        intra_4x4_sad9_ssse3(&mut ssse3_preds, &rec, &enc, tok),
+                        want,
+                        "sad9 ssse3 case={case_idx} anchor=({ax},{ay})"
+                    );
+                    assert_eq!(ssse3_preds, want_preds);
+                }
+
+                let want_satd: [i32; 9] = core::array::from_fn(|m| {
+                    crate::encoder::sample::satd_4x4(&PlaneCursor::new(&want_preds[m], 0, 4), &enc)
+                });
+                let mut scalar_satd_preds = [[0u8; 16]; 9];
+                assert_eq!(
+                    i4x4_satd9_scalar(&mut scalar_satd_preds, &rec, &enc),
+                    want_satd,
+                    "satd9 scalar case={case_idx} anchor=({ax},{ay})"
+                );
+                assert_eq!(scalar_satd_preds, want_preds);
+                let mut dispatch_satd_preds = [[0u8; 16]; 9];
+                assert_eq!(
+                    intra_4x4_satd9(&mut dispatch_satd_preds, &rec, &enc),
+                    want_satd,
+                    "satd9 dispatch case={case_idx} anchor=({ax},{ay})"
+                );
+                assert_eq!(dispatch_satd_preds, want_preds);
+                if let Some(tok) = ssse3 {
+                    let mut ssse3_satd_preds = [[0u8; 16]; 9];
+                    assert_eq!(
+                        intra_4x4_satd9_ssse3(&mut ssse3_satd_preds, &rec, &enc, tok),
+                        want_satd,
+                        "satd9 ssse3 case={case_idx} anchor=({ax},{ay})"
+                    );
+                    assert_eq!(ssse3_satd_preds, want_preds);
                 }
             }
         }
