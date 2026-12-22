@@ -37,8 +37,8 @@
 //! These tables are normative H.264 / AVC data (Tables 9-12 .. 9-24, 9-44 and 9-45) and are
 //! therefore necessarily identical on both sides of the codec. Upstream keeps a copy in the
 //! encoder and another in the decoder; this module holds the single shared definition, which
-//! `crate::encoder::set_mb_syn_cabac` and `crate::decoder::cabac_decoder` re-export under
-//! their original paths.
+//! `crate::encoder::set_mb_syn_cabac` imports privately and `crate::decoder::cabac_decoder`
+//! re-exports under their original paths.
 //!
 //! The context-index range comments on [`g_kiCabacGlobalContextIdx`] are the union of the
 //! annotations that were present on the two former copies — they are the only map from a

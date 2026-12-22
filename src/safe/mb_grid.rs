@@ -274,45 +274,10 @@ impl<'a, T> MbWindow<'a, T> {
         &mut self.mbs[i]
     }
 
-    /// The left neighbour's record. The caller has already checked its availability
-    /// flag, so a panic here means the flag and the geometry disagree.
-    ///
-    /// # Panics
-    /// At the left grid edge, or if `cur - 1` is outside the window.
-    #[inline(always)]
-    #[track_caller]
-    pub fn left(&self) -> &T {
-        assert!(
-            self.cur % self.stride != 0,
-            "left of mb {} at the left grid edge (stride {})",
-            self.cur,
-            self.stride
-        );
-        let i = self.rel(self.cur - 1, "left");
-        &self.mbs[i]
-    }
-
-    /// The record above. See [`left`](Self::left) for the contract.
-    ///
-    /// # Panics
-    /// In the top grid row, or if `cur - stride` is outside the window.
-    #[inline(always)]
-    #[track_caller]
-    pub fn top(&self) -> &T {
-        assert!(
-            self.cur >= self.stride,
-            "top of mb {} in the top grid row (stride {})",
-            self.cur,
-            self.stride
-        );
-        let i = self.rel(self.cur - self.stride, "top");
-        &self.mbs[i]
-    }
-
     /// The record before the current one in coding order — the CABAC delta-QP question
     /// ("the previously coded macroblock"), which is raster order within a slice and not
     /// a geometric neighbour: at a row start it names the previous row's last record,
-    /// where [`left`](Self::left) panics.
+    /// where [`MbSplit::left`] panics.
     ///
     /// # Panics
     /// If `cur - 1` is outside the window (the caller has already checked
@@ -584,10 +549,10 @@ mod mb_window_tests {
     }
 
     #[test]
-    fn a_whole_window_answers_every_neighbour_the_grid_has() {
+    fn a_whole_window_supports_cur_and_at_access() {
         let mut a = grid();
         let mut w = MbWindow::whole(&mut a, 6); // row 1, col 2
-        assert_eq!((*w.cur(), *w.left(), *w.top()), (6, 5, 2));
+        assert_eq!(*w.cur(), 6);
         w.set_cur(9);
         assert_eq!(*w.cur(), 9);
         *w.cur_mut() = 99;
@@ -637,7 +602,7 @@ mod mb_window_tests {
         let mut a = grid();
         let base = 5;
         let w = MbWindow::new(&mut a.as_mut_slice()[base..9], base, 4, 6);
-        assert_eq!((*w.cur(), *w.left()), (6, 5));
+        assert_eq!(*w.cur(), 6);
         assert_eq!(*w.at(8), 8);
     }
 
@@ -651,27 +616,29 @@ mod mb_window_tests {
     }
 
     #[test]
-    #[should_panic(expected = "left of mb 4 at the left grid edge (stride 4)")]
-    fn left_at_the_grid_edge_names_the_question() {
+    #[should_panic(expected = "availability flag and the geometry disagree")]
+    fn split_left_at_the_grid_edge_panics() {
         let mut a = grid();
-        let _ = MbWindow::whole(&mut a, 4).left();
+        let mut w = MbWindow::whole(&mut a, 4);
+        let _ = w.split_cur().left();
     }
 
     #[test]
-    #[should_panic(expected = "top of mb 2 in the top grid row (stride 4)")]
-    fn top_in_the_top_row_names_the_question() {
+    #[should_panic(expected = "availability flag and the geometry disagree")]
+    fn split_top_in_the_top_row_panics() {
         let mut a = grid();
-        let _ = MbWindow::whole(&mut a, 2).top();
+        let mut w = MbWindow::whole(&mut a, 2);
+        let _ = w.split_cur().top();
     }
 
-    /// A walker that steps outside its own window panics with the window's coordinates
-    /// instead of reading another worker's record.
+    /// A walker whose left neighbour sits outside the sub-window (not on the left grid
+    /// edge) panics instead of reading another worker's record.
     #[test]
-    #[should_panic(expected = "top of mb 6 is mb 2, outside window [5..9) (stride 4)")]
-    fn an_out_of_window_neighbour_read_names_window_and_question() {
+    #[should_panic(expected = "availability flag and the geometry disagree")]
+    fn split_left_outside_the_window_panics() {
         let mut a = grid();
-        let w = MbWindow::new(&mut a.as_mut_slice()[5..9], 5, 4, 6);
-        let _ = w.top();
+        let mut w = MbWindow::new(&mut a.as_mut_slice()[5..9], 5, 4, 5);
+        let _ = w.split_cur().left();
     }
 
     #[test]

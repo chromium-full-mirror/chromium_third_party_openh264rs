@@ -925,9 +925,9 @@ pub fn StashPopMBStatusCavlc(pBs: &mut BsWriter, pDss: &mut SDynamicSlicingStack
 
 /// `StashMBStatusCabac` — set_mb_syn_cavlc.cpp:250.
 ///
-/// Saves the arithmetic-coder state and the byte immediately before `m_iBufCur` in O(1).
+/// Saves the arithmetic-coder state and the byte immediately before `out.buf_cur` in O(1).
 /// Between a stash and a single-MB rollback, `PropagateCarry` can propagate at most one
-/// `+1` carry across `m_iBufCur` into `buf[m_iBufStart..m_iBufCur]`, so saving that
+/// `+1` carry across `out.buf_cur` into `buf[out.buf_start..out.buf_cur]`, so saving that
 /// single byte is sufficient for [`StashPopMBStatusCabac`] to detect and invert any
 /// carry without copying the emitted slice bytes.
 pub fn StashMBStatusCabac(
@@ -941,9 +941,9 @@ pub fn StashMBStatusCabac(
     // `SCabacCtx` is `Copy` and holds no pointers, so the whole snapshot is one
     // assignment.
     pDss.sStoredCabac = *pCtx;
-    let cur = pCtx.m_iBufCur;
+    let cur = pCtx.out.buf_cur;
     pDss.stashed_cabac_last_byte =
-        (cur > pCtx.m_iBufStart && cur <= buf.len()).then(|| buf[cur - 1]);
+        (cur > pCtx.out.buf_start && cur <= buf.len()).then(|| buf[cur - 1]);
     pDss.uiLastMbQp = kuiLastMbQp;
     pDss.iMbSkipRunStack = iMbSkipRun;
 }
@@ -951,7 +951,7 @@ pub fn StashMBStatusCabac(
 /// `StashPopMBStatusCabac` — set_mb_syn_cavlc.cpp:261.
 ///
 /// Restores the arithmetic-coder state and inverts any `+1` carry that propagated across
-/// the stashed `m_iBufCur` while coding the rolled-back macroblock.
+/// the stashed `out.buf_cur` while coding the rolled-back macroblock.
 pub fn StashPopMBStatusCabac(
     buf: &mut [u8],
     pDss: &mut SDynamicSlicingStack,
@@ -960,9 +960,9 @@ pub fn StashPopMBStatusCabac(
     let pCtx = pCabacCtx;
     *pCtx = pDss.sStoredCabac;
     if let Some(saved) = pDss.stashed_cabac_last_byte {
-        let cur = pCtx.m_iBufCur;
-        if cur > pCtx.m_iBufStart && cur <= buf.len() && buf[cur - 1] != saved {
-            crate::encoder::set_mb_syn_cabac::UnpropagateCarry(buf, cur, pCtx.m_iBufStart);
+        let cur = pCtx.out.buf_cur;
+        if cur > pCtx.out.buf_start && cur <= buf.len() && buf[cur - 1] != saved {
+            crate::encoder::set_mb_syn_cabac::UnpropagateCarry(buf, cur, pCtx.out.buf_start);
         }
     }
     pDss.iMbSkipRunStack
@@ -971,7 +971,7 @@ pub fn StashPopMBStatusCabac(
 /// `GetBsPosCabac` — set_mb_syn_cavlc.cpp:275.
 ///
 /// The bit position is derived from the arithmetic coder's own byte cursor, not
-/// from `SBitStringAux`: `((m_iBufCur - m_iBufStart) << 3) + (m_iLowBitCnt - 9)`.
+/// from `SBitStringAux`: `((out.buf_cur - out.buf_start) << 3) + (m_iLowBitCnt - 9)`.
 /// The `- 9` is load-bearing and the result can legitimately be negative before
 /// the first byte is emitted.
 ///
@@ -982,7 +982,7 @@ pub fn StashPopMBStatusCabac(
 /// [`EntropyCoder::GetBsPosition`]: crate::encoder::wels_func_ptr_def::EntropyCoder::GetBsPosition
 pub fn GetBsPosCabac(pCabacCtx: &crate::encoder::set_mb_syn_cabac::SCabacCtx) -> i32 {
     let pCtx = pCabacCtx;
-    let diff = pCtx.m_iBufCur.saturating_sub(pCtx.m_iBufStart) as i32;
+    let diff = pCtx.out.buf_cur.saturating_sub(pCtx.out.buf_start) as i32;
     diff * 8 + (pCtx.m_iLowBitCnt - 9)
 }
 
@@ -1021,7 +1021,7 @@ mod tests {
 
     #[test]
     fn test_cabac_stash_pop_inverts_carry() {
-        use crate::encoder::set_mb_syn_cabac::{PropagateCarry, SCabacCtx};
+        use crate::encoder::set_mb_syn_cabac::{CabacOut, PropagateCarry, SCabacCtx};
 
         for (start, cur, init) in [
             (
@@ -1035,9 +1035,12 @@ mod tests {
         ] {
             let mut buf = init.clone();
             let mut ctx = SCabacCtx {
-                m_iBufStart: start,
-                m_iBufCur: cur,
-                m_iBufEnd: buf.len(),
+                out: CabacOut {
+                    buf_start: start,
+                    buf_cur: cur,
+                    buf_end: buf.len(),
+                    overflow: false,
+                },
                 ..SCabacCtx::default()
             };
             let mut dss = SDynamicSlicingStack::default();
@@ -1048,11 +1051,11 @@ mod tests {
             for b in &mut buf[cur..] {
                 *b = 0x5A;
             }
-            ctx.m_iBufCur = buf.len();
+            ctx.out.buf_cur = buf.len();
 
             let skip = StashPopMBStatusCabac(&mut buf, &mut dss, &mut ctx);
             assert_eq!(skip, 3);
-            assert_eq!(ctx.m_iBufCur, cur);
+            assert_eq!(ctx.out.buf_cur, cur);
             assert_eq!(&buf[..cur], &init[..cur]);
         }
     }

@@ -36,18 +36,6 @@
 #![deny(unsafe_code)]
 #![forbid(unsafe_code)]
 
-/// Residual transform block category.
-/// Matches `ECtxBlockCat` in `codec/encoder/core/inc/set_mb_syn_cavlc.h`.
-#[repr(C)]
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum ECtxBlockCat {
-    LUMA_DC = 0,
-    LUMA_AC = 1,
-    LUMA_4x4 = 2,
-    CHROMA_DC = 3,
-    CHROMA_AC = 4,
-}
-
 /// The encoder's write position: a detached cursor (`{pos, cur_bits, left_bits}`)
 /// holding no buffer reference — the buffer arrives as `&mut [u8]` on every call.
 pub use crate::safe::bits::BsWriter;

@@ -76,10 +76,35 @@ pub fn CLIP3_QP_0_51(qp: i32) -> usize {
 // Context Offset Tables
 // ============================================================================
 
-pub const uiSignificantCoeffFlagOffset: [u16; 5] = [0, 15, 29, 44, 47];
-pub const uiLastCoeffFlagOffset: [u16; 5] = [0, 15, 29, 44, 47];
-pub const uiCoeffAbsLevelMinus1Offset: [u16; 5] = [0, 10, 20, 30, 39];
-pub const uiCodecBlockFlagOffset: [u16; 5] = [0, 4, 8, 12, 16];
+/// H.264 Table 9-11 base context indices for one residual block category (`ctxBlockCat`).
+#[derive(Copy, Clone)]
+struct ResidualCtxOffsets {
+    cbf: usize,
+    sig: usize,
+    last: usize,
+    level: usize,
+}
+
+impl ResidualCtxOffsets {
+    const fn from_cat(cbf_off: usize, sig_off: usize, level_off: usize) -> Self {
+        Self {
+            cbf: 85 + cbf_off,
+            sig: 105 + sig_off,
+            last: 166 + sig_off,
+            level: 227 + level_off,
+        }
+    }
+}
+
+const CTX_LUMA_DC: ResidualCtxOffsets = ResidualCtxOffsets::from_cat(0, 0, 0);
+const CTX_LUMA_AC: ResidualCtxOffsets = ResidualCtxOffsets::from_cat(4, 15, 10);
+const CTX_LUMA_4X4: ResidualCtxOffsets = ResidualCtxOffsets::from_cat(8, 29, 20);
+const CTX_CHROMA_DC: ResidualCtxOffsets = ResidualCtxOffsets::from_cat(12, 44, 30);
+const CTX_CHROMA_AC: ResidualCtxOffsets = ResidualCtxOffsets::from_cat(16, 47, 39);
+
+const _: () = assert!(CTX_CHROMA_AC.level + 10 == ENC_CONTEXT_COUNT);
+
+const NEXT_C1: [usize; 5] = [0, 2, 3, 4, 4];
 
 pub use crate::common::common_tables::{
     g_kiMapModeI16x16, g_kiMapModeIntraChroma, g_kuiCache48CountScan4Idx, g_kuiChromaQpTable,
@@ -90,10 +115,9 @@ pub use crate::encoder::encoder_context::EWelsSliceType;
 pub use crate::encoder::md::SMB;
 pub use crate::encoder::md::SMbCache;
 pub use crate::encoder::set_mb_syn_cabac::SCabacCtx;
+use crate::encoder::set_mb_syn_cabac::{CabacEngine, CabacOut, ENC_CONTEXT_COUNT, SStateCtx};
 pub use crate::encoder::svc_encode_slice::SSlice;
 use crate::encoder::svc_encode_slice::{current_layer_expect, layer_pps_ref, slice_bs_writer};
-pub use crate::encoder::vlc_encoder::ECtxBlockCat;
-pub use crate::encoder::wels_func_ptr_def::SWelsFuncPtrList;
 
 // ============================================================================
 // Low-Level CABAC Bitstream & Arithmetic Routines
@@ -110,7 +134,16 @@ use crate::encoder::svc_set_mb_syn_cavlc::{
     ENC_RETURN_SUCCESS, ENC_RETURN_VLCOVERFLOWFOUND, MAX_MACROBLOCK_SIZE_IN_BYTE_x2,
 };
 pub use crate::encoder::vlc_encoder::BsAlign;
-use crate::safe::mb_grid::MbWindow;
+use crate::safe::mb_grid::{MbSplit, MbWindow};
+
+/// Snapshot of the previously coded raster-order macroblock's fields needed by
+/// `WelsCabacMbDeltaQp`, captured once before `MbWindow::split_cur()` because at a row
+/// start the previous coded MB is the preceding row's last MB (where `MbSplit::left()` panics).
+#[derive(Copy, Clone)]
+pub struct PrevMbDqp {
+    luma_qp: u8,
+    ctx_inc: i32,
+}
 
 // ============================================================================
 // Macroblock Header & Mode Serialization
@@ -119,7 +152,7 @@ use crate::safe::mb_grid::MbWindow;
 pub fn WelsCabacMbType(
     buf: &mut [u8],
     pCabacCtx: &mut SCabacCtx,
-    mbs: &MbWindow<'_, SMB>,
+    mbs: &MbSplit<'_, SMB>,
     pMbCache: &mut SMbCache,
     eSliceType: EWelsSliceType,
 ) {
@@ -237,7 +270,7 @@ pub fn WelsCabacMbIntra4x4PredMode(
 pub fn WelsCabacMbIntraChromaPredMode(
     buf: &mut [u8],
     pCabacCtx: &mut SCabacCtx,
-    mbs: &MbWindow<'_, SMB>,
+    mbs: &MbSplit<'_, SMB>,
     pMbCache: &mut SMbCache,
 ) {
     {
@@ -273,7 +306,7 @@ pub fn WelsCabacMbIntraChromaPredMode(
     }
 }
 
-pub fn WelsCabacMbCbp(buf: &mut [u8], mbs: &MbWindow<'_, SMB>, pCabacCtx: &mut SCabacCtx) {
+pub fn WelsCabacMbCbp(buf: &mut [u8], mbs: &MbSplit<'_, SMB>, pCabacCtx: &mut SCabacCtx) {
     {
         let cbp = mbs.cur().uiCbp as i32;
         let iCbpBlockLuma: [u32; 4] = [
@@ -360,31 +393,17 @@ pub fn WelsCabacMbCbp(buf: &mut [u8], mbs: &MbWindow<'_, SMB>, pCabacCtx: &mut S
 
 pub fn WelsCabacMbDeltaQp(
     buf: &mut [u8],
-    mbs: &mut MbWindow<'_, SMB>,
+    mbs: &mut MbSplit<'_, SMB>,
     pCabacCtx: &mut SCabacCtx,
-    bFirstMbInSlice: bool,
+    prev: Option<PrevMbDqp>,
 ) {
     {
-        let mut iCtx = 0;
-
-        if !bFirstMbInSlice {
-            // The previously *coded* record — raster order within the slice,
-            // which `prev` answers where `left` would refuse a row start.
-            let (prevQp, prevType, prevCbp, prevDQp) = {
-                let p = mbs.prev();
-                (p.uiLumaQp, p.uiMbType, p.uiCbp, p.iLumaDQp)
-            };
-            mbs.cur_mut().iLumaDQp = (mbs.cur().uiLumaQp as i32) - (prevQp as i32);
-
-            if IS_SKIP(prevType)
-                || ((prevType != MB_TYPE_INTRA16x16) && (prevCbp == 0))
-                || (prevDQp == 0)
-            {
-                iCtx = 0;
-            } else {
-                iCtx = 1;
-            }
-        }
+        let iCtx = if let Some(p) = prev {
+            mbs.cur_mut().iLumaDQp = (mbs.cur().uiLumaQp as i32) - (p.luma_qp as i32);
+            p.ctx_inc
+        } else {
+            0
+        };
 
         if mbs.cur().iLumaDQp != 0 {
             let mut iValue = if mbs.cur().iLumaDQp < 0 {
@@ -416,7 +435,7 @@ pub fn WelsCabacMbDeltaQp(
 pub fn WelsMbSkipCabac(
     buf: &mut [u8],
     pCabacCtx: &mut SCabacCtx,
-    mbs: &mut MbWindow<'_, SMB>,
+    mbs: &mut MbSplit<'_, SMB>,
     eSliceType: EWelsSliceType,
     bSkipFlag: i16,
 ) {
@@ -532,7 +551,7 @@ pub fn WelsCabacMbMvdLx(
 pub fn WelsCabacMbMvd(
     buf: &mut [u8],
     pCabacCtx: &mut SCabacCtx,
-    mbs: &MbWindow<'_, SMB>,
+    mbs: &MbSplit<'_, SMB>,
     sCurMv: SMVUnitXY,
     sPredMv: SMVUnitXY,
     i4x4ScanIdx: i16,
@@ -589,7 +608,7 @@ pub fn WelsCabacSubMbType(buf: &mut [u8], pCabacCtx: &mut SCabacCtx, pCurMb: &SM
 pub fn WelsCabacSubMbMvd(
     buf: &mut [u8],
     pCabacCtx: &mut SCabacCtx,
-    mbs: &mut MbWindow<'_, SMB>,
+    mbs: &mut MbSplit<'_, SMB>,
     pMbCache: &mut SMbCache,
 ) {
     {
@@ -619,166 +638,309 @@ pub fn WelsCabacSubMbMvd(
     }
 }
 
-pub fn WelsGetMbCtxCabac(
-    kpNonZeroCoeffCount: &[i8; 48],
-    mbs: &MbWindow<'_, SMB>,
-    eCtxBlockCat: ECtxBlockCat,
-    iIdx: i16,
-) -> i16 {
-    {
-        let mut iNzA: i16 = -1;
-        let mut iNzB: i16 = -1;
-        let bIntra = IS_INTRA(mbs.cur().uiMbType);
-        let mut iCtxInc = 0;
-
-        match eCtxBlockCat {
-            ECtxBlockCat::LUMA_AC | ECtxBlockCat::CHROMA_AC | ECtxBlockCat::LUMA_4x4 => {
-                iNzA = kpNonZeroCoeffCount[(iIdx - 1) as usize] as i16;
-                iNzB = kpNonZeroCoeffCount[(iIdx - 8) as usize] as i16;
-            }
-            ECtxBlockCat::LUMA_DC | ECtxBlockCat::CHROMA_DC => {
-                if (mbs.cur().uiNeighborAvail & LEFT_MB_POS) != 0 {
-                    iNzA = (mbs.left().iCbpDc & (1 << iIdx)) as i16;
-                }
-                if (mbs.cur().uiNeighborAvail & TOP_MB_POS) != 0 {
-                    iNzB = (mbs.top().iCbpDc & (1 << iIdx)) as i16;
-                }
-            }
-        }
-
-        if ((iNzA == -1) && bIntra) || (iNzA > 0) {
-            iCtxInc += 1;
-        }
-        if ((iNzB == -1) && bIntra) || (iNzB > 0) {
-            iCtxInc += 2;
-        }
-
-        85 + (uiCodecBlockFlagOffset[eCtxBlockCat as usize] as i16) + iCtxInc
+#[inline(always)]
+fn nonzero_mask<const N: usize, const END_IDX: usize>(block: &[i16; N]) -> u32 {
+    let mut mask = 0u32;
+    for i in 0..=END_IDX {
+        mask |= u32::from(block[i] != 0) << i;
     }
+    mask
 }
 
-pub fn WelsWriteBlockResidualCabac(
+#[inline(always)]
+fn cbf_inc_ac(nzc: &[i8; 48], idx: usize, b_intra: bool) -> usize {
+    let nz_a = nzc[idx - 1];
+    let nz_b = nzc[idx - 8];
+    let a = usize::from(nz_a > 0 || (b_intra && nz_a == -1));
+    let b = usize::from(nz_b > 0 || (b_intra && nz_b == -1));
+    a + (b << 1)
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn write_nonzero_block<
+    const N: usize,
+    const END_IDX: usize,
+    const MAX_C2: usize,
+    const LEVEL_LEN: usize,
+>(
     buf: &mut [u8],
-    kpNonZeroCoeffCount: &[i8; 48],
-    mbs: &MbWindow<'_, SMB>,
-    pCabacCtx: &mut SCabacCtx,
-    eCtxBlockCat: ECtxBlockCat,
-    iIdx: i16,
-    iNonZeroCount: i16,
-    pBlock: &[i16],
-    iEndIdx: i16,
+    out: &mut CabacOut,
+    eng: &mut CabacEngine,
+    cbf_ctx: &mut SStateCtx,
+    sig_ctx: &mut [SStateCtx; END_IDX],
+    last_ctx: &mut [SStateCtx; END_IDX],
+    level_ctx: &mut [SStateCtx; LEVEL_LEN],
+    block: &[i16; N],
+    nz_mask: u32,
 ) {
-    {
-        let mut iCtx = WelsGetMbCtxCabac(kpNonZeroCoeffCount, mbs, eCtxBlockCat, iIdx) as i32;
+    debug_assert_ne!(nz_mask, 0);
+    const {
+        assert!(N.is_power_of_two());
+        assert!(END_IDX < N);
+        assert!(MAX_C2 >= 1 && 5 + MAX_C2 <= LEVEL_LEN);
+    }
+    eng.encode_decision(buf, out, cbf_ctx, 1);
 
-        if iNonZeroCount != 0 {
-            let mut iLevel = [0i16; 16];
-            let iCtxSig = 105 + (uiSignificantCoeffFlagOffset[eCtxBlockCat as usize] as i32);
-            let iCtxLast = 166 + (uiLastCoeffFlagOffset[eCtxBlockCat as usize] as i32);
-            let iCtxLevel = 227 + (uiCoeffAbsLevelMinus1Offset[eCtxBlockCat as usize] as i32);
-            let mut iNonZeroIdx: usize = 0;
-            let mut i: usize = 0;
-
-            WelsCabacEncodeDecision(buf, pCabacCtx, iCtx, 1);
-            loop {
-                let coeff = pBlock[i];
-                if coeff != 0 {
-                    iLevel[iNonZeroIdx] = coeff;
-                    iNonZeroIdx += 1;
-
-                    WelsCabacEncodeDecision(buf, pCabacCtx, iCtxSig + (i as i32), 1);
-                    if (iNonZeroIdx as i16) != iNonZeroCount {
-                        WelsCabacEncodeDecision(buf, pCabacCtx, iCtxLast + (i as i32), 0);
-                    } else {
-                        WelsCabacEncodeDecision(buf, pCabacCtx, iCtxLast + (i as i32), 1);
-                        break;
-                    }
-                } else {
-                    WelsCabacEncodeDecision(buf, pCabacCtx, iCtxSig + (i as i32), 0);
-                }
-
-                i += 1;
-                if (i as i16) == iEndIdx {
-                    iLevel[iNonZeroIdx] = pBlock[i];
-                    iNonZeroIdx += 1;
-                    break;
-                }
-            }
-
-            let mut iNumAbsLevelGt1: i32 = 0;
-            let mut iCtx1: i32 = iCtxLevel + 1;
-
-            loop {
-                iNonZeroIdx -= 1;
-                let lvl = iLevel[iNonZeroIdx];
-                let abs_lvl = (lvl as i32).abs();
-                let mut iPrefix = abs_lvl - 1;
-
-                if iPrefix != 0 {
-                    iPrefix = core::cmp::min(iPrefix, 14);
-                    iCtx = core::cmp::min(iCtxLevel + 4, iCtx1);
-                    WelsCabacEncodeDecision(buf, pCabacCtx, iCtx, 1);
-                    iNumAbsLevelGt1 += 1;
-
-                    let max_shift = 5 - if eCtxBlockCat == ECtxBlockCat::CHROMA_DC {
-                        1
-                    } else {
-                        0
-                    };
-                    iCtx = iCtxLevel + 4 + core::cmp::min(max_shift, iNumAbsLevelGt1);
-
-                    for _ in 1..iPrefix {
-                        WelsCabacEncodeDecision(buf, pCabacCtx, iCtx, 1);
-                    }
-
-                    if abs_lvl < 15 {
-                        WelsCabacEncodeDecision(buf, pCabacCtx, iCtx, 0);
-                    } else {
-                        WelsCabacEncodeUeBypass(buf, pCabacCtx, 0, (abs_lvl - 15) as u32);
-                    }
-                    iCtx1 = iCtxLevel;
-                } else {
-                    iCtx = core::cmp::min(iCtxLevel + 4, iCtx1);
-                    WelsCabacEncodeDecision(buf, pCabacCtx, iCtx, 0);
-                    if iNumAbsLevelGt1 == 0 {
-                        iCtx1 += 1;
-                    }
-                }
-
-                WelsCabacEncodeBypassOne(buf, pCabacCtx, if lvl < 0 { 1 } else { 0 });
-
-                if iNonZeroIdx == 0 {
-                    break;
-                }
-            }
-        } else {
-            WelsCabacEncodeDecision(buf, pCabacCtx, iCtx, 0);
+    let last = ((31 - nz_mask.leading_zeros()) as usize).min(END_IDX);
+    for i in 0..last {
+        let sig = (nz_mask >> i) & 1;
+        eng.encode_decision(buf, out, &mut sig_ctx[i], sig);
+        if sig != 0 {
+            eng.encode_decision(buf, out, &mut last_ctx[i], 0);
         }
+    }
+    if last < END_IDX {
+        eng.encode_decision(buf, out, &mut sig_ctx[last], 1);
+        eng.encode_decision(buf, out, &mut last_ctx[last], 1);
+    }
+
+    let mut c1 = 1usize;
+    let mut c2 = 0usize;
+    let mut mask = nz_mask;
+    while mask != 0 {
+        let idx = (31 - mask.leading_zeros()) as usize;
+        mask ^= 1u32 << idx;
+        let lvl = block[idx & (N - 1)];
+        let abs_lvl = lvl.unsigned_abs() as u32;
+        if abs_lvl == 1 {
+            eng.encode_decision(buf, out, &mut level_ctx[c1.min(4)], 0);
+            c1 = NEXT_C1[c1.min(4)];
+        } else {
+            eng.encode_decision(buf, out, &mut level_ctx[c1.min(4)], 1);
+            c1 = 0;
+            let ctx_gt2 = &mut level_ctx[5 + c2.min(MAX_C2 - 1)];
+            if c2 + 1 < MAX_C2 {
+                c2 += 1;
+            }
+            let mut sm = *ctx_gt2;
+            let ones = (abs_lvl - 2).min(13);
+            for _ in 0..ones {
+                eng.encode_decision(buf, out, &mut sm, 1);
+            }
+            if abs_lvl < 15 {
+                eng.encode_decision(buf, out, &mut sm, 0);
+                *ctx_gt2 = sm;
+            } else {
+                *ctx_gt2 = sm;
+                eng.encode_ue_bypass(buf, out, 0, abs_lvl - 15);
+            }
+        }
+        eng.encode_bypass_one(buf, out, u32::from(lvl < 0));
     }
 }
 
-#[inline]
-pub fn WelsCalNonZeroCount2x2Block(pBlock: &[i16; 4]) -> i32 {
-    ((pBlock[0] != 0) as i32)
-        + ((pBlock[1] != 0) as i32)
-        + ((pBlock[2] != 0) as i32)
-        + ((pBlock[3] != 0) as i32)
+#[inline(always)]
+fn split_residual_ctx<const END_IDX: usize, const LEVEL_LEN: usize>(
+    ctx: &mut [SStateCtx; ENC_CONTEXT_COUNT],
+    off: ResidualCtxOffsets,
+) -> (
+    &mut [SStateCtx; 4],
+    &mut [SStateCtx; END_IDX],
+    &mut [SStateCtx; END_IDX],
+    &mut [SStateCtx; LEVEL_LEN],
+) {
+    let (_, rest) = ctx.split_at_mut(off.cbf);
+    let (cbf_part, rest) = rest.split_at_mut(off.sig - off.cbf);
+    let (sig_part, rest) = rest.split_at_mut(off.last - off.sig);
+    let (last_part, level_part) = rest.split_at_mut(off.level - off.last);
+    (
+        cbf_part.first_chunk_mut().unwrap(),
+        sig_part.first_chunk_mut().unwrap(),
+        last_part.first_chunk_mut().unwrap(),
+        level_part.first_chunk_mut().unwrap(),
+    )
+}
+
+/// Out-of-line group writer for 16-entry `LUMA_4x4` blocks (all coded 8x8 quadrants).
+/// Keeps `CabacEngine` in registers across the entire macroblock's luma residual while
+/// keeping `write_coded_mb_syn_cabac` compact.
+#[inline(never)]
+fn write_luma_4x4_cabac(
+    buf: &mut [u8],
+    pCabacCtx: &mut SCabacCtx,
+    nzc: &[i8; 48],
+    blocks: &[[i16; 16]; 16],
+    cbp_luma: i32,
+    b_intra: bool,
+) {
+    let mut eng = pCabacCtx.begin_local();
+    let SCabacCtx {
+        ref mut out,
+        m_sStateCtx: ref mut ctx,
+        ..
+    } = *pCabacCtx;
+    let (cbf_ctx, sig_ctx, last_ctx, level_ctx) = split_residual_ctx::<15, 10>(ctx, CTX_LUMA_4X4);
+    for q in 0..4 {
+        if (cbp_luma & (1 << q)) == 0 {
+            continue;
+        }
+        let base = q * 4;
+        for b in 0..4 {
+            let i = base + b;
+            let idx = g_kuiCache48CountScan4Idx[i] as usize;
+            let cbf_inc = cbf_inc_ac(nzc, idx, b_intra);
+            if nzc[idx] == 0 {
+                eng.encode_decision(buf, out, &mut cbf_ctx[cbf_inc], 0);
+                continue;
+            }
+            let block = &blocks[i];
+            let nz_mask = nonzero_mask::<16, 15>(block);
+            if nz_mask == 0 {
+                eng.encode_decision(buf, out, &mut cbf_ctx[cbf_inc], 0);
+                continue;
+            }
+            write_nonzero_block::<16, 15, 5, 10>(
+                buf,
+                out,
+                &mut eng,
+                &mut cbf_ctx[cbf_inc],
+                sig_ctx,
+                last_ctx,
+                level_ctx,
+                block,
+                nz_mask,
+            );
+        }
+    }
+    pCabacCtx.end_local(eng);
+}
+
+/// Out-of-line group writer for 15-entry AC blocks (`LUMA_AC` and `CHROMA_AC`).
+#[inline(never)]
+fn write_ac14_blocks_cabac(
+    buf: &mut [u8],
+    pCabacCtx: &mut SCabacCtx,
+    nzc: &[i8; 48],
+    blocks: &[[i16; 16]],
+    scan_indices: &[u8],
+    b_intra: bool,
+    off: ResidualCtxOffsets,
+) {
+    debug_assert_eq!(blocks.len(), scan_indices.len());
+    let mut eng = pCabacCtx.begin_local();
+    let SCabacCtx {
+        ref mut out,
+        m_sStateCtx: ref mut ctx,
+        ..
+    } = *pCabacCtx;
+    let (cbf_ctx, sig_ctx, last_ctx, level_ctx) = split_residual_ctx::<14, 10>(ctx, off);
+    for (block, &idx) in blocks.iter().zip(scan_indices.iter()) {
+        let idx = idx as usize;
+        let cbf_inc = cbf_inc_ac(nzc, idx, b_intra);
+        if nzc[idx] == 0 {
+            eng.encode_decision(buf, out, &mut cbf_ctx[cbf_inc], 0);
+            continue;
+        }
+        let nz_mask = nonzero_mask::<16, 14>(block);
+        if nz_mask == 0 {
+            eng.encode_decision(buf, out, &mut cbf_ctx[cbf_inc], 0);
+            continue;
+        }
+        write_nonzero_block::<16, 14, 5, 10>(
+            buf,
+            out,
+            &mut eng,
+            &mut cbf_ctx[cbf_inc],
+            sig_ctx,
+            last_ctx,
+            level_ctx,
+            block,
+            nz_mask,
+        );
+    }
+    pCabacCtx.end_local(eng);
+}
+
+#[inline(never)]
+fn write_luma_dc_cabac(
+    buf: &mut [u8],
+    pCabacCtx: &mut SCabacCtx,
+    cbf_inc: usize,
+    block: &[i16; 16],
+) -> bool {
+    let mut eng = pCabacCtx.begin_local();
+    let SCabacCtx {
+        ref mut out,
+        m_sStateCtx: ref mut ctx,
+        ..
+    } = *pCabacCtx;
+    let (cbf_ctx, sig_ctx, last_ctx, level_ctx) = split_residual_ctx::<15, 10>(ctx, CTX_LUMA_DC);
+    let nz_mask = nonzero_mask::<16, 15>(block);
+    let non_zero = nz_mask != 0;
+    if non_zero {
+        write_nonzero_block::<16, 15, 5, 10>(
+            buf,
+            out,
+            &mut eng,
+            &mut cbf_ctx[cbf_inc & 3],
+            sig_ctx,
+            last_ctx,
+            level_ctx,
+            block,
+            nz_mask,
+        );
+    } else {
+        eng.encode_decision(buf, out, &mut cbf_ctx[cbf_inc & 3], 0);
+    }
+    pCabacCtx.end_local(eng);
+    non_zero
+}
+
+#[inline(never)]
+fn write_chroma_dc_cabac(
+    buf: &mut [u8],
+    pCabacCtx: &mut SCabacCtx,
+    left_cbp_dc: i32,
+    top_cbp_dc: i32,
+    blocks: &[[i16; 4]; 2],
+) -> i32 {
+    let mut eng = pCabacCtx.begin_local();
+    let SCabacCtx {
+        ref mut out,
+        m_sStateCtx: ref mut ctx,
+        ..
+    } = *pCabacCtx;
+    let (cbf_ctx, sig_ctx, last_ctx, level_ctx) = split_residual_ctx::<3, 9>(ctx, CTX_CHROMA_DC);
+    let mut cbp_dc = 0i32;
+    for plane in 0..2 {
+        let bit = 1 << (plane + 1);
+        let cbf_inc =
+            usize::from((left_cbp_dc & bit) != 0) + (usize::from((top_cbp_dc & bit) != 0) << 1);
+        let nz_mask = nonzero_mask::<4, 3>(&blocks[plane]);
+        if nz_mask != 0 {
+            cbp_dc |= bit;
+            write_nonzero_block::<4, 3, 4, 9>(
+                buf,
+                out,
+                &mut eng,
+                &mut cbf_ctx[cbf_inc],
+                sig_ctx,
+                last_ctx,
+                level_ctx,
+                &blocks[plane],
+                nz_mask,
+            );
+        } else {
+            eng.encode_decision(buf, out, &mut cbf_ctx[cbf_inc], 0);
+        }
+    }
+    pCabacCtx.end_local(eng);
+    cbp_dc
 }
 
 pub fn WelsWriteMbResidualCabac(
     buf: &mut [u8],
-    pFuncList: &SWelsFuncPtrList,
     pSlice: &mut SSlice,
-    mbs: &mut MbWindow<'_, SMB>,
+    mbs: &mut MbSplit<'_, SMB>,
+    prev_dqp: Option<PrevMbDqp>,
     uiChromaQpIndexOffset: u32,
 ) -> i32 {
     {
         let uiMbType = mbs.cur().uiMbType;
-        let pMbCache = &mut pSlice.sMbCacheInfo;
+        let pMbCache = &pSlice.sMbCacheInfo;
         let pCabacCtx = &mut pSlice.sCabacCtx;
         let kpNonZeroCoeffCount = &pMbCache.iNonZeroCoeffCount;
-        let pSliceHeadExt = &mut pSlice.sSliceHeaderExt;
-        let iSliceFirstMbXY = pSliceHeadExt.sSliceHeader.iFirstMbInSlice;
 
         {
             let cur = mbs.cur_mut();
@@ -789,151 +951,81 @@ pub fn WelsWriteMbResidualCabac(
         if (mbs.cur().uiCbp > 0) || (uiMbType == MB_TYPE_INTRA16x16) {
             let iCbpChroma = (mbs.cur().uiCbp >> 4) as i32;
             let iCbpLuma = (mbs.cur().uiCbp & 15) as i32;
+            let b_intra = IS_INTRA(uiMbType);
+            let avail = mbs.cur().uiNeighborAvail;
 
             mbs.cur_mut().iLumaDQp = (mbs.cur().uiLumaQp as i32) - (pSlice.uiLastMbQp as i32);
-            let bFirstMbOfSlice = mbs.cur().iMbXY == iSliceFirstMbXY;
-            WelsCabacMbDeltaQp(buf, mbs, &mut *pCabacCtx, bFirstMbOfSlice);
+            WelsCabacMbDeltaQp(buf, mbs, &mut *pCabacCtx, prev_dqp);
             pSlice.uiLastMbQp = mbs.cur().uiLumaQp;
 
             let pDct = &pMbCache.sDct;
+            let (left_cbp_dc, top_cbp_dc) = if uiMbType == MB_TYPE_INTRA16x16 || iCbpChroma != 0 {
+                let l = if (avail & LEFT_MB_POS) != 0 {
+                    mbs.left().iCbpDc
+                } else if b_intra {
+                    7
+                } else {
+                    0
+                };
+                let t = if (avail & TOP_MB_POS) != 0 {
+                    mbs.top().iCbpDc
+                } else if b_intra {
+                    7
+                } else {
+                    0
+                };
+                (l, t)
+            } else {
+                (0, 0)
+            };
+            let mut cbp_dc = 0i32;
 
             if uiMbType == MB_TYPE_INTRA16x16 {
-                let dc_buf = &pDct.iLumaI16x16Dc[..];
-                let iNonZeroCount = (pFuncList.pfGetNoneZeroCount)(&pDct.iLumaI16x16Dc);
-
-                WelsWriteBlockResidualCabac(
-                    buf,
-                    kpNonZeroCoeffCount,
-                    &*mbs,
-                    &mut *pCabacCtx,
-                    ECtxBlockCat::LUMA_DC,
-                    0,
-                    iNonZeroCount as i16,
-                    dc_buf,
-                    15,
-                );
-
-                if iNonZeroCount != 0 {
-                    mbs.cur_mut().iCbpDc |= 1;
+                let dc_inc =
+                    usize::from((left_cbp_dc & 1) != 0) + (usize::from((top_cbp_dc & 1) != 0) << 1);
+                if write_luma_dc_cabac(buf, pCabacCtx, dc_inc, &pDct.iLumaI16x16Dc) {
+                    cbp_dc |= 1;
                 }
-
                 if iCbpLuma != 0 {
-                    for i in 0..16 {
-                        let iIdx = g_kuiCache48CountScan4Idx[i] as i16;
-                        let nz = kpNonZeroCoeffCount[iIdx as usize] as i16;
-                        let block_buf = &pDct.iLumaBlock[i][..];
-
-                        WelsWriteBlockResidualCabac(
-                            buf,
-                            kpNonZeroCoeffCount,
-                            &*mbs,
-                            &mut *pCabacCtx,
-                            ECtxBlockCat::LUMA_AC,
-                            iIdx,
-                            nz,
-                            block_buf,
-                            14,
-                        );
-                    }
+                    write_ac14_blocks_cabac(
+                        buf,
+                        pCabacCtx,
+                        kpNonZeroCoeffCount,
+                        &pDct.iLumaBlock,
+                        &g_kuiCache48CountScan4Idx[..16],
+                        true,
+                        CTX_LUMA_AC,
+                    );
                 }
-            } else {
-                for i in 0..16 {
-                    if (iCbpLuma & (1 << (i >> 2))) != 0 {
-                        let iIdx = g_kuiCache48CountScan4Idx[i] as i16;
-                        let nz = kpNonZeroCoeffCount[iIdx as usize] as i16;
-                        let block_buf = &pDct.iLumaBlock[i][..];
-
-                        WelsWriteBlockResidualCabac(
-                            buf,
-                            kpNonZeroCoeffCount,
-                            &*mbs,
-                            &mut *pCabacCtx,
-                            ECtxBlockCat::LUMA_4x4,
-                            iIdx,
-                            nz,
-                            block_buf,
-                            15,
-                        );
-                    }
-                }
+            } else if iCbpLuma != 0 {
+                write_luma_4x4_cabac(
+                    buf,
+                    pCabacCtx,
+                    kpNonZeroCoeffCount,
+                    &pDct.iLumaBlock,
+                    iCbpLuma,
+                    b_intra,
+                );
             }
 
             if iCbpChroma != 0 {
-                let mut iNonZeroCount = WelsCalNonZeroCount2x2Block(&pDct.iChromaDc[0]);
-                let cb_dc_buf = &pDct.iChromaDc[0][..];
-                if iNonZeroCount != 0 {
-                    mbs.cur_mut().iCbpDc |= 0x2;
-                }
-                WelsWriteBlockResidualCabac(
-                    buf,
-                    kpNonZeroCoeffCount,
-                    &*mbs,
-                    &mut *pCabacCtx,
-                    ECtxBlockCat::CHROMA_DC,
-                    1,
-                    iNonZeroCount as i16,
-                    cb_dc_buf,
-                    3,
-                );
-
-                iNonZeroCount = WelsCalNonZeroCount2x2Block(&pDct.iChromaDc[1]);
-                let cr_dc_buf = &pDct.iChromaDc[1][..];
-                if iNonZeroCount != 0 {
-                    mbs.cur_mut().iCbpDc |= 0x4;
-                }
-                WelsWriteBlockResidualCabac(
-                    buf,
-                    kpNonZeroCoeffCount,
-                    &*mbs,
-                    &mut *pCabacCtx,
-                    ECtxBlockCat::CHROMA_DC,
-                    2,
-                    iNonZeroCount as i16,
-                    cr_dc_buf,
-                    3,
-                );
-
+                cbp_dc |=
+                    write_chroma_dc_cabac(buf, pCabacCtx, left_cbp_dc, top_cbp_dc, &pDct.iChromaDc);
                 if (iCbpChroma & 0x02) != 0 {
-                    let g_kuiCache48CountScan4Idx_16base = &g_kuiCache48CountScan4Idx[16..];
-
-                    // Cb AC
-                    for i in 0..4 {
-                        let iIdx = g_kuiCache48CountScan4Idx_16base[i] as i16;
-                        let nz = kpNonZeroCoeffCount[iIdx as usize] as i16;
-                        let block_buf = &pDct.iChromaBlock[i][..];
-
-                        WelsWriteBlockResidualCabac(
-                            buf,
-                            kpNonZeroCoeffCount,
-                            &*mbs,
-                            &mut *pCabacCtx,
-                            ECtxBlockCat::CHROMA_AC,
-                            iIdx,
-                            nz,
-                            block_buf,
-                            14,
-                        );
-                    }
-
-                    // Cr AC
-                    for i in 0..4 {
-                        let iIdx = (24 + g_kuiCache48CountScan4Idx_16base[i]) as i16;
-                        let nz = kpNonZeroCoeffCount[iIdx as usize] as i16;
-                        let block_buf = &pDct.iChromaBlock[4 + i][..];
-
-                        WelsWriteBlockResidualCabac(
-                            buf,
-                            kpNonZeroCoeffCount,
-                            &*mbs,
-                            &mut *pCabacCtx,
-                            ECtxBlockCat::CHROMA_AC,
-                            iIdx,
-                            nz,
-                            block_buf,
-                            14,
-                        );
-                    }
+                    write_ac14_blocks_cabac(
+                        buf,
+                        pCabacCtx,
+                        kpNonZeroCoeffCount,
+                        &pDct.iChromaBlock,
+                        &g_kuiCache48CountScan4Idx[16..],
+                        b_intra,
+                        CTX_CHROMA_AC,
+                    );
                 }
+            }
+
+            if cbp_dc != 0 {
+                mbs.cur_mut().iCbpDc = cbp_dc;
             }
         } else {
             mbs.cur_mut().iLumaDQp = 0;
@@ -979,7 +1071,8 @@ pub fn WelsInitSliceCabac(
 fn write_coded_mb_syn_cabac(
     pEncCtx: &sWelsEncCtx,
     pSlice: &mut SSlice,
-    mbs: &mut MbWindow<'_, SMB>,
+    mbs: &mut MbSplit<'_, SMB>,
+    prev_dqp: Option<PrevMbDqp>,
     buf: &mut [u8],
     uiChromaQpIndexOffset: u8,
 ) -> i32 {
@@ -1079,8 +1172,7 @@ fn write_coded_mb_syn_cabac(
         WelsCabacMbCbp(buf, &*mbs, &mut *pCabacCtx);
     }
 
-    let pFuncList = pEncCtx.func_list();
-    WelsWriteMbResidualCabac(buf, pFuncList, pSlice, mbs, uiChromaQpIndexOffset as u32)
+    WelsWriteMbResidualCabac(buf, pSlice, mbs, prev_dqp, uiChromaQpIndexOffset as u32)
 }
 
 pub fn WelsSpatialWriteMbSynCabac(
@@ -1098,29 +1190,61 @@ pub fn WelsSpatialWriteMbSynCabac(
         return ENC_RETURN_VLCOVERFLOWFOUND;
     }
     let iSliceFirstMbXY = pSlice.sSliceHeaderExt.sSliceHeader.iFirstMbInSlice;
-    let pCurDqLayer = current_layer_expect(pEncCtx);
+    let (cur_mb_xy, cur_mb_type) = {
+        let c = mbs.cur();
+        (c.iMbXY, c.uiMbType)
+    };
+    let is_skip = IS_SKIP(cur_mb_type);
 
+    let pCurDqLayer = current_layer_expect(pEncCtx);
     let Some(pPps) = layer_pps_ref(pEncCtx, pCurDqLayer) else {
         return crate::encoder::error_code::ENC_RETURN_UNEXPECTED;
     };
     let uiChromaQpIndexOffset = pPps.uiChromaQpIndexOffset;
+
+    let prev_dqp = if !is_skip && cur_mb_xy != iSliceFirstMbXY {
+        let p = mbs.prev();
+        let ctx_inc = if IS_SKIP(p.uiMbType)
+            || (p.uiMbType != MB_TYPE_INTRA16x16 && p.uiCbp == 0)
+            || p.iLumaDQp == 0
+        {
+            0
+        } else {
+            1
+        };
+        Some(PrevMbDqp {
+            luma_qp: p.uiLumaQp,
+            ctx_inc,
+        })
+    } else {
+        None
+    };
+
+    let mut split = mbs.split_cur();
     let mut iRet = 0;
 
-    if mbs.cur().iMbXY > iSliceFirstMbXY {
+    if cur_mb_xy > iSliceFirstMbXY {
         WelsCabacEncodeTerminate(buf, &mut *pCabacCtx, 0);
     }
 
-    if IS_SKIP(mbs.cur().uiMbType) {
-        mbs.cur_mut().uiLumaQp = pSlice.uiLastMbQp;
-        let qp_idx = CLIP3_QP_0_51((mbs.cur().uiLumaQp as i32) + (uiChromaQpIndexOffset as i32));
-        mbs.cur_mut().uiChromaQp = g_kuiChromaQpTable[qp_idx];
-        WelsMbSkipCabac(buf, &mut *pCabacCtx, mbs, pEncCtx.eSliceType, 1);
+    if is_skip {
+        split.cur_mut().uiLumaQp = pSlice.uiLastMbQp;
+        let qp_idx = CLIP3_QP_0_51((pSlice.uiLastMbQp as i32) + (uiChromaQpIndexOffset as i32));
+        split.cur_mut().uiChromaQp = g_kuiChromaQpTable[qp_idx];
+        WelsMbSkipCabac(buf, &mut *pCabacCtx, &mut split, pEncCtx.eSliceType, 1);
     } else {
-        iRet = write_coded_mb_syn_cabac(pEncCtx, pSlice, mbs, buf, uiChromaQpIndexOffset);
+        iRet = write_coded_mb_syn_cabac(
+            pEncCtx,
+            pSlice,
+            &mut split,
+            prev_dqp,
+            buf,
+            uiChromaQpIndexOffset,
+        );
     }
 
-    if !IS_INTRA(mbs.cur().uiMbType) {
-        mbs.cur_mut().uiChromPredMode = 0;
+    if !IS_INTRA(cur_mb_type) {
+        split.cur_mut().uiChromPredMode = 0;
     }
 
     if iRet != ENC_RETURN_SUCCESS {
@@ -1128,9 +1252,9 @@ pub fn WelsSpatialWriteMbSynCabac(
     }
 
     let pCabacCtx = &pSlice.sCabacCtx;
-    let end_limit = pCabacCtx.m_iBufEnd.min(buf.len());
+    let end_limit = pCabacCtx.out.buf_end.min(buf.len());
     if pCabacCtx.is_overflow()
-        || end_limit < pCabacCtx.m_iBufCur + 1 + MAX_MACROBLOCK_SIZE_IN_BYTE_x2
+        || end_limit < pCabacCtx.out.buf_cur + 1 + MAX_MACROBLOCK_SIZE_IN_BYTE_x2
     {
         return ENC_RETURN_VLCOVERFLOWFOUND;
     }
@@ -1145,31 +1269,6 @@ pub fn WelsSpatialWriteMbSynCabac(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encoder::set_mb_syn_cabac::SStateCtx;
-
-    #[test]
-    fn test_cal_nonzero_count_2x2() {
-        let block_zero = [0i16, 0, 0, 0];
-        assert_eq!(WelsCalNonZeroCount2x2Block(&block_zero), 0);
-
-        let block_mixed = [1i16, 0, -3, 0];
-        assert_eq!(WelsCalNonZeroCount2x2Block(&block_mixed), 2);
-
-        let block_full = [4i16, -2, 5, 1];
-        assert_eq!(WelsCalNonZeroCount2x2Block(&block_full), 4);
-    }
-
-    #[test]
-    fn test_cabac_state_ctx() {
-        let mut state_ctx = SStateCtx::default();
-        state_ctx.Set(30, 1);
-        assert_eq!(state_ctx.State(), 30);
-        assert_eq!(state_ctx.Mps(), 1);
-
-        state_ctx.Set(63, 0);
-        assert_eq!(state_ctx.State(), 63);
-        assert_eq!(state_ctx.Mps(), 0);
-    }
 
     #[test]
     fn test_cabac_encode_init_and_terminate() {
@@ -1182,6 +1281,23 @@ mod tests {
 
         WelsCabacEncodeTerminate(&mut buffer, &mut cabac_ctx, 0);
         assert_eq!(cabac_ctx.m_uiRange, 508);
+    }
+
+    #[test]
+    fn test_nonzero_mask() {
+        assert_eq!(nonzero_mask::<16, 15>(&[0; 16]), 0);
+        assert_eq!(nonzero_mask::<4, 3>(&[0, -3, 0, i16::MIN]), 0b1010);
+
+        // AC blocks only scan 0..=14; stale data in slot 15 must be ignored.
+        let mut ac = [0i16; 16];
+        ac[0] = 1;
+        ac[14] = -2;
+        ac[15] = 99;
+        assert_eq!(nonzero_mask::<16, 14>(&ac), (1 << 0) | (1 << 14));
+        assert_eq!(
+            nonzero_mask::<16, 15>(&ac),
+            (1 << 0) | (1 << 14) | (1 << 15)
+        );
     }
 
     #[test]
@@ -1198,10 +1314,11 @@ mod tests {
         WelsCabacEncodeInit(&mut cabac_ctx, 0, end);
 
         let mut mbs = MbWindow::whole(&mut grid, 0);
+        let mut split = mbs.split_cur();
         WelsMbSkipCabac(
             &mut buffer,
             &mut cabac_ctx,
-            &mut mbs,
+            &mut split,
             EWelsSliceType::P_SLICE,
             1,
         );

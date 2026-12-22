@@ -270,7 +270,7 @@ pub struct SDynamicSlicingStack {
     pub sStoredCabac: SCabacCtx,
     pub iMbSkipRunStack: i32,
     pub uiLastMbQp: u8,
-    /// The byte immediately preceding `sStoredCabac.m_iBufCur` at stash time, used by
+    /// The byte immediately preceding `sStoredCabac.out.buf_cur` at stash time, used by
     /// `StashPopMBStatusCabac` to detect and invert a `+1` carry in O(1).
     pub stashed_cabac_last_byte: Option<u8>,
 }
