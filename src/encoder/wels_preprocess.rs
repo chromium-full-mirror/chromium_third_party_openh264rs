@@ -610,7 +610,7 @@ use crate::processing::background_detection::BgdPlanes;
 use crate::processing::denoise::DenoisePlanes;
 use crate::processing::downsample::{Downsample, DownsampleDst, DownsampleSrc};
 use crate::processing::scene_change_detection::ScdPlanes;
-use crate::processing::vaacalc::{RET_INVALIDPARAM, VaaCalcPlanes};
+use crate::processing::vaacalc::{RET_INVALIDPARAM, RET_OUTOFMEMORY, VaaCalcPlanes};
 
 // ============================================================================
 // Helper Memory & Padding Functions
@@ -702,14 +702,14 @@ pub fn JudgeNeedOfScaling(
 ///
 /// The `iNeedFeatureStorage != 0` arm is `picture_handle.cpp:115`'s call of
 /// `RequestScreenBlockFeatureStorage` (`svc_motion_estimate.cpp:683-725`). `None` means
-/// FME was asked for at both block sizes, which is unsupported.
+/// either an allocation failed or FME was asked for at both block sizes.
 pub fn AllocPicture(
     kiWidth: i32,
     kiHeight: i32,
     bNeedMbInfo: bool,
     iNeedFeatureStorage: i32,
 ) -> Option<Box<SPicture>> {
-    let mut pic = SPicture::new(kiWidth, kiHeight, bNeedMbInfo);
+    let mut pic = SPicture::try_new(kiWidth, kiHeight, bNeedMbInfo).ok()?;
     if iNeedFeatureStorage != 0 {
         // picture_handle.cpp:115 -> RequestScreenBlockFeatureStorage.
         let kiFeatureStrategyIndex = (iNeedFeatureStorage >> 16) as u8;
@@ -728,12 +728,14 @@ pub fn AllocPicture(
         // constants (`kiNeedFeatureStorage = 0x0307`) it is true: margin 8,
         // `LIST_SIZE_SUM_8x8` entries.
         let bIsBlock8x8 = kiMe8x8FME == crate::encoder::svc_motion_estimate::ME_FME as i32;
-        pic.pScreenBlockFeatureStorage = Some(Box::new(SScreenBlockFeatureStorage::for_frame(
+        let storage = SScreenBlockFeatureStorage::try_for_frame(
             kiWidth,
             kiHeight,
             bIsBlock8x8,
             kiFeatureStrategyIndex,
-        )));
+        )
+        .ok()?;
+        pic.pScreenBlockFeatureStorage = Some(Box::new(storage));
     }
     Some(pic)
 }
@@ -915,7 +917,7 @@ impl CWelsPreProcess {
             let mut i: u8 = 0;
             while i < kuiRefNumInTemporal {
                 let Some(pPic) = AllocPicture(kiPicWidth, kiPicHeight, false, 0) else {
-                    return 1;
+                    return ENC_RETURN_MEMALLOCERR;
                 };
                 // The pool is flat across layers; `m_pSpatialPic[did][i]` indexes it.
                 pending.push(pPic);
@@ -1052,7 +1054,7 @@ impl CWelsPreProcess {
             iShrinkHeight = self.m_sScaledPicture.iScaledHeight[depIdx];
         }
 
-        self.DownsamplePadding(
+        if self.DownsamplePadding(
             pSrcPic,
             pDstPic,
             iSrcWidth,
@@ -1062,7 +1064,10 @@ impl CWelsPreProcess {
             iTargetWidth,
             iTargetHeight,
             false,
-        );
+        ) == RET_OUTOFMEMORY
+        {
+            return ENC_RETURN_MEMALLOCERR;
+        }
 
         if pCtx.param().bEnableSceneChangeDetect
             && pCtx.vaa().is_some()
@@ -1148,9 +1153,12 @@ impl CWelsPreProcess {
                 let iShrinkW = self.m_sScaledPicture.iScaledWidth[curDepIdx];
                 let iShrinkH = self.m_sScaledPicture.iScaledHeight[curDepIdx];
 
-                self.DownsamplePadding(
+                if self.DownsamplePadding(
                     pSrcPic, pDst, iSrcW, iSrcH, iShrinkW, iShrinkH, iTargetW, iTargetH, true,
-                );
+                ) == RET_OUTOFMEMORY
+                {
+                    return ENC_RETURN_MEMALLOCERR;
+                }
 
                 if tId != INVALID_TEMPORAL_ID {
                     WelsUpdateSpatialIdxMap(pCtx, iActualSpatialNum, Some(pDstId), iDependencyId);

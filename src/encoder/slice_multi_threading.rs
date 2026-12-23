@@ -44,7 +44,7 @@ use std::sync::atomic::{AtomicI32, AtomicU16, Ordering};
 use crate::common::wels_common_defs::{EWelsNalRefIdc, EWelsNalUnitType};
 pub use crate::encoder::encoder_context::sWelsEncCtx;
 use crate::encoder::error_code::{
-    ENC_RETURN_MEMALLOCERR, ENC_RETURN_SUCCESS, ENC_RETURN_UNEXPECTED,
+    ENC_RETURN_INVALIDINPUT, ENC_RETURN_MEMALLOCERR, ENC_RETURN_SUCCESS, ENC_RETURN_UNEXPECTED,
 };
 pub use crate::encoder::md::SMB;
 use crate::encoder::nal_encap::{
@@ -453,13 +453,13 @@ pub fn RequestMtResource(
     bDynamicSlice: bool,
 ) -> i32 {
     if iCountBsLen <= 0 {
-        return 1;
+        return ENC_RETURN_INVALIDINPUT;
     }
 
     let iThreadNum = ctx.param().iMultipleThreadIdc as i32;
 
     if iThreadNum <= 0 {
-        return 1;
+        return ENC_RETURN_INVALIDINPUT;
     }
 
     let mut pSmt = Box::new(SSliceThreading::default());
@@ -472,7 +472,10 @@ pub fn RequestMtResource(
 
     pSmt.uiThreadBsBufferNum = iThreadBufferNum;
     for i in 0..iThreadBufferNum {
-        pSmt.pThreadBsBuffer[i] = vec![0u8; iCountBsLen as usize];
+        let Ok(buf) = crate::try_vec_zeroed(iCountBsLen as usize) else {
+            return ENC_RETURN_MEMALLOCERR;
+        };
+        pSmt.pThreadBsBuffer[i] = buf;
     }
     // Spawn `N - 1` background workers: the calling thread runs slot 0 directly
     // via `WorkerPool::for_each_mut`, avoiding oversubscription (`N + 1` runnable
@@ -480,11 +483,11 @@ pub fn RequestMtResource(
     // every frame. A thread the OS refuses is the same failure as a buffer it refuses.
     pSmt.pool = match WorkerPool::try_new(iThreadBufferNum.saturating_sub(1)) {
         Ok(pool) => pool,
-        Err(_) => return 1,
+        Err(_) => return ENC_RETURN_MEMALLOCERR,
     };
     ctx.pSliceThreading = Some(pSmt);
 
-    0
+    ENC_RETURN_SUCCESS
 }
 
 /// Aggregates individual thread-local slice bitstream buffers into the contiguous frame bitstream buffer.

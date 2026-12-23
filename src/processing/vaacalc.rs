@@ -50,6 +50,7 @@ use crate::simd::kernels;
 /// `EResult` — `codec/processing/interface/IWelsVP.h`.
 pub const RET_SUCCESS: i32 = 0;
 pub const RET_INVALIDPARAM: i32 = -2;
+pub const RET_OUTOFMEMORY: i32 = -3;
 
 /// `CVAACalculation` — `codec/processing/src/vaacalc/vaacalculation.cpp`. The only
 /// state the class carries across calls is the `SVAACalcParam` its `Set` stores.

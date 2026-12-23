@@ -258,7 +258,9 @@ impl<'a> MdSliceCtx<'a> {
         #[inline(never)]
         fn default_pic<'a>() -> &'a SPicture {
             static DEFAULT_PIC: std::sync::OnceLock<SPicture> = std::sync::OnceLock::new();
-            DEFAULT_PIC.get_or_init(|| *SPicture::new(0, 0, false))
+            DEFAULT_PIC.get_or_init(|| {
+                *SPicture::try_new(0, 0, false).expect("empty SPicture allocation failed")
+            })
         }
         self.ref_pic.unwrap_or_else(default_pic)
     }

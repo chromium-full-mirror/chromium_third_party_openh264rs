@@ -44,7 +44,7 @@
 #![deny(unsafe_code)]
 #![forbid(unsafe_code)]
 
-use super::vaacalc::{RET_INVALIDPARAM, RET_SUCCESS};
+use super::vaacalc::{RET_INVALIDPARAM, RET_OUTOFMEMORY, RET_SUCCESS};
 
 /// `downsample.cpp`.
 const MAX_SAMPLE_WIDTH: usize = 1920;
@@ -250,14 +250,16 @@ pub struct SampleBuffer {
 }
 
 impl SampleBuffer {
-    fn ensure(&mut self) {
+    fn try_ensure(&mut self) -> Result<(), ()> {
         for set in self.bufs.iter_mut() {
             if set[0].is_empty() {
-                set[0] = vec![0u8; MAX_SAMPLE_WIDTH * MAX_SAMPLE_HEIGHT];
-                set[1] = vec![0u8; MAX_SAMPLE_WIDTH * MAX_SAMPLE_HEIGHT / 4];
-                set[2] = vec![0u8; MAX_SAMPLE_WIDTH * MAX_SAMPLE_HEIGHT / 4];
+                let y = crate::try_vec_zeroed(MAX_SAMPLE_WIDTH * MAX_SAMPLE_HEIGHT)?;
+                let u = crate::try_vec_zeroed(MAX_SAMPLE_WIDTH * MAX_SAMPLE_HEIGHT / 4)?;
+                let v = crate::try_vec_zeroed(MAX_SAMPLE_WIDTH * MAX_SAMPLE_HEIGHT / 4)?;
+                *set = [y, u, v];
             }
         }
+        Ok(())
     }
 }
 
@@ -431,7 +433,9 @@ pub fn Downsample(
     // ---- arm 2: the normal path. Halve repeatedly through the scratch until one
     // more halving would undershoot, then finish with an exact half-average (if the
     // target is exactly half) or the general-ratio kernel.
-    scratch.ensure();
+    if scratch.try_ensure().is_err() {
+        return RET_OUTOFMEMORY;
+    }
 
     let mut iHalfSrcWidth = iSrcWidthY >> 1;
     let mut iHalfSrcHeight = iSrcHeightY >> 1;

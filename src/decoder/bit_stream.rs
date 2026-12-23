@@ -72,10 +72,10 @@ impl RawDataBuffer {
     /// A zero-filled buffer of `len` bytes — `WelsMalloczHelper`'s allocation, owned.
     /// Returns `Err` on allocation failure rather than aborting.
     pub fn try_new_zeroed(len: usize) -> Result<Self, ()> {
-        let mut buf = Vec::new();
-        buf.try_reserve_exact(len).map_err(|_| ())?;
-        buf.resize(len, 0);
-        Ok(Self { buf, cur: 0 })
+        Ok(Self {
+            buf: crate::try_vec_zeroed(len)?,
+            cur: 0,
+        })
     }
 
     /// Wraps existing bytes (tests; the write position starts at the end so the

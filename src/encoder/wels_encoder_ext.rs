@@ -1737,9 +1737,14 @@ impl CWelsH264SVCEncoder {
         }
         let log_ctx = self.m_pWelsTrace.m_sLogCtx;
 
-        if WelsInitEncoderExt(&mut self.m_pEncContext, pCfg, log_ctx, None) != 0 {
+        let iRet = WelsInitEncoderExt(&mut self.m_pEncContext, pCfg, log_ctx, None);
+        if iRet != 0 {
             self.Uninitialize();
-            return cmInitParaError;
+            return if iRet == ENC_RETURN_MEMALLOCERR {
+                cmMallocMemeError
+            } else {
+                cmInitParaError
+            };
         }
 
         self.m_bInitialFlag = true;
@@ -1810,9 +1815,9 @@ impl CWelsH264SVCEncoder {
         let kiEncoderReturn = WelsEncoderEncodeExt(pCtx, pBsInfo, pSrcPic);
         let kiCurrentFrameMs = (WelsTime() - kiBeforeFrameUs) / 1000;
 
-        if kiEncoderReturn == ENC_RETURN_MEMALLOCERR
-            || kiEncoderReturn == ENC_RETURN_MEMOVERFLOWFOUND
-            || kiEncoderReturn == ENC_RETURN_VLCOVERFLOWFOUND
+        if (kiEncoderReturn
+            & (ENC_RETURN_MEMALLOCERR | ENC_RETURN_MEMOVERFLOWFOUND | ENC_RETURN_VLCOVERFLOWFOUND))
+            != 0
         {
             *pBsInfo = SFrameBSInfo::default();
             WelsUninitEncoderExt(self.m_pEncContext.take());

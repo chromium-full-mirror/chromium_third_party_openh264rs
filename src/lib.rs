@@ -61,6 +61,47 @@ pub mod simd;
 
 pub use crate::api::codec_api::*;
 
+/// Marker for non-ZST `Copy` types whose all-zero bit pattern is a valid value.
+///
+/// # Safety
+/// Implementors must have `size_of::<Self>() > 0`, and any value whose bytes
+/// are all zero must be valid.
+#[allow(unsafe_code)]
+pub(crate) unsafe trait Zeroable: Copy {}
+#[allow(unsafe_code)]
+// SAFETY: `u8` is non-ZST and all-zero bytes represent `0u8`.
+unsafe impl Zeroable for u8 {}
+#[allow(unsafe_code)]
+// SAFETY: `u16` is non-ZST and all-zero bytes represent `0u16`.
+unsafe impl Zeroable for u16 {}
+#[allow(unsafe_code)]
+// SAFETY: `u32` is non-ZST and all-zero bytes represent `0u32`.
+unsafe impl Zeroable for u32 {}
+
+/// Fallibly allocates a zero-filled `Vec<T>` of length `len` via `alloc_zeroed`,
+/// keeping untouched pages demand-zeroed instead of eagerly `memset`-ing them.
+/// Returns `Err(())` on allocation failure or size overflow instead of aborting.
+pub(crate) fn try_vec_zeroed<T: Zeroable>(len: usize) -> Result<Vec<T>, ()> {
+    const { assert!(size_of::<T>() > 0) };
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let layout = std::alloc::Layout::array::<T>(len).map_err(|_| ())?;
+    #[allow(unsafe_code)]
+    // SAFETY: `len > 0` and `size_of::<T>() > 0`, so `layout.size() > 0`.
+    // `alloc_zeroed` uses the global allocator with the exact alignment and
+    // byte size (`len * size_of::<T>() <= isize::MAX`) expected by `Vec` for
+    // `capacity == len`, and zeroes every byte (valid per `Zeroable`). `ptr`
+    // is checked non-null before passing ownership to `Vec::from_raw_parts`.
+    unsafe {
+        let ptr = std::alloc::alloc_zeroed(layout).cast::<T>();
+        if ptr.is_null() {
+            return Err(());
+        }
+        Ok(Vec::from_raw_parts(ptr, len, len))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AnnexBUnits<'a> {
     bitstream: &'a [u8],

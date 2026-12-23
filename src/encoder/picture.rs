@@ -102,15 +102,34 @@ impl SScreenBlockFeatureStorage {
     ///
     /// Called from `AllocPicture` for the last layer's reference pictures under
     /// `SCREEN_CONTENT_REAL_TIME`; `bIsBlock8x8` is `(kiMe8x8FME == ME_FME)`.
+    #[cfg(test)]
     pub fn for_frame(
         kiFrameWidth: i32,
         kiFrameHeight: i32,
         bIsBlock8x8: bool,
         kiFeatureStrategyIndex: u8,
     ) -> Self {
+        Self::try_for_frame(
+            kiFrameWidth,
+            kiFrameHeight,
+            bIsBlock8x8,
+            kiFeatureStrategyIndex,
+        )
+        .expect("SScreenBlockFeatureStorage allocation failed")
+    }
+
+    /// Fallible `SScreenBlockFeatureStorage` allocation (`svc_motion_estimate.cpp:690-721`).
+    pub fn try_for_frame(
+        kiFrameWidth: i32,
+        kiFrameHeight: i32,
+        bIsBlock8x8: bool,
+        kiFeatureStrategyIndex: u8,
+    ) -> Result<Self, ()> {
         let kiMarginSize = if bIsBlock8x8 { 8 } else { 16 };
-        let kiFrameSize =
-            ((kiFrameWidth - kiMarginSize).max(0) * (kiFrameHeight - kiMarginSize).max(0)) as usize;
+        let w = kiFrameWidth.saturating_sub(kiMarginSize).max(0) as usize;
+        let h = kiFrameHeight.saturating_sub(kiMarginSize).max(0) as usize;
+        let kiFrameSize = w.checked_mul(h).ok_or(())?;
+        let arena_len = kiFrameSize.checked_mul(2).ok_or(())?;
         let kiListSize = if kiFeatureStrategyIndex == 0 {
             if bIsBlock8x8 {
                 LIST_SIZE_SUM_8x8
@@ -120,16 +139,16 @@ impl SScreenBlockFeatureStorage {
         } else {
             256
         };
-        Self {
+        Ok(Self {
             iIs16x16: i32::from(!bIsBlock8x8),
             pTimesOfFeatureValue: vec![0; kiListSize],
             pLocationOfFeature: vec![0; kiListSize],
-            pLocationPointer: vec![0; 2 * kiFrameSize],
+            pLocationPointer: crate::try_vec_zeroed(arena_len)?,
             iActualListSize: kiListSize as i32,
             uiSadCostThreshold: [u32::MAX; BLOCK_SIZE_ALL],
             bRefBlockFeatureCalculated: false,
             pFeatureValuePointerList: vec![0; LIST_SIZE],
-        }
+        })
     }
 }
 
@@ -182,43 +201,55 @@ impl SPicture {
     ///
     /// A fresh picture has `iFramePoc == 0` and `uiTemporalId == uiSpatialId == 0` —
     /// **not** the `-1`/`255` that [`SetUnref`](Self::SetUnref) leaves behind.
+    #[cfg(test)]
     pub fn new(kiWidth: i32, kiHeight: i32, bNeedMbInfo: bool) -> Box<SPicture> {
+        Self::try_new(kiWidth, kiHeight, bNeedMbInfo).expect("SPicture allocation failed")
+    }
+
+    /// Fallible form of `SPicture` construction (`picture_handle.cpp:51`).
+    /// Returns `Err(())` on allocation failure or size overflow instead of aborting.
+    pub fn try_new(kiWidth: i32, kiHeight: i32, bNeedMbInfo: bool) -> Result<Box<SPicture>, ()> {
+        let w = kiWidth.max(0) as usize;
+        let h = kiHeight.max(0) as usize;
         let kuiCountMbNum = if bNeedMbInfo {
-            (((15 + kiWidth) >> 4) * ((15 + kiHeight) >> 4)).max(0) as usize
+            let w_mb = w.checked_add(15).ok_or(())? >> 4;
+            let h_mb = h.checked_add(15).ok_or(())? >> 4;
+            w_mb.checked_mul(h_mb).ok_or(())?
         } else {
             0
         };
 
         // `picture_handle.cpp:60-74`'s geometry — the alignment is load-bearing
         // (`pStrideDecBlockOffset` is built from the same strides).
-        let kuiAlignedWidth = align_up(kiWidth.max(0) as usize, 16);
-        let kuiAlignedHeight = align_up(kiHeight.max(0) as usize, 16);
+        let kuiAlignedWidth = align_up(w, 16);
+        let kuiAlignedHeight = align_up(h, 16);
         let kuiLumaStride = align_up(kuiAlignedWidth + 2 * PADDING_LENGTH, 32);
         let kuiChromaStride = align_up((kuiAlignedWidth + 2 * PADDING_LENGTH) >> 1, 16);
 
-        Box::new(SPicture {
-            // `PaddedPlane::new` zeroes: on the first frame `VAACalcSad` reads the
-            // visible luma of a reference picture nothing has written yet.
-            planes: [
-                PaddedPlane::new(
-                    kuiAlignedWidth,
-                    kuiAlignedHeight,
-                    PADDING_LENGTH,
-                    kuiLumaStride,
-                ),
-                PaddedPlane::new(
-                    kuiAlignedWidth >> 1,
-                    kuiAlignedHeight >> 1,
-                    PADDING_LENGTH >> 1,
-                    kuiChromaStride,
-                ),
-                PaddedPlane::new(
-                    kuiAlignedWidth >> 1,
-                    kuiAlignedHeight >> 1,
-                    PADDING_LENGTH >> 1,
-                    kuiChromaStride,
-                ),
-            ],
+        // `PaddedPlane::try_new` zeroes: on the first frame `VAACalcSad` reads the
+        // visible luma of a reference picture nothing has written yet.
+        let planes = [
+            PaddedPlane::try_new(
+                kuiAlignedWidth,
+                kuiAlignedHeight,
+                PADDING_LENGTH,
+                kuiLumaStride,
+            )?,
+            PaddedPlane::try_new(
+                kuiAlignedWidth >> 1,
+                kuiAlignedHeight >> 1,
+                PADDING_LENGTH >> 1,
+                kuiChromaStride,
+            )?,
+            PaddedPlane::try_new(
+                kuiAlignedWidth >> 1,
+                kuiAlignedHeight >> 1,
+                PADDING_LENGTH >> 1,
+                kuiChromaStride,
+            )?,
+        ];
+        Ok(Box::new(SPicture {
+            planes,
 
             iWidthInPixel: kiWidth,
             iHeightInPixel: kiHeight,
@@ -248,7 +279,7 @@ impl SPicture {
 
             // `AllocPicture` attaches the storage after this.
             pScreenBlockFeatureStorage: None,
-        })
+        }))
     }
 
     /// Plane `i`'s stride — the C++'s `iLineSize[i]`.

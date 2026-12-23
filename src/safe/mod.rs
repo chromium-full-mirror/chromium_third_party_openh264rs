@@ -24,6 +24,15 @@ pub mod mvd_cost;
 pub mod plane;
 pub mod pool;
 
+/// Fallibly allocates a `Vec` of `len` copies of `value`, returning `Err(())`
+/// instead of aborting on allocation failure or capacity overflow.
+pub fn try_vec<T: Clone>(len: usize, value: T) -> Result<Vec<T>, ()> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| ())?;
+    buf.resize(len, value);
+    Ok(buf)
+}
+
 /// Deterministic PRNG for the property-style unit tests in this module.
 #[cfg(test)]
 #[path = "prng.rs"]

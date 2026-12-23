@@ -65,6 +65,12 @@ impl MbDims {
     pub fn count(&self) -> usize {
         self.mb_width * self.mb_height
     }
+
+    /// Checked form of [`count`](Self::count).
+    #[inline]
+    pub fn checked_count(&self) -> Option<usize> {
+        self.mb_width.checked_mul(self.mb_height)
+    }
 }
 
 /// One per-macroblock array, owned by the grid it belongs to.
@@ -84,6 +90,16 @@ impl<T: Clone> MbArray<T> {
             data: vec![value; dims.count()],
             dims,
         }
+    }
+
+    /// Fallible form of [`new`](Self::new). Returns `Err(())` on allocation failure
+    /// or count overflow instead of aborting.
+    pub fn try_new(dims: MbDims, value: T) -> Result<Self, ()> {
+        let count = dims.checked_count().ok_or(())?;
+        Ok(Self {
+            data: crate::safe::try_vec(count, value)?,
+            dims,
+        })
     }
 }
 

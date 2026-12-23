@@ -120,17 +120,18 @@ impl Default for SWelsEncoderOutput {
 }
 
 impl SWelsEncoderOutput {
-    /// The frame output, constructed on the heap with its buffers sized and zeroed.
-    pub fn new_boxed(kiBsLen: usize, kiCountNals: usize) -> Box<Self> {
-        Box::new(Self {
-            sBsBuffer: vec![0u8; kiBsLen],
+    /// Fallibly constructs the frame output on the heap with its buffers sized and zeroed.
+    pub fn try_new_boxed(kiBsLen: usize, kiCountNals: usize) -> Result<Box<Self>, ()> {
+        let sBsBuffer = crate::try_vec_zeroed(kiBsLen)?;
+        Ok(Box::new(Self {
+            sBsBuffer,
             sBsWrite: BsWriter::new(),
             sNalList: vec![SWelsNalRaw::default(); kiCountNals],
             sNalLen: (0..kiCountNals).map(|_| AtomicI32::new(0)).collect(),
             iNalIndex: 0,
             iLayerBsIndex: 0,
             iNalLenBase: 0,
-        })
+        }))
     }
 
     /// The current layer's NAL-length slot as the C-ABI pointer the application

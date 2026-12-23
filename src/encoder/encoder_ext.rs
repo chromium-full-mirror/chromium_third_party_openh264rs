@@ -73,8 +73,8 @@ use crate::encoder::svc_motion_estimate::{
     FME_DEFAULT_FEATURE_INDEX, ME_DIA_CROSS, ME_DIA_CROSS_FME, SeaScratch,
 };
 use crate::encoder::wels_encoder_ext::{
-    ENC_RETURN_CORRECTED, ENC_RETURN_MEMALLOCERR, ENC_RETURN_SUCCESS, ENC_RETURN_UNEXPECTED,
-    ENC_RETURN_UNSUPPORTED_PARA, LEVEL_NUMBER, MAX_MACROBLOCK_SIZE_IN_BYTE,
+    ENC_RETURN_CORRECTED, ENC_RETURN_INVALIDINPUT, ENC_RETURN_MEMALLOCERR, ENC_RETURN_SUCCESS,
+    ENC_RETURN_UNEXPECTED, ENC_RETURN_UNSUPPORTED_PARA, LEVEL_NUMBER, MAX_MACROBLOCK_SIZE_IN_BYTE,
     MAX_REFERENCE_PICTURE_COUNT_NUM_CAMERA, MAX_REFERENCE_PICTURE_COUNT_NUM_SCREEN,
     MIN_REF_PIC_COUNT,
 };
@@ -344,23 +344,26 @@ pub fn InitMbListD(ctx: &mut sWelsEncCtx) -> i32 {
     let iNumDlayer = ctx.param().iSpatialLayerNum;
 
     if iNumDlayer > MAX_DEPENDENCY_LAYER as i32 {
-        return 1;
+        return ENC_RETURN_UNSUPPORTED_PARA;
     }
 
     for i in 0..iNumDlayer as usize {
         let iMbWidth = (ctx.param().sSpatialLayers[i].iVideoWidth + 15) >> 4;
         let iMbHeight = (ctx.param().sSpatialLayers[i].iVideoHeight + 15) >> 4;
         let Some(pLayer) = ctx.ppDqLayerList.get_mut(i).and_then(|l| l.as_deref_mut()) else {
-            return 1;
+            return ENC_RETURN_UNEXPECTED;
         };
-        pLayer.sMbDataP = MbArray::new(
+        let Ok(mb_data) = MbArray::try_new(
             MbDims::new(iMbWidth as usize, iMbHeight as usize),
             SMB::default(),
-        );
+        ) else {
+            return ENC_RETURN_MEMALLOCERR;
+        };
+        pLayer.sMbDataP = mb_data;
         InitMbInfo(pLayer);
     }
 
-    0
+    ENC_RETURN_SUCCESS
 }
 
 /// Applies `pParam`'s deblocking loop filter settings and parallel-deblocking flag
@@ -444,7 +447,7 @@ pub fn InitDqLayers(
                     0
                 },
             ) else {
-                return 1;
+                return ENC_RETURN_MEMALLOCERR;
             };
             pending.push(pPic);
             i += 1;
@@ -500,13 +503,14 @@ pub fn InitDqLayers(
         if kiNeedFeatureStorage != 0 && iDlayerIndex == iDlayerCount - 1 {
             let kiVideoWidth = ctx.param().sSpatialLayers[iDlayerIndex as usize].iVideoWidth;
             let kiVideoHeight = ctx.param().sSpatialLayers[iDlayerIndex as usize].iVideoHeight;
-            pDqLayerBox.pFeatureSearchPreparation = Some(Box::new(
-                crate::encoder::svc_motion_estimate::SFeatureSearchPreparation::new(
-                    kiVideoWidth,
-                    kiVideoHeight,
-                    kiNeedFeatureStorage,
-                ),
-            ));
+            let Ok(prep) = crate::encoder::svc_motion_estimate::SFeatureSearchPreparation::try_new(
+                kiVideoWidth,
+                kiVideoHeight,
+                kiNeedFeatureStorage,
+            ) else {
+                return ENC_RETURN_MEMALLOCERR;
+            };
+            pDqLayerBox.pFeatureSearchPreparation = Some(Box::new(prep));
         }
 
         (&mut ctx.ppDqLayerList)[iDlayerIndex as usize] = Some(pDqLayerBox);
@@ -516,7 +520,7 @@ pub fn InitDqLayers(
 
     // Allocate parameter-set memory dynamically rather than at the standard's maximum.
     if ctx.func_list().pParametersetStrategy.is_none() {
-        return 1;
+        return ENC_RETURN_UNEXPECTED;
     }
     let kiNeededSpsNum = ParasetStrategy(ctx).GetNeededSpsNum() as i32;
     let kiNeededSubsetSpsNum = ParasetStrategy(ctx).GetNeededSubsetSpsNum() as i32;
@@ -594,7 +598,7 @@ pub fn InitDqLayers(
             ppDqLayerList[iDlayerIndex as usize].as_deref_mut(),
             pSvcParam.as_deref(),
         ) else {
-            return 1;
+            return ENC_RETURN_UNEXPECTED;
         };
         iResult = InitSlicePEncCtx(
             pDqLayer,
@@ -654,14 +658,14 @@ pub fn RequestMemorySvc(
     let mut iVclLayersBsSizeCount: i32 = 0;
 
     if kiNumDependencyLayers < 1 || kiNumDependencyLayers > MAX_DEPENDENCY_LAYER as i32 {
-        return 1;
+        return ENC_RETURN_UNSUPPORTED_PARA;
     }
 
     if ctx.param().uiGopSize == 0
         || (ctx.param().uiIntraPeriod != 0
             && (ctx.param().uiIntraPeriod % ctx.param().uiGopSize) != 0)
     {
-        return 1;
+        return ENC_RETURN_INVALIDINPUT;
     }
 
     let pFinalSpatial = &ctx.param().sSpatialLayers[(kiNumDependencyLayers - 1) as usize];
@@ -671,7 +675,7 @@ pub fn RequestMemorySvc(
 
     iResult = AcquireLayersNals(ctx, &mut iCountLayers, &mut iCountNals);
     if iResult != 0 {
-        return 1;
+        return ENC_RETURN_UNSUPPORTED_PARA;
     }
 
     let kiSpsSize = ParasetStrategy(ctx).GetNeededSpsNum() as i32 * SPS_BUFFER_SIZE;
@@ -746,20 +750,26 @@ pub fn RequestMemorySvc(
     );
 
     // Output.
-    ctx.pOut = Some(SWelsEncoderOutput::new_boxed(
-        iCountBsLen as usize,
-        iCountNals as usize,
-    ));
+    let Ok(p_out) =
+        SWelsEncoderOutput::try_new_boxed(iCountBsLen.max(0) as usize, iCountNals as usize)
+    else {
+        return ENC_RETURN_MEMALLOCERR;
+    };
+    ctx.pOut = Some(p_out);
 
-    ctx.pFrameBs = vec![0u8; iTotalLength.max(0) as usize];
+    let Ok(frame_bs) = crate::try_vec_zeroed(iTotalLength.max(0) as usize) else {
+        return ENC_RETURN_MEMALLOCERR;
+    };
+    ctx.pFrameBs = frame_bs;
     ctx.iFrameBsSize = iTotalLength;
     ctx.iPosBsBuffer = 0;
 
     // for pSlice bs buffers
-    if ctx.param().iMultipleThreadIdc > 1
-        && RequestMtResource(ctx, iCountBsLen, iMaxSliceBufferSize, bDynamicSlice) != 0
-    {
-        return 1;
+    if ctx.param().iMultipleThreadIdc > 1 {
+        let iMtRet = RequestMtResource(ctx, iCountBsLen, iMaxSliceBufferSize, bDynamicSlice);
+        if iMtRet != 0 {
+            return iMtRet;
+        }
     }
 
     ctx.eRefStrategy =
@@ -819,8 +829,9 @@ pub fn RequestMemorySvc(
         return iResult;
     }
 
-    if InitMbListD(ctx) != 0 {
-        return 1;
+    iResult = InitMbListD(ctx);
+    if iResult != 0 {
+        return iResult;
     }
 
     let mut iMvdRange: i32 = 0;
@@ -973,8 +984,9 @@ pub fn GetMultipleThreadIdc(
         crate::encoder::rc::WELS_CLIP3(pCodingParam.iMultipleThreadIdc, 1, MAX_THREADS_NUM as u16);
     uiCpuCores = pCodingParam.iMultipleThreadIdc as i32;
 
-    if InitSliceSettings(pLogCtx, pCodingParam, uiCpuCores, iSliceNum) != 0 {
-        return 1;
+    let iRet = InitSliceSettings(pLogCtx, pCodingParam, uiCpuCores, iSliceNum);
+    if iRet != 0 {
+        return iRet;
     }
     // `ParamValidationExt` runs before `GetMultipleThreadIdc` and sets
     // `bDeblockingParallelFlag = (iMultipleThreadIdc != 1)`, which is `true` for
@@ -1045,7 +1057,7 @@ pub fn WelsInitEncoderExt(
 
     let Some(mut vpp) = CWelsPreProcess::CreatePreProcess(&mut ctxBox) else {
         WelsUninitEncoderExt(Some(ctxBox));
-        return 1;
+        return ENC_RETURN_UNEXPECTED;
     };
     iRet = vpp.AllocSpatialPictures(&mut ctxBox);
     ctxBox.pVpp = Some(vpp);

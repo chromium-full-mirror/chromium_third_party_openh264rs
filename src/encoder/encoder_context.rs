@@ -850,7 +850,7 @@ impl sWelsEncCtx {
         #[cold]
         #[inline(never)]
         fn alloc_out() -> Box<SWelsEncoderOutput> {
-            SWelsEncoderOutput::new_boxed(0, 0)
+            Box::default()
         }
         self.pOut.get_or_insert_with(alloc_out)
     }
@@ -1064,7 +1064,7 @@ pub struct sWelsEncCtx {
     pub iSpsNum: i32,
     pub iSubsetSpsNum: i32,
     pub iPpsNum: i32,
-    /// The encoder output block, `Box`-built at init (`new_boxed`) and dropped at
+    /// The encoder output block, `Box`-built at init (`try_new_boxed`) and dropped at
     /// teardown.
     pub pOut: Option<Box<SWelsEncoderOutput>>,
     /// The frame's output bitstream — the encoder's one arena of bytes. Every NAL the

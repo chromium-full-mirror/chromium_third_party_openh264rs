@@ -865,7 +865,7 @@ pub fn ctx_strategy_and_out(
         pFuncList.pParametersetStrategy.get_or_insert_with(|| {
             CWelsParametersetIdStrategyObj::new(ParasetIdKind::Constant, false, 1)
         }),
-        pOut.get_or_insert_with(|| SWelsEncoderOutput::new_boxed(0, 0)),
+        pOut.get_or_insert_with(Box::default),
     )
 }
 

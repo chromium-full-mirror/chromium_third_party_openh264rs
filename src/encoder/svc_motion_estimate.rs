@@ -1987,24 +1987,40 @@ pub struct SFeatureSearchPreparation {
 
 impl SFeatureSearchPreparation {
     /// `RequestFeatureSearchPreparation` — `svc_motion_estimate.cpp:648-672`.
+    #[cfg(test)]
     pub fn new(kiFrameWidth: i32, kiFrameHeight: i32, iNeedFeatureStorage: i32) -> Self {
+        Self::try_new(kiFrameWidth, kiFrameHeight, iNeedFeatureStorage)
+            .expect("SFeatureSearchPreparation allocation failed")
+    }
+
+    /// Fallible `RequestFeatureSearchPreparation` — `svc_motion_estimate.cpp:648-672`.
+    pub fn try_new(
+        kiFrameWidth: i32,
+        kiFrameHeight: i32,
+        iNeedFeatureStorage: i32,
+    ) -> Result<Self, ()> {
         let kiFeatureStrategyIndex = (iNeedFeatureStorage >> 16) as u8;
         let bFme8x8 = (iNeedFeatureStorage & 0x0000FF & ME_FME as i32) == ME_FME as i32;
         let kiMarginSize = if bFme8x8 { 8 } else { 16 };
-        let w = (kiFrameWidth - kiMarginSize).max(0) as usize;
-        let h = (kiFrameHeight - kiMarginSize).max(0) as usize;
+        let w = kiFrameWidth.saturating_sub(kiMarginSize).max(0) as usize;
+        let h = kiFrameHeight.saturating_sub(kiMarginSize).max(0) as usize;
+        let area = w.checked_mul(h).ok_or(())?;
         // Lengths in `u16`s. The second arm is never taken:
         // `FME_DEFAULT_FEATURE_INDEX` is 0.
         let len = if kiFeatureStrategyIndex == 0 {
-            w * h
+            area
         } else {
-            w * h + 2 * w + 4 * kiFrameWidth.max(0) as usize
+            let extra_w = w.checked_mul(2).ok_or(())?;
+            let extra_fw = (kiFrameWidth.max(0) as usize).checked_mul(4).ok_or(())?;
+            area.checked_add(extra_w)
+                .and_then(|v| v.checked_add(extra_fw))
+                .ok_or(())?
         };
-        Self {
-            pFeatureOfBlock: vec![0u16; len],
+        Ok(Self {
+            pFeatureOfBlock: crate::try_vec_zeroed(len)?,
             bFMESwitchFlag: true,
             uiFMEGoodFrameCount: FMESWITCH_DEFAULT_GOODFRAME_NUM,
-        }
+        })
     }
 }
 

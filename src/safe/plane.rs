@@ -68,21 +68,38 @@ impl PaddedPlane {
     /// Freshly allocated picture buffers are filled with `128`, not `0`
     /// (C++ `pic_queue.cpp:236`); `Picture::new` does that explicitly through
     /// [`as_mut_slice`](Self::as_mut_slice).
+    #[cfg(any(test, feature = "bench-internals"))]
     pub fn new(width: usize, height: usize, pad: usize, stride: usize) -> Self {
+        Self::try_new(width, height, pad, stride).expect("PaddedPlane allocation failed")
+    }
+
+    /// Fallible form of [`new`](Self::new). Returns `Err(())` on allocation failure
+    /// or size overflow instead of aborting.
+    ///
+    /// # Panics
+    /// If `stride < width + 2*pad` or `stride > u32::MAX`.
+    pub fn try_new(width: usize, height: usize, pad: usize, stride: usize) -> Result<Self, ()> {
+        let two_pad = pad.checked_mul(2).ok_or(())?;
+        let min_row = width.checked_add(two_pad).ok_or(())?;
         assert!(
-            stride >= width + 2 * pad,
+            stride >= min_row,
             "stride {stride} cannot hold a padded row of {width} + 2*{pad}"
         );
         assert!(stride <= u32::MAX as usize, "stride {stride} exceeds u32");
-        let rows = height + 2 * pad;
-        Self {
-            buf: vec![0u8; rows * stride],
+        let rows = height.checked_add(two_pad).ok_or(())?;
+        let len = rows.checked_mul(stride).ok_or(())?;
+        let origin = pad
+            .checked_mul(stride)
+            .and_then(|o| o.checked_add(pad))
+            .ok_or(())?;
+        Ok(Self {
+            buf: crate::try_vec_zeroed(len)?,
             stride,
-            origin: pad * stride + pad,
+            origin,
             width,
             height,
             pad,
-        }
+        })
     }
 
     /// Adopts an existing buffer whose logical origin sits at byte `origin`.

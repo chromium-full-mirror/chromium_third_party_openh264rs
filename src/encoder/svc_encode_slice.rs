@@ -2624,7 +2624,12 @@ pub fn InitSliceBsBuffer(
     pSlice.sSliceBs.uiBsPos = 0;
 
     if bIndependenceBsBuffer {
-        pSlice.sSliceBs.pBs = Some(vec![0u8; iMaxSliceBufferSize.max(0) as usize]);
+        let Ok(buf) = crate::try_vec_zeroed(iMaxSliceBufferSize.max(0) as usize) else {
+            pSlice.sSliceBs.pBs = None;
+            pSlice.sSliceBs.uiBsSize = 0;
+            return ENC_RETURN_MEMALLOCERR;
+        };
+        pSlice.sSliceBs.pBs = Some(buf);
         pSlice.sSliceBs.uiBsSize = iMaxSliceBufferSize as u32;
     } else {
         pSlice.sSliceBs.pBs = None;
